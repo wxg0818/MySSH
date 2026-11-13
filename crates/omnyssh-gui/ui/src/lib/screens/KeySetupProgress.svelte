@@ -85,10 +85,10 @@
                 The server's SSH settings were changed; a backup is kept at
                 <span class="break-all font-mono">{BACKUP}</span>.
               </p>
-              <p class="text-xs text-faint">The password saved in OmnySSH was removed.</p>
+              <p class="text-xs text-faint">The password saved in MySSH was removed.</p>
             {:else}
               <p class="text-sm font-medium">
-                Key login works. Password login is still on — OmnySSH needs sudo without a
+                Key login works. Password login is still on — MySSH needs sudo without a
                 password prompt to change server settings.
               </p>
               <p class="break-all font-mono text-xs text-muted">{phase.keyPath}</p>
@@ -141,7 +141,7 @@
           <div class="min-w-0 space-y-1">
             <p class="text-sm font-medium">Password login was turned back on</p>
             <p class="text-xs text-muted">
-              A step after password login was turned off failed, so OmnySSH restored the
+              A step after password login was turned off failed, so MySSH restored the
               server's SSH settings from its backup. Password login works as before.
             </p>
             <p class="break-words text-xs text-faint">Cause: {$maskText(phase.result)}</p>

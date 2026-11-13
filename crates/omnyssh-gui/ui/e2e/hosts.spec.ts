@@ -18,6 +18,8 @@ async function boot(page: Page, seed: Array<Record<string, unknown>> = HOSTS): P
       const listeners: Record<string, number[]> = {};
       const state: { hosts: Array<Record<string, unknown>> } = { hosts: hosts.map((h) => ({ ...h })) };
       const win = window as unknown as Record<string, unknown>;
+      win.__testInputs = [];
+      win.__testConnectionError = null;
 
       function fire(event: string, payload: unknown): void {
         for (const id of listeners[event] ?? []) {
@@ -25,6 +27,9 @@ async function boot(page: Page, seed: Array<Record<string, unknown>> = HOSTS): P
           cb?.({ event, id, payload });
         }
       }
+
+      win.__fireHostStatus = (hostName: string, status: unknown) =>
+        fire('host-status-changed', { hostName, status });
 
       (win as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
         invoke: (cmd: string, args: Record<string, unknown>) => {
@@ -55,6 +60,15 @@ async function boot(page: Page, seed: Array<Record<string, unknown>> = HOSTS): P
               const i = state.hosts.findIndex((x) => (x as { name: string }).name === view.name);
               if (i >= 0) state.hosts[i] = { ...state.hosts[i], ...view };
               else state.hosts.push(view);
+              return Promise.resolve(null);
+            }
+            case 'test_host_connection': {
+              (win.__testInputs as Array<Record<string, unknown>>).push(
+                args.input as Record<string, unknown>
+              );
+              if (win.__testConnectionError) {
+                return Promise.reject({ message: win.__testConnectionError });
+              }
               return Promise.resolve(null);
             }
             case 'delete_host':
@@ -102,12 +116,65 @@ test('adds a host and it appears as a card', async ({ page }) => {
   await expect(page.getByText('postgres@db-1.example.com:22')).toBeVisible();
 });
 
+test('tests an unsaved host and reports success or failure in the editor', async ({ page }) => {
+  await boot(page);
+
+  await page.getByRole('button', { name: 'Add host' }).click();
+  const editor = page.getByRole('dialog', { name: 'Add host' });
+  await editor.getByLabel('Name', { exact: true }).fill('probe-1');
+  await editor.getByLabel('Hostname / IP').fill('probe.example.com');
+
+  await editor.getByRole('button', { name: 'Test Connection' }).click();
+  await expect(editor.getByRole('button', { name: 'Success' })).toBeVisible();
+  await expect(editor).toBeVisible();
+  expect(
+    await page.evaluate(() => (window as unknown as { __testInputs: unknown[] }).__testInputs)
+  ).toEqual([
+    expect.objectContaining({ name: 'probe-1', hostname: 'probe.example.com', port: 22 })
+  ]);
+
+  await editor.getByLabel('Hostname / IP').fill('changed.example.com');
+  await expect(editor.getByRole('button', { name: 'Test Connection' })).toBeVisible();
+
+  await page.evaluate(() => {
+    (window as unknown as { __testConnectionError: string }).__testConnectionError =
+      'SSH connection failed: Connection refused';
+  });
+  await editor.getByRole('button', { name: 'Test Connection' }).click();
+  await expect(editor.getByText('SSH connection failed: Connection refused')).toBeVisible();
+  await expect(editor).toBeVisible();
+});
+
+test('hides a failed host and restores it from the hidden-host page', async ({ page }) => {
+  await boot(page);
+  await page.evaluate(() => {
+    (window as unknown as { __fireHostStatus: (name: string, status: unknown) => void }).__fireHostStatus(
+      'web-1',
+      { kind: 'failed', message: 'SSH connection failed: Connection refused' }
+    );
+  });
+
+  const card = page.locator('[data-card]').filter({ hasText: 'web-1' });
+  await expect(card.getByRole('button', { name: 'Hide web-1' })).toBeVisible();
+  await card.getByRole('button', { name: 'Hide web-1' }).click();
+  await expect(page.locator('[data-card]').filter({ hasText: 'web-1' })).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'HidenAccess', exact: true }).click();
+  await expect(page.getByText('web-1', { exact: true })).toBeVisible();
+  await expect(page.getByText('SSH connection failed: Connection refused')).toBeVisible();
+  await page.getByRole('button', { name: 'Restore web-1' }).click();
+
+  await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
+  await expect(page.getByText('web-1', { exact: true })).toBeVisible();
+});
+
 test('edits a manual host in place', async ({ page }) => {
   await boot(page);
 
   await page.getByRole('button', { name: 'Edit web-1' }).click();
   const editor = page.getByRole('dialog', { name: 'Edit host' });
   await expect(editor).toBeVisible();
+  await expect(editor.getByRole('button', { name: 'Test Connection' })).toBeVisible();
 
   // The name is the on-disk key: fixed on edit.
   await expect(editor.getByLabel(/^Name/)).toHaveAttribute('readonly', '');
@@ -289,8 +356,8 @@ test('g is ignored under a modal and while typing', async ({ page }) => {
   const grouped = page.getByRole('region', { name: 'Untagged hosts' });
 
   // The Support dialog is not the dashboard's own: g must not regroup the grid behind it.
-  await page.getByRole('button', { name: 'Support OmnySSH' }).click();
-  await expect(page.getByRole('dialog', { name: 'Support OmnySSH' })).toBeVisible();
+  await page.getByRole('button', { name: 'Support MySSH' }).click();
+  await expect(page.getByRole('dialog', { name: 'Support MySSH' })).toBeVisible();
   await page.keyboard.press('g');
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);

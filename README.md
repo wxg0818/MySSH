@@ -1,16 +1,16 @@
 <div align="center">
 
-# OmnySSH
+# MySSH
 
 ### Every server you manage, in one window. Dashboard, terminal, SFTP, snippets.
 
-<img src="assets/gui.webp" alt="OmnySSH GUI dashboard" width="900">
+<img src="assets/gui.webp" alt="MySSH GUI dashboard" width="900">
 
-[![Downloads](https://img.shields.io/github/downloads/timhartmann7/omnyssh/total?label=total%20installs&color=2ea44f)](https://github.com/timhartmann7/omnyssh/releases)
-[![Latest release](https://img.shields.io/github/v/release/timhartmann7/omnyssh?label=latest)](https://github.com/timhartmann7/omnyssh/releases/latest)
-[![Stars](https://img.shields.io/github/stars/timhartmann7/omnyssh?style=flat)](https://github.com/timhartmann7/omnyssh/stargazers)
+[![Downloads](https://img.shields.io/github/downloads/wxg0818/MySSH/total?label=total%20installs&color=2ea44f)](https://github.com/wxg0818/MySSH/releases)
+[![Latest release](https://img.shields.io/github/v/release/wxg0818/MySSH?label=latest)](https://github.com/wxg0818/MySSH/releases/latest)
+[![Stars](https://img.shields.io/github/stars/wxg0818/MySSH?style=flat)](https://github.com/wxg0818/MySSH/stargazers)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Build](https://img.shields.io/github/actions/workflow/status/timhartmann7/omnyssh/ci.yml?branch=main)](https://github.com/timhartmann7/omnyssh/actions)
+[![Build](https://img.shields.io/github/actions/workflow/status/wxg0818/MySSH/ci.yml?branch=main)](https://github.com/wxg0818/MySSH/actions)
 
 **[Install](#install)** •
 **[Features](#features)** •
@@ -28,17 +28,17 @@
 One command on macOS and Linux:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/timhartmann7/omnyssh/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/wxg0818/MySSH/main/install.sh | sh
 ```
 
-The script detects your OS and architecture and installs the latest desktop build — into `/Applications` on macOS, your app menu on Linux. Want the terminal app instead, or both? `curl … | sh -s -- --tui` (or `--both`). Prefer clicking? Grab the file for your platform from [**Releases**](https://github.com/timhartmann7/omnyssh/releases/latest).
+The script detects your OS and architecture and installs the latest desktop build — into `/Applications` on macOS, your app menu on Linux. Want the terminal app instead, or both? `curl … | sh -s -- --tui` (or `--both`). Prefer clicking? Grab the file for your platform from [**Releases**](https://github.com/wxg0818/MySSH/releases/latest).
 
 | Platform | File |
 |----------|------|
-| macOS Apple Silicon | `OmnySSH-aarch64-apple-darwin.dmg` |
-| macOS Intel | `OmnySSH-x86_64-apple-darwin.dmg` |
-| Linux x86_64 | `OmnySSH-x86_64.AppImage` / `.deb` / `.rpm` |
-| Windows x86_64 | `OmnySSH-x86_64-setup.exe` |
+| macOS Apple Silicon | `MySSH-aarch64-apple-darwin.dmg` |
+| macOS Intel | `MySSH-x86_64-apple-darwin.dmg` |
+| Linux x86_64 | `MySSH-x86_64.AppImage` / `.deb` / `.rpm` |
+| Windows x86_64 | `MySSH-x86_64-setup.exe` |
 
 No account, no login screen, no telemetry. The app opens with an empty dashboard and reads your existing `~/.ssh/config` if you have one — hosts behind a bastion (`ProxyJump`) included.
 
@@ -76,7 +76,7 @@ Around 130 MB of RAM with several sessions open, on a 20 MB download. Termius on
 
 ## SSH key setup
 
-Password auth on a fresh VPS is the thing you always mean to fix and never do. OmnySSH does it in one click.
+Password auth on a fresh VPS is the thing you always mean to fix and never do. MySSH does it in one click.
 
 Pick a host you added yourself that has no key configured, hit **Set up SSH key**, and the app generates an Ed25519 key, appends the public half to `authorized_keys`, and switches the host over to key auth. It then opens a fresh connection with the new key to prove the key works, and only after that does it turn password login off. There is no confirmation step in between: starting the flow means going through with it.
 
@@ -84,7 +84,7 @@ Before touching `sshd_config` it saves a backup on the server. If any step fails
 
 The code lives in [`crates/omnyssh-core/src/ssh/key_setup.rs`](crates/omnyssh-core/src/ssh/key_setup.rs). Read it before you point this at production. That is the whole point of shipping it open source.
 
-Keys with a passphrase work too. When a key is encrypted, OmnySSH asks for its passphrase once and keeps it in memory until you quit; it is never written to disk. On macOS and Linux a key already loaded in `ssh-agent` is used without asking. The host **Password** field is the server login password, not a key passphrase.
+Keys with a passphrase work too. When a key is encrypted, MySSH asks for its passphrase once and keeps it in memory until you quit; it is never written to disk. On macOS and Linux a key already loaded in `ssh-agent` is used without asking. The host **Password** field is the server login password, not a key passphrase.
 
 ---
 
@@ -92,7 +92,7 @@ Keys with a passphrase work too. When a key is encrypted, OmnySSH asks for its p
 
 Memory and CPU measured on an M4 Mac with both apps open and idle.
 
-| | OmnySSH | Termius | tmux + ssh |
+| | MySSH | Termius | tmux + ssh |
 |---|---|---|---|
 | RAM at idle | ~130 MB | ~649 MB | tiny |
 | Processes | 4 | 9 | 1 |
@@ -111,7 +111,7 @@ tmux stays in the table because it is what most of us actually use. It wins on w
 
 ## The TUI version
 
-OmnySSH started in the terminal, and the TUI is still here, still maintained, still gets releases.
+MySSH started in the terminal, and the TUI is still here, still maintained, still gets releases.
 
 ![Demo](assets/demo.gif)
 
@@ -128,12 +128,12 @@ cargo install omnyssh
 brew install timhartmann7/tap/omnyssh
 
 # nix
-nix run github:timhartmann7/omnyssh
+nix run github:wxg0818/MySSH
 ```
 
 Then run `omny`. Press `a` to add a host, `/` to search, `g` to group by tag, `?` for help, `Shift+K` to set up keys on the selected host.
 
-Prebuilt TUI binaries for Linux, macOS, Windows and Termux live on the [Releases](https://github.com/timhartmann7/omnyssh/releases) page under the `omny-*` files. Config sits in `~/.config/omnyssh/` on Linux, `~/Library/Application Support/omnyssh/` on macOS, `%APPDATA%\omnyssh\` on Windows. Your `~/.ssh/config` is read at startup and never written to.
+Prebuilt TUI binaries for Linux, macOS, Windows and Termux live on the [Releases](https://github.com/wxg0818/MySSH/releases) page under the `omny-*` files. Config sits in `~/.config/omnyssh/` on Linux, `~/Library/Application Support/omnyssh/` on macOS, `%APPDATA%\omnyssh\` on Windows. Your `~/.ssh/config` is read at startup and never written to.
 
 Full options, keybindings and config examples: `man omny`.
 
@@ -141,7 +141,7 @@ Full options, keybindings and config examples: `man omny`.
 
 ## Troubleshooting
 
-**macOS: hosts on your network fail with "No route to host".** macOS lets an app reach devices on the local network only once you allow it. Turn OmnySSH on in System Settings → Privacy & Security → Local Network (off and on again if it already is), then reopen the app. For `omny`, the terminal app it runs in needs the same permission; Apple's Terminal has it already.
+**macOS: hosts on your network fail with "No route to host".** macOS lets an app reach devices on the local network only once you allow it. Turn MySSH on in System Settings → Privacy & Security → Local Network (off and on again if it already is), then reopen the app. For `omny`, the terminal app it runs in needs the same permission; Apple's Terminal has it already.
 
 **Synology: the terminal ends with "Permission denied, please try again." right after the password.** DSM gives a shell only to members of the administrators group, and only while Control Panel → Terminal & SNMP → Enable SSH service is on. Other accounts can still use SFTP.
 
@@ -173,10 +173,10 @@ Apache 2.0. See [LICENSE](LICENSE).
 
 <div align="center">
 
-### ⭐ Star the repo if OmnySSH saved you a terminal tab
+### ⭐ Star the repo if MySSH saved you a terminal tab
 
-[Report a bug](https://github.com/timhartmann7/omnyssh/issues) •
-[Request a feature](https://github.com/timhartmann7/omnyssh/issues) •
-[Discussions](https://github.com/timhartmann7/omnyssh/discussions)
+[Report a bug](https://github.com/wxg0818/MySSH/issues) •
+[Request a feature](https://github.com/wxg0818/MySSH/issues) •
+[Discussions](https://github.com/wxg0818/MySSH/discussions)
 
 </div>

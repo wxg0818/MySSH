@@ -1,6 +1,6 @@
 <script lang="ts">
   // A brief, unobtrusive support dialog opened from the sidebar footer's paper-plane
-  // button. It says OmnySSH is free and open source with no plan to monetize it, then
+  // button. It says MySSH is free and open source with no plan to monetize it, then
   // offers the two ways to help: a GitHub star and the Telegram channel. Brandbook
   // language (§04) — a calm light-weight headline with a single bold emphasis, flat
   // hairline action rows, and a pill arrow that leans on hover. It is an overlay, never
@@ -18,8 +18,8 @@
     {
       icon: 'star',
       title: 'Star it on GitHub',
-      locator: 'github.com/timhartmann7/omnyssh',
-      url: 'https://github.com/timhartmann7/omnyssh'
+      locator: 'github.com/wxg0818/MySSH',
+      url: 'https://github.com/wxg0818/MySSH'
     },
     {
       icon: 'telegram',
@@ -38,7 +38,7 @@
   }
 </script>
 
-<Modal label="Support OmnySSH" onClose={support.close}>
+<Modal label="Support MySSH" onClose={support.close}>
   <div class="relative p-6">
     <button
       type="button"
@@ -52,14 +52,14 @@
 
     <div class="mb-5 flex items-center gap-2.5">
       <Logo size={20} />
-      <span class="text-sm font-bold tracking-wide">OmnySSH</span>
+      <span class="text-sm font-bold tracking-wide">MySSH</span>
     </div>
 
     <h2 class="text-xl font-light leading-snug">
       Free and <span class="font-bold">open source</span>, forever.
     </h2>
     <p class="mt-3 text-sm leading-relaxed text-muted">
-      No paid tiers, no ads, no upsells. I build OmnySSH in the open and I do not plan to
+      No paid tiers, no ads, no upsells. I build MySSH in the open and I do not plan to
       monetize it.
     </p>
 

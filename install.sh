@@ -1,6 +1,6 @@
 #!/bin/sh
-# OmnySSH installation script
-# Usage: curl -fsSL https://raw.githubusercontent.com/timhartmann7/omnyssh/main/install.sh | sh
+# MySSH installation script
+# Usage: curl -fsSL https://raw.githubusercontent.com/wxg0818/MySSH/main/install.sh | sh
 
 set -e
 
@@ -12,7 +12,7 @@ BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
 # GitHub repository
-REPO="timhartmann7/omnyssh"
+REPO="wxg0818/MySSH"
 BINARY_NAME="omny"
 
 # Print colored messages
@@ -334,9 +334,9 @@ install_gui() {
     # Public GUI asset names (match the release table): macOS keeps the full
     # target triple, Linux/Windows are x86_64-only so they use the short arch.
     case "$PLATFORM" in
-        apple-darwin)      GUI_ASSET="OmnySSH-${TARGET}.dmg" ;;
-        unknown-linux-gnu) GUI_ASSET="OmnySSH-${ARCH}.AppImage" ;;
-        pc-windows-msvc)   GUI_ASSET="OmnySSH-${ARCH}-setup.exe" ;;
+        apple-darwin)      GUI_ASSET="MySSH-${TARGET}.dmg" ;;
+        unknown-linux-gnu) GUI_ASSET="MySSH-${ARCH}.AppImage" ;;
+        pc-windows-msvc)   GUI_ASSET="MySSH-${ARCH}-setup.exe" ;;
         *)
             GUI_UNAVAILABLE=1
             print_warning "The desktop GUI is not available for $TARGET."
@@ -356,7 +356,7 @@ install_gui_macos() {
     DMG="$ASSET_PATH"
     print_info "Mounting disk image..."
     # hdiutil prints tab-separated fields, and a volume name already taken is mounted
-    # as "OmnySSH 1" — so anything that stops at the first space picks up whatever the
+    # as "MySSH 1" — so anything that stops at the first space picks up whatever the
     # user left mounted and installs that instead. Take the last field of the last row.
     _attach=$(hdiutil attach -nobrowse -readonly "$DMG" 2>/dev/null || true)
     MOUNT=$(printf '%s\n' "$_attach" \
@@ -418,11 +418,11 @@ install_gui_linux() {
     _rpm_host=0
     if command -v rpm >/dev/null 2>&1 && command -v dnf >/dev/null 2>&1; then
         _rpm_host=1
-        if download_release_asset "OmnySSH-${ARCH}.rpm"; then
+        if download_release_asset "MySSH-${ARCH}.rpm"; then
             print_info "Installing the .rpm package..."
             if sudo dnf install -y "$ASSET_PATH"; then
                 drop_appimage_install
-                print_success "OmnySSH installed. Launch it from your application menu."
+                print_success "MySSH installed. Launch it from your application menu."
                 return 0
             fi
         fi
@@ -436,7 +436,7 @@ install_gui_linux() {
     # Never on an RPM host, even one that happens to have dpkg: unpacking a .deb onto
     # an RPM-managed filesystem is worse than the portable AppImage.
     if [ "$_rpm_host" = 0 ] && command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-        if download_release_asset "OmnySSH-${ARCH}.deb"; then
+        if download_release_asset "MySSH-${ARCH}.deb"; then
             print_info "Installing the .deb package..."
             sudo dpkg -i "$ASSET_PATH" || sudo apt-get install -f -y || true
             # `apt-get install -f` resolves an unsatisfiable dependency by removing the
@@ -450,7 +450,7 @@ install_gui_linux() {
                          "$_pkg" 2>/dev/null || true)
             if [ -n "$_pkg" ] && [ "$_installed" = "installed $_pkg_version" ]; then
                 drop_appimage_install
-                print_success "OmnySSH installed. Launch it from your application menu."
+                print_success "MySSH installed. Launch it from your application menu."
                 return 0
             fi
         fi
@@ -480,7 +480,7 @@ install_gui_linux() {
         -o "$ICON_DIR/omnyssh.png" 2>/dev/null || true
     cat > "$APPS_DIR/omnyssh.desktop" <<EOF
 [Desktop Entry]
-Name=OmnySSH
+Name=MySSH
 Comment=SSH dashboard, terminal, and SFTP file manager
 Exec=$TARGET_BIN
 Icon=omnyssh
@@ -488,7 +488,7 @@ Type=Application
 Categories=Utility;Network;
 Terminal=false
 EOF
-    print_success "OmnySSH installed to $TARGET_BIN and added to your app menu."
+    print_success "MySSH installed to $TARGET_BIN and added to your app menu."
     print_info "AppImages need FUSE; if it won't start, install 'libfuse2' or run with --appimage-extract-and-run."
 }
 
@@ -501,12 +501,12 @@ install_gui_windows() {
     else
         "$SETUP" || true
     fi
-    print_info "Follow the installer prompts — OmnySSH will appear in the Start Menu."
+    print_info "Follow the installer prompts — MySSH will appear in the Start Menu."
 }
 
 usage() {
     cat <<EOF
-OmnySSH installer
+MySSH installer
 
 Usage: install.sh [--gui | --tui | --both]
 
@@ -557,7 +557,7 @@ main() {
     echo ""
     echo "╔═══════════════════════════════════════╗"
     echo "║                                       ║"
-    echo "║   OmnySSH Installation Script         ║"
+    echo "║   MySSH Installation Script         ║"
     echo "║   SSH Dashboard & Server Manager      ║"
     echo "║                                       ║"
     echo "╚═══════════════════════════════════════╝"
@@ -614,7 +614,7 @@ main() {
         print_info "  3. Check 'man omny' for documentation (Linux/macOS)"
     fi
     if [ "$COMPONENTS" = "gui" ] || [ "$COMPONENTS" = "both" ]; then
-        print_info "  • Launch the OmnySSH desktop app from your applications menu"
+        print_info "  • Launch the MySSH desktop app from your applications menu"
     fi
     print_info "  • Visit https://github.com/$REPO for more info"
     echo ""

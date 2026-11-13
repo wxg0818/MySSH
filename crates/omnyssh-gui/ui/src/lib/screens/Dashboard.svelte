@@ -9,7 +9,7 @@
   import { onDestroy, tick } from 'svelte';
   import { get } from 'svelte/store';
   import type { HostDto, HostInputDto } from '$lib/bindings';
-  import { Surface, Chip, StatusDot, Icon, Button, statusToken } from '$lib/theme';
+  import { Surface, StatusDot, Icon, Button, statusToken } from '$lib/theme';
   import {
     serverCards,
     filterHosts,
@@ -26,6 +26,8 @@
   import { spawnSession } from '$lib/stores/navigation';
   import { streamerMode, displayHostname } from '$lib/stores/streamer';
   import { hosts } from '$lib/stores/hosts';
+  import { hiddenHosts } from '$lib/stores/hiddenHosts';
+  import { activeEntity } from '$lib/stores/activeEntity';
   import { lastError } from '$lib/stores/notifications';
   import {
     saveHost,
@@ -68,7 +70,13 @@
   // a deep proxy would break the identity match.
   let frozen = $state.raw<HostDto[] | null>(null);
   const keyOf = $derived(orderKeys($hosts));
-  const visibleCards = $derived(onScreen(filterHosts($serverCards, query)));
+  const visibleCards = $derived(
+    onScreen(
+      filterHosts($serverCards, query).filter(
+        (card) => !$hiddenHosts.some((hidden) => hidden.name === card.host.name)
+      )
+    )
+  );
   const groups = $derived($dashboardView.groupByTag ? groupByTag(visibleCards) : []);
 
   function onScreen(cards: ServerCard[]): ServerCard[] {
@@ -180,7 +188,7 @@
       // A small threshold keeps a plain press from lifting the card.
       if (Math.hypot(drag.x - drag.x0, drag.y - drag.y0) < 4) return;
       drag.started = true;
-      frozen = onScreen($serverCards).map((c) => c.host);
+      frozen = visibleCards.map((c) => c.host);
       frame = requestAnimationFrame(edgeScroll);
     }
     track();
@@ -231,7 +239,7 @@
   }
 
   function commitMove(run: ServerCard[], from: number, to: number): void {
-    dashboardView.setOrder(moveCard(onScreen($serverCards), run, from, to, keyOf));
+    dashboardView.setOrder(moveCard(visibleCards, run, from, to, keyOf));
     announcement = `${run[from].host.name} moved to position ${to + 1} of ${run.length}`;
   }
 
@@ -541,7 +549,16 @@
     </div>
   {:else if visibleCards.length === 0}
     <div class="flex flex-col items-center justify-center gap-2 py-20 text-center">
-      <p class="text-sm text-muted">No hosts match “{query}”.</p>
+      {#if !query.trim() && $hiddenHosts.length > 0}
+        <p class="font-medium">All hosts are hidden</p>
+        <p class="text-sm text-muted">Restore a host from the HidenAccess page to show it here.</p>
+        <button type="button" class={pill} onclick={() => activeEntity.selectHidden()}>
+          <Icon name="eye" size={13} />
+          查看 HidenAccess
+        </button>
+      {:else}
+        <p class="text-sm text-muted">No hosts match “{query}”.</p>
+      {/if}
     </div>
   {:else if $dashboardView.groupByTag}
     <div class="flex flex-col gap-6">
@@ -631,7 +648,7 @@
                 </span>
               {/if}
               <!-- Auth-state reflection (tech-gui.md §4.2): a shield once password login
-                   is off; "Password on" when OmnySSH set up the key but the server still
+                   is off; "Password on" when MySSH set up the key but the server still
                    takes passwords (offers the re-run); else a plain key badge. -->
               {#if card.host.passwordAuthDisabled === true}
                 <span
@@ -724,6 +741,17 @@
           >
             <Icon name="edit" size={14} />
           </button>
+          {#if card.failure}
+            <button
+              type="button"
+              class={iconBtn}
+              title="Hide {card.host.name}"
+              aria-label="Hide {card.host.name}"
+              onclick={() => hiddenHosts.hide(card.host, card.failure)}
+            >
+              <Icon name="eye" size={14} />
+            </button>
+          {/if}
           {#if card.host.source === 'manual'}
             <button
               type="button"
@@ -780,16 +808,6 @@
           </div>
         {/if}
 
-        {#if card.topProcesses.length}
-          <ul class="space-y-1">
-            {#each card.topProcesses as proc, p (p)}
-              <li class="flex items-center justify-between gap-3 text-xs">
-                <span class="min-w-0 truncate font-mono text-muted">{proc.name}</span>
-                <span class="shrink-0 tabular-nums text-faint">{Math.round(proc.cpuPercent)}%</span>
-              </li>
-            {/each}
-          </ul>
-        {/if}
       {/if}
 
       <!-- Why it is down. It can name hosts and addresses, so streamer mode keeps it off screen.
@@ -798,17 +816,6 @@
         <p class="select-text break-words text-xs text-status-crit">
           {$streamerMode ? 'Details hidden in streamer mode' : card.failure}
         </p>
-      {/if}
-
-      <!-- Detected services -->
-      {#if card.detectedServices.length}
-        <div class="flex flex-wrap gap-1.5">
-          {#each card.detectedServices as service (service.kind)}
-            <Chip>{service.detail ? `${service.name} · ${service.detail}` : service.name}</Chip>
-          {/each}
-        </div>
-      {:else if card.servicesError}
-        <div class="text-xs text-faint">Service scan unavailable</div>
       {/if}
 
       <!-- Port forwarding: one tunnel per host carries every forward. -->
@@ -822,7 +829,7 @@
             {#if tunnel.autostart}
               <span
                 class="shrink-0 rounded-full border border-default px-1.5 py-0.5 text-[10px] text-faint"
-                title="Starts when OmnySSH opens"
+                title="Starts when MySSH opens"
               >
                 auto
               </span>

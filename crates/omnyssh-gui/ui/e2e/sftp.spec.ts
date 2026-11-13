@@ -260,6 +260,18 @@ async function complete(page: Page): Promise<void> {
   await page.evaluate(() => (window as unknown as { __completeTransfer: () => void }).__completeTransfer());
 }
 
+async function contextAction(page: Page, pane: Locator, title: string, action: string): Promise<void> {
+  await pane.getByTitle(title, { exact: true }).click({ button: 'right' });
+  await page.getByRole('menuitem', { name: action, exact: true }).click();
+}
+
+async function contextMarkedAction(page: Page, pane: Locator, action: string): Promise<void> {
+  const marked = pane.locator('button[role="checkbox"][aria-checked="true"]').first();
+  const label = await marked.getAttribute('aria-label');
+  if (!label) throw new Error('expected a marked SFTP entry');
+  await contextAction(page, pane, label.replace(/^Mark /, ''), action);
+}
+
 test('host-first: a card’s files opens SFTP and browses both sides', async ({ page }) => {
   await boot(page);
 
@@ -273,6 +285,45 @@ test('host-first: a card’s files opens SFTP and browses both sides', async ({ 
   // Both panes list their own filesystem, from distinct commands (local direct, remote event).
   await expect(localPane.getByText('notes.txt')).toBeVisible();
   await expect(remotePane.getByText('config.yml')).toBeVisible();
+  await expect(remotePane.getByRole('button', { name: 'Upload files' })).toHaveAttribute(
+    'title',
+    'Upload files'
+  );
+  await expect(remotePane.getByRole('button', { name: 'New folder' })).toHaveAttribute(
+    'title',
+    'New folder'
+  );
+  await expect(remotePane.getByRole('button', { name: 'Refresh remote' })).toHaveAttribute(
+    'title',
+    'Refresh'
+  );
+  await expect(remotePane.getByLabel('Drop files here to upload')).toBeVisible();
+});
+
+test('the remote upload icon opens a multi-file chooser and queues the selected paths', async ({
+  page
+}) => {
+  await boot(page);
+  await page.getByTitle('files on web-1').click();
+  const remotePane = page.getByRole('region', { name: 'web-1' });
+  await expect(remotePane.getByText('config.yml')).toBeVisible();
+
+  await page.evaluate(() => {
+    const internals = (window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown> };
+    }).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = (cmd, args) =>
+      cmd === 'plugin:dialog|open'
+        ? Promise.resolve(['/home/user/notes.txt'])
+        : invoke(cmd, args);
+  });
+
+  await remotePane.getByRole('button', { name: 'Upload files' }).click();
+  await expect(page.getByLabel('transfer progress')).toBeVisible();
+  expect(await uploads(page)).toEqual(['/notes.txt']);
+  await complete(page);
+  await expect(remotePane.getByText('notes.txt')).toBeVisible();
 });
 
 test('round-trip: upload a local file to the remote, then download a remote file', async ({
@@ -288,7 +339,7 @@ test('round-trip: upload a local file to the remote, then download a remote file
 
   // Upload: mark the local file, click Upload — the live progress bar shows mid-flight.
   await localPane.getByRole('checkbox', { name: 'Mark notes.txt' }).click();
-  await page.getByRole('button', { name: 'Upload' }).click();
+  await contextMarkedAction(page, localPane, 'Upload');
   await expect(page.getByLabel('transfer progress')).toBeVisible();
 
   // Complete it: op-done drains the batch, the remote pane re-lists with the new file.
@@ -298,7 +349,7 @@ test('round-trip: upload a local file to the remote, then download a remote file
 
   // Download: mark a remote file, click Download, complete — the local pane re-lists it.
   await remotePane.getByRole('checkbox', { name: 'Mark config.yml' }).click();
-  await page.getByRole('button', { name: 'Download' }).click();
+  await contextMarkedAction(page, remotePane, 'Download');
   await expect(page.getByLabel('transfer progress')).toBeVisible();
   await page.evaluate(() => (window as unknown as { __completeTransfer: () => void }).__completeTransfer());
   await expect(localPane.getByText('config.yml')).toBeVisible();
@@ -315,7 +366,7 @@ test('Cancel stops the running transfer and drops the queued ones', async ({ pag
   // A file, then a folder queued behind it.
   await localPane.getByRole('checkbox', { name: 'Mark notes.txt' }).click();
   await localPane.getByRole('checkbox', { name: 'Mark work' }).click();
-  await page.getByRole('button', { name: 'Upload' }).click();
+  await contextMarkedAction(page, localPane, 'Upload');
   const strip = page.getByLabel('transfer progress');
   await expect(strip).toBeVisible();
 
@@ -337,7 +388,7 @@ test('closing the tab mid-transfer closes its session, which stops the transfer'
   const localPane = page.getByRole('region', { name: 'Local' });
   await expect(localPane.getByText('notes.txt')).toBeVisible();
   await localPane.getByRole('checkbox', { name: 'Mark notes.txt' }).click();
-  await page.getByRole('button', { name: 'Upload' }).click();
+  await contextMarkedAction(page, localPane, 'Upload');
   await expect(page.getByLabel('transfer progress')).toBeVisible();
 
   await page.getByRole('button', { name: /^Close web-1/ }).click();
@@ -358,7 +409,7 @@ test('a transfer shows as preparing until its first tick, a folder of empty file
   await expect(remotePane.getByText('config.yml')).toBeVisible();
 
   await localPane.getByRole('checkbox', { name: 'Mark work' }).click();
-  await page.getByRole('button', { name: 'Upload' }).click();
+  await contextMarkedAction(page, localPane, 'Upload');
   const strip = page.getByLabel('transfer progress');
   await expect(strip).toContainText('Preparing work…');
   await expect(strip.getByRole('button', { name: 'Cancel transfer' })).toBeVisible();
@@ -384,7 +435,7 @@ test('a remote folder opened during a transfer shows loading, then opens', async
   await expect(remotePane.getByText('config.yml')).toBeVisible();
 
   await localPane.getByRole('checkbox', { name: 'Mark notes.txt' }).click();
-  await page.getByRole('button', { name: 'Upload' }).click();
+  await contextMarkedAction(page, localPane, 'Upload');
   await expect(page.getByLabel('transfer progress')).toBeVisible();
 
   // The listing waits behind the transfer.
@@ -410,13 +461,13 @@ test('a transfer that would replace items asks first, once for the batch', async
   await expect(remotePane.getByText('config.yml')).toBeVisible();
 
   await localPane.getByRole('checkbox', { name: 'Mark notes.txt' }).click();
-  await page.getByRole('button', { name: 'Upload' }).click();
+  await contextMarkedAction(page, localPane, 'Upload');
   await complete(page);
   await expect(remotePane.getByText('notes.txt')).toBeVisible();
 
   // notes.txt is on the server now; the folder ticked beside it is not.
   await localPane.getByRole('checkbox', { name: 'Mark work' }).click();
-  await page.getByRole('button', { name: 'Upload' }).click();
+  await contextMarkedAction(page, localPane, 'Upload');
   const ask = page.getByRole('dialog', { name: 'Replace existing items' });
   await expect(ask).toContainText(
     '1 item(s) already exist in /. Folders are merged and files with the same name are replaced.'
@@ -425,7 +476,7 @@ test('a transfer that would replace items asks first, once for the batch', async
   await expect(ask).toHaveCount(0);
   expect(await uploads(page)).toEqual(['/notes.txt']);
 
-  await page.getByRole('button', { name: 'Upload' }).click();
+  await contextMarkedAction(page, localPane, 'Upload');
   await ask.getByRole('button', { name: 'Replace' }).click();
   await expect(ask).toHaveCount(0);
   await expect(page.getByLabel('transfer progress')).toBeVisible();
@@ -443,12 +494,13 @@ test('a Replace prompt left for another tab is dropped, not brought back', async
   await page.getByRole('button', { name: 'web-1 · sftp', exact: true }).click();
 
   const localPane = page.getByRole('region', { name: 'Local' });
-  await page.getByRole('region', { name: 'web-1' }).getByRole('checkbox', { name: 'Mark config.yml' }).click();
-  await page.getByRole('button', { name: 'Download' }).click();
+  const remotePane = page.getByRole('region', { name: 'web-1' });
+  await remotePane.getByRole('checkbox', { name: 'Mark config.yml' }).click();
+  await contextMarkedAction(page, remotePane, 'Download');
   await complete(page);
   await expect(localPane.getByText('config.yml')).toBeVisible();
 
-  await page.getByRole('button', { name: 'Download' }).click();
+  await contextMarkedAction(page, remotePane, 'Download');
   const ask = page.getByRole('dialog', { name: 'Replace existing items' });
   await expect(ask).toBeVisible();
   await page.keyboard.press('Control+k');
@@ -476,7 +528,7 @@ test('a listed name that is not one plain name is refused, the rest downloads', 
   for (const name of ['a/b', './x', 'ok.log']) {
     await remotePane.getByRole('checkbox', { name: `Mark ${name}` }).click();
   }
-  await page.getByRole('button', { name: 'Download' }).click();
+  await contextMarkedAction(page, remotePane, 'Download');
   await expect(page.getByText("'a/b' is not a name that can be created here.")).toBeVisible();
   await expect(page.getByLabel('transfer progress')).toBeVisible();
   const downloads = await page.evaluate(() => (window as unknown as { __downloads: string[] }).__downloads);
@@ -490,7 +542,7 @@ test('a drop on a folder row does not ask: that folder is not on show', async ({
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(localPane.getByText('notes.txt')).toBeVisible();
   await localPane.getByRole('checkbox', { name: 'Mark notes.txt' }).click();
-  await page.getByRole('button', { name: 'Upload' }).click();
+  await contextMarkedAction(page, localPane, 'Upload');
   await complete(page);
   await expect(remotePane.getByText('notes.txt')).toBeVisible();
 
@@ -660,7 +712,7 @@ test('drag and drop: a drop on the transfer strip goes to the pane above it', as
   await expect(remotePane.getByText('config.yml')).toBeVisible();
 
   await localPane.getByRole('checkbox', { name: 'Mark notes.txt' }).click();
-  await page.getByRole('button', { name: 'Upload' }).click();
+  await contextMarkedAction(page, localPane, 'Upload');
   const strip = page.getByLabel('transfer progress');
   await expect(strip).toBeVisible();
 
@@ -836,7 +888,7 @@ test('an inactive tab’s modal never overlays another entity (§2 exactly-one-a
 
   // Open db-1's New-folder modal. The modal scrim traps the sidebar, so the ⌘K
   // navigator is the reachable way to switch entity while a modal is open.
-  await page.getByRole('button', { name: 'Folder' }).click();
+  await page.getByRole('button', { name: 'New folder' }).click();
   await expect(page.getByRole('dialog', { name: 'New folder' })).toBeVisible();
   await page.keyboard.press('Control+k');
   const palette = page.getByRole('dialog', { name: 'Command palette' });
@@ -908,7 +960,7 @@ test('Windows: the local pane switches drives, and downloads land on the chosen 
   await expect(drive).toHaveValue('D:\\');
 
   await remotePane.getByRole('checkbox', { name: 'Mark config.yml' }).click();
-  await page.getByRole('button', { name: 'Download' }).click();
+  await contextMarkedAction(page, remotePane, 'Download');
   await expect(page.getByLabel('transfer progress')).toBeVisible();
   const downloads = await page.evaluate(() => (window as unknown as { __downloads: string[] }).__downloads);
   expect(downloads).toEqual(['D:\\config.yml']);
@@ -949,7 +1001,7 @@ test('Windows: a slow drive opened during a download stays open once it is done'
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(localPane.getByText('notes.txt')).toBeVisible();
   await remotePane.getByRole('checkbox', { name: 'Mark config.yml' }).click();
-  await page.getByRole('button', { name: 'Download' }).click();
+  await contextMarkedAction(page, remotePane, 'Download');
   await expect(page.getByLabel('transfer progress')).toBeVisible();
 
   // Z: is still listing when the download ends.

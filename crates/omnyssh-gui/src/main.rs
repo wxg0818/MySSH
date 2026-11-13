@@ -2,7 +2,7 @@
 // console window alongside it. Debug builds keep the console for cargo output.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! OmnySSH Desktop entry point. Wires the tauri-specta IPC boundary (commands +
+//! MySSH Desktop entry point. Wires the tauri-specta IPC boundary (commands +
 //! events), regenerates the TypeScript bindings in dev, spawns the core-event
 //! bridge, and boots the window (tech-gui.md §3.3–§3.4).
 
@@ -17,7 +17,9 @@ mod state;
 mod tray;
 
 use commands::auth::{answer_password, unlock_identity};
-use commands::hosts::{delete_host, list_hosts, refresh_metrics, reload_hosts, save_host};
+use commands::hosts::{
+    delete_host, list_hosts, refresh_metrics, reload_hosts, save_host, test_host_connection,
+};
 use commands::keysetup::start_key_setup;
 use commands::sftp::{
     list_local_dir, list_local_roots, preview_local_file, sftp_cancel, sftp_close, sftp_delete,
@@ -97,6 +99,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
             reload_hosts,
             save_host,
             delete_host,
+            test_host_connection,
             list_snippets,
             save_snippet,
             delete_snippet,
@@ -261,6 +264,8 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         // Opens the support dialog's GitHub/Telegram links in the default browser.
         .plugin(tauri_plugin_opener::init())
+        // Native file chooser for SFTP uploads.
+        .plugin(tauri_plugin_dialog::init())
         // Restores the window's size and position between launches; the flags keep it
         // away from everything that would touch the window itself (WINDOW_STATE_FLAGS).
         .plugin(
@@ -321,7 +326,7 @@ fn main() {
                         .is_some_and(|value| value != "0"),
                 ) {
                     eprintln!(
-                        "OmnySSH: the interface never loaded — restarting once with software rendering"
+                        "MySSH: the interface never loaded — restarting once with software rendering"
                     );
                     // The restarted image claims the single-instance name again, and
                     // finding it still held it would take itself for a second launch
@@ -329,7 +334,7 @@ fn main() {
                     tauri_plugin_single_instance::destroy(&heal);
                     // `exec` returns only on failure; carry on with this process.
                     let err = exec_software_render_retry();
-                    eprintln!("OmnySSH: the restart failed ({err}) — continuing as is");
+                    eprintln!("MySSH: the restart failed ({err}) — continuing as is");
                 }
             });
 
@@ -368,7 +373,7 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("failed to launch OmnySSH Desktop")
+        .expect("failed to launch MySSH Desktop")
         .run(tray::on_run_event);
 }
 

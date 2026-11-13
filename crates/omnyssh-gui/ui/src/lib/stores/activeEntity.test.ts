@@ -30,4 +30,9 @@ describe('activeEntity — exactly one active', () => {
     activeEntity.selectDashboard();
     expect(get(activeEntity)).toEqual({ kind: 'dashboard' });
   });
+
+  it('supports the hidden-host selector', () => {
+    activeEntity.selectHidden();
+    expect(get(activeEntity)).toEqual({ kind: 'hidden' });
+  });
 });

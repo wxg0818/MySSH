@@ -381,7 +381,9 @@ describe('quick actions', () => {
       expect(s.kind).toBe(action.kind);
       expect(get(activeEntity)).toEqual({ kind: 'session', id: s.id });
     }
-    expect(get(sessions).map((s) => s.kind)).toEqual(['terminal', 'sftp']);
+    // Opening a terminal also creates its paired SFTP session for the right-side
+    // directory panel; the card's explicit Files action adds a separate full SFTP tab.
+    expect(get(sessions).map((s) => s.kind)).toEqual(['terminal', 'sftp', 'sftp']);
   });
 });
 

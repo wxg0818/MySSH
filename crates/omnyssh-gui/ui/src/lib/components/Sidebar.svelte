@@ -27,12 +27,13 @@
     if (host) spawnSession(kind, host.name);
   }
 
-  type Selector = { kind: 'dashboard' | 'snippets'; label: string; icon: IconName };
+  type Selector = { kind: 'dashboard' | 'snippets' | 'hidden'; label: string; icon: IconName };
   type Spawner = { kind: SessionKind; label: string; icon: IconName };
 
   const selectors: Selector[] = [
     { kind: 'dashboard', label: 'Dashboard', icon: 'dashboard' },
-    { kind: 'snippets', label: 'Snippets', icon: 'snippets' }
+    { kind: 'snippets', label: 'Snippets', icon: 'snippets' },
+    { kind: 'hidden', label: 'HidenAccess', icon: 'eye' }
   ];
   const spawners: Spawner[] = [
     { kind: 'sftp', label: 'SFTP', icon: 'sftp' },
@@ -55,7 +56,7 @@
   >
     {#if !$sidebarCollapsed}
       <Logo size={22} />
-      <span class="flex-1 truncate text-sm font-bold tracking-wide">OmnySSH</span>
+      <span class="flex-1 truncate text-sm font-bold tracking-wide">MySSH</span>
     {/if}
     <Button
       variant="icon"
@@ -78,8 +79,11 @@
               : ''}"
             title={sel.label}
             aria-current={$activeEntity.kind === sel.kind ? 'page' : undefined}
-            onclick={() =>
-              sel.kind === 'dashboard' ? activeEntity.selectDashboard() : activeEntity.selectSnippets()}
+            onclick={() => {
+              if (sel.kind === 'dashboard') activeEntity.selectDashboard();
+              else if (sel.kind === 'snippets') activeEntity.selectSnippets();
+              else activeEntity.selectHidden();
+            }}
           >
             <Icon name={sel.icon} />
             {#if !$sidebarCollapsed}<span class="truncate">{sel.label}</span>{/if}
@@ -103,7 +107,7 @@
 
     {#if $sessions.length > 0}
       <ul class="mt-2 min-h-0 flex-1 space-y-1 overflow-y-auto border-t border-default pt-2">
-        {#each $sessions as s (s.id)}
+        {#each $sessions.filter((s) => !(s.kind === 'sftp' && s.pairedTo != null)) as s (s.id)}
           {@const active = $activeEntity.kind === 'session' && $activeEntity.id === s.id}
           <li>
             <div
@@ -162,7 +166,7 @@
     <!-- Support/about overlay: free + open-source note and the two ways to help.
          Opens a modal, not a screen, so it holds no highlight and never becomes the
          active entity (§2). Sits left of the gear, icon-only so it survives collapse. -->
-    <Button variant="icon" title="Support OmnySSH" onclick={() => support.open()}>
+    <Button variant="icon" title="Support MySSH" onclick={() => support.open()}>
       <Icon name="telegram" />
     </Button>
     <!-- Settings is a selector-like screen; the gear holds the active highlight like

@@ -8,6 +8,7 @@
   import { onMount, onDestroy } from 'svelte';
   import { homeDir } from '@tauri-apps/api/path';
   import { getCurrentWebview } from '@tauri-apps/api/webview';
+  import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
   import { Button, Icon } from '$lib/theme';
   import Modal from '$lib/components/Modal.svelte';
   import Select from '$lib/components/Select.svelte';
@@ -47,7 +48,16 @@
     previewLocalFile
   } from '$lib/ipc/commands';
 
-  let { session, active }: { session: Session; active: boolean } = $props();
+  let {
+    session,
+    active,
+    compact = false
+  }: {
+    session: Session;
+    active: boolean;
+    /** Render only the remote directory as the terminal's right-side panel. */
+    compact?: boolean;
+  } = $props();
 
   let backendId = $state<number | undefined>(undefined);
   let openError = $state<string | undefined>(undefined);
@@ -65,6 +75,22 @@
   let prompt = $state<{ kind: 'mkdir' | 'rename'; value: string; target?: FileEntryDto } | null>(
     null
   );
+
+  type ContextAction =
+    | 'open'
+    | 'preview'
+    | 'upload'
+    | 'download'
+    | 'mkdir'
+    | 'rename'
+    | 'delete';
+  let contextMenu = $state<{
+    side: PaneSide;
+    entry: FileEntryDto;
+    files: FileEntryDto[];
+    x: number;
+    y: number;
+  } | null>(null);
 
   const view = $derived(backendId != null ? $sftp.get(backendId) : undefined);
 
@@ -85,10 +111,12 @@
   }
   const transfer = $derived(view ? transferState(view) : undefined);
 
-  // Folders transfer whole, so the Upload/Download buttons take them like files.
-  const localMarked = $derived(view ? markedEntries(view.local) : []);
+  // Folders transfer whole, so toolbar and context-menu transfers take them like files.
   const remoteMarked = $derived(view ? markedEntries(view.remote) : []);
-  const singleRemoteMark = $derived(remoteMarked.length === 1 ? remoteMarked[0] : undefined);
+
+  function closeContextMenu(): void {
+    contextMenu = null;
+  }
 
   function errMsg(err: unknown): string {
     return err instanceof Error ? err.message : String(err);
@@ -364,6 +392,7 @@
       endGesture();
       osDrop = null;
       overwrite = null;
+      closeContextMenu();
     }
   });
 
@@ -431,7 +460,9 @@
   }
 
   function onKeyDown(e: KeyboardEvent): void {
-    if (e.key === 'Escape' && drag) drag = null;
+    if (e.key !== 'Escape') return;
+    if (drag) drag = null;
+    if (contextMenu) closeContextMenu();
   }
 
   // Drops from the OS file manager, with absolute paths and a position in the webview's
@@ -490,29 +521,89 @@
     upload(items.filter((item) => item.name), dir);
   }
 
-  function guarded<T>(fn: (arg: T) => void): (arg: T) => void {
-    return (arg) => {
-      if (!swallowClick) fn(arg);
+  async function chooseUpload(): Promise<void> {
+    const dir = view?.remote.path;
+    if (dir == null) return;
+    try {
+      const selected = await openFileDialog({
+        title: 'Upload files',
+        multiple: true,
+        directory: false
+      });
+      const paths = selected == null ? [] : Array.isArray(selected) ? selected : [selected];
+      if (paths.length > 0) uploadDropped(paths, dir);
+    } catch (err) {
+      lastError.set(errMsg(err));
+    }
+  }
+
+  function openContextMenu(side: PaneSide, entry: FileEntryDto, event: MouseEvent): void {
+    if (!active || !view || entry.name === '..') return;
+    const pane = view[side];
+    const files = pane.marked.has(entry.path) ? markedEntries(pane) : [entry];
+    const menuWidth = 190;
+    const menuHeight = 300;
+    contextMenu = {
+      side,
+      entry,
+      files,
+      x: Math.max(8, Math.min(event.clientX, window.innerWidth - menuWidth - 8)),
+      y: Math.max(8, Math.min(event.clientY, window.innerHeight - menuHeight - 8))
     };
   }
 
-  function remove(): void {
+  function renameEntry(entry: FileEntryDto): void {
+    prompt = { kind: 'rename', value: entry.name, target: entry };
+  }
+
+  function remove(entries = remoteMarked): void {
     const id = backendId;
     if (id == null) return;
     enqueue(
-      remoteMarked.map((entry) => () => {
+      entries.map((entry) => () => {
         sftp.pushOp(id, { kind: 'delete', name: entry.name, refresh: 'remote' });
         void sftpDelete(id, entry.path).catch(onDispatchError(id));
       })
     );
   }
 
-  function openPrompt(kind: 'mkdir' | 'rename'): void {
-    if (kind === 'rename' && singleRemoteMark) {
-      prompt = { kind, value: singleRemoteMark.name, target: singleRemoteMark };
-    } else if (kind === 'mkdir') {
-      prompt = { kind, value: '' };
+  function runContextAction(action: ContextAction): void {
+    const menu = contextMenu;
+    if (!menu || !view) return;
+    closeContextMenu();
+    switch (action) {
+      case 'open':
+        if (menu.entry.isDir) navigate(menu.side, menu.entry);
+        break;
+      case 'preview':
+        if (!menu.entry.isDir) void preview(menu.side, menu.entry);
+        break;
+      case 'upload':
+        if (menu.side === 'local') upload(menu.files);
+        break;
+      case 'download':
+        if (menu.side === 'remote') download(menu.files);
+        break;
+      case 'mkdir':
+        if (menu.side === 'remote') openPrompt('mkdir');
+        break;
+      case 'rename':
+        if (menu.side === 'remote' && menu.files.length === 1) renameEntry(menu.files[0]);
+        break;
+      case 'delete':
+        if (menu.side === 'remote') remove(menu.files);
+        break;
     }
+  }
+
+  function guarded<T>(fn: (arg: T) => void): (arg: T) => void {
+    return (arg) => {
+      if (!swallowClick) fn(arg);
+    };
+  }
+
+  function openPrompt(kind: 'mkdir'): void {
+    if (kind === 'mkdir') prompt = { kind, value: '' };
   }
 
   function submitPrompt(): void {
@@ -554,6 +645,9 @@
     'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus ' +
     'disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent ' +
     'disabled:hover:text-muted disabled:hover:border-default';
+  const contextItem =
+    'flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm text-muted transition ' +
+    'hover:bg-surface-inset hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
   const driveSelect =
     'rounded-full border border-default bg-surface py-1 pl-2.5 text-xs font-medium text-muted ' +
     'transition hover:border-strong hover:text-fg ' +
@@ -568,6 +662,7 @@
   onpointerup={onPointerUp}
   onpointercancel={endGesture}
   onkeydown={onKeyDown}
+  onclick={closeContextMenu}
 />
 
 {#if active && drag}
@@ -584,11 +679,95 @@
   </div>
 {/if}
 
+{#if active && contextMenu}
+  {@const menu = contextMenu}
+  <div
+    role="menu"
+    aria-label="File actions"
+    tabindex="-1"
+    class="fixed z-[60] min-w-44 rounded-xl border border-default bg-surface p-1.5 shadow-soft"
+    style="left: {menu.x}px; top: {menu.y}px"
+  >
+    {#if menu.entry.isDir}
+      <button
+        type="button"
+        role="menuitem"
+        class="{contextItem}"
+        onclick={() => runContextAction('open')}
+      >
+        <Icon name="folder" size={14} />
+        Open
+      </button>
+    {:else}
+      <button
+        type="button"
+        role="menuitem"
+        class="{contextItem}"
+        onclick={() => runContextAction('preview')}
+      >
+        <Icon name="eye" size={14} />
+        Online view
+      </button>
+    {/if}
+    {#if menu.side === 'local'}
+      <button
+        type="button"
+        role="menuitem"
+        class="{contextItem}"
+        onclick={() => runContextAction('upload')}
+      >
+        <Icon name="upload" size={14} />
+        Upload
+      </button>
+    {:else}
+      <button
+        type="button"
+        role="menuitem"
+        class="{contextItem}"
+        onclick={() => runContextAction('download')}
+      >
+        <Icon name="download" size={14} />
+        Download
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="{contextItem}"
+        onclick={() => runContextAction('mkdir')}
+      >
+        <Icon name="plus" size={14} />
+        New folder
+      </button>
+      {#if menu.files.length === 1}
+        <button
+          type="button"
+          role="menuitem"
+          class="{contextItem}"
+          onclick={() => runContextAction('rename')}
+        >
+          <Icon name="edit" size={14} />
+          Rename
+        </button>
+      {/if}
+      <button
+        type="button"
+        role="menuitem"
+        class="{contextItem} text-status-crit hover:text-status-crit"
+        onclick={() => runContextAction('delete')}
+      >
+        <Icon name="trash" size={14} />
+        Delete
+      </button>
+    {/if}
+  </div>
+{/if}
+
 <!-- bg-surface fills behind the macOS traffic lights (no seam); the pt insets the
      panes below them. The select-none while dragging keeps the drag from selecting text. -->
 <div
   bind:this={root}
   class="absolute inset-0 flex flex-col bg-surface pt-[var(--titlebar-h)]
+    {compact && active ? 'left-auto right-0 w-[36%] border-l border-default' : ''}
     {active ? '' : 'hidden'} {drag ? 'cursor-grabbing select-none' : ''}"
 >
   {#if openError}
@@ -601,8 +780,9 @@
       <p class="text-sm text-muted">Connecting to {session.hostName}…</p>
     </div>
   {:else}
-    <div class="grid min-h-0 flex-1 grid-cols-2 divide-x divide-default">
-      <SftpPane
+    <div class="grid min-h-0 flex-1 {compact ? 'grid-cols-1' : 'grid-cols-2'} divide-x divide-default">
+      {#if !compact}
+        <SftpPane
         title="Local"
         side="local"
         pane={view.local}
@@ -612,6 +792,7 @@
         onToggleMark={(p) => toggleMark('local', p)}
         onPreview={guarded((e) => preview('local', e))}
         onDragStart={(entry, e) => startPress('local', entry, e)}
+        onContextMenu={(entry, e) => openContextMenu('local', entry, e)}
       >
         {#snippet toolbar()}
           {#if roots.length > 1}
@@ -633,16 +814,6 @@
           <button
             type="button"
             class={toolBtn}
-            title="Upload marked files and folders to the remote directory"
-            disabled={localMarked.length === 0}
-            onclick={() => upload(localMarked)}
-          >
-            <Icon name="upload" size={13} />
-            Upload
-          </button>
-          <button
-            type="button"
-            class={toolBtn}
             title="Refresh"
             aria-label="Refresh local"
             onclick={() => {
@@ -654,52 +825,40 @@
             <Icon name="refresh" size={13} />
           </button>
         {/snippet}
-      </SftpPane>
+        </SftpPane>
+      {/if}
 
       <SftpPane
-        title={session.hostName}
+        title={compact ? '文件管理器' : session.hostName}
         side="remote"
         pane={view.remote}
         dropActive={drag?.target?.side === 'remote' || osDrop != null}
         dropDir={drag?.target?.side === 'remote' ? drag.target.row : osDrop?.row}
+        dropZone
         onNavigate={guarded((e) => navigate('remote', e))}
         onToggleMark={(p) => toggleMark('remote', p)}
         onPreview={guarded((e) => preview('remote', e))}
         onDragStart={(entry, e) => startPress('remote', entry, e)}
+        onContextMenu={(entry, e) => openContextMenu('remote', entry, e)}
       >
         {#snippet toolbar()}
           <button
             type="button"
             class={toolBtn}
-            title="Download marked files and folders to the local directory"
-            disabled={remoteMarked.length === 0}
-            onclick={() => download(remoteMarked)}
+            title="Upload files"
+            aria-label="Upload files"
+            onclick={() => void chooseUpload()}
           >
-            <Icon name="download" size={13} />
-            Download
+            <Icon name="upload" size={13} />
           </button>
-          <button type="button" class={toolBtn} title="New folder" onclick={() => openPrompt('mkdir')}>
+          <button
+            type="button"
+            class={toolBtn}
+            title="New folder"
+            aria-label="New folder"
+            onclick={() => openPrompt('mkdir')}
+          >
             <Icon name="plus" size={13} />
-            Folder
-          </button>
-          <button
-            type="button"
-            class={toolBtn}
-            title="Rename the marked entry"
-            disabled={!singleRemoteMark}
-            onclick={() => openPrompt('rename')}
-          >
-            <Icon name="edit" size={13} />
-          </button>
-          <button
-            type="button"
-            class={toolBtn}
-            title="Delete marked entries"
-            aria-label="Delete marked entries"
-            disabled={remoteMarked.length === 0}
-            onclick={remove}
-          >
-            <Icon name="trash" size={13} />
           </button>
           <button
             type="button"

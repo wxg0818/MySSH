@@ -150,7 +150,7 @@ test('a full success says password login is off and the card shows the shield', 
   await expect(dialog).toBeVisible();
   await expect(dialog.getByText('Key login is set up and password login is off')).toBeVisible();
   await expect(dialog.getByText(/omnyssh_pw-host_ed25519/)).toBeVisible();
-  await expect(dialog.getByText('The password saved in OmnySSH was removed.')).toBeVisible();
+  await expect(dialog.getByText('The password saved in MySSH was removed.')).toBeVisible();
   expect(await startCalls(page)).toBe(1);
 
   await dialog.getByRole('button', { name: 'Done' }).click();
@@ -179,7 +179,7 @@ test('a partial run says password login is still on and offers to turn it off', 
   await badge.click();
   const rerun = page.getByRole('dialog', { name: 'Turn off password login' });
   await expect(rerun.getByText('Turn off password login on pw-host?')).toBeVisible();
-  await expect(rerun.getByText(/Reuse the login key OmnySSH made before/)).toBeVisible();
+  await expect(rerun.getByText(/Reuse the login key MySSH made before/)).toBeVisible();
   await expect(rerun.getByRole('button', { name: 'Cancel' })).toBeFocused();
   await rerun.getByRole('button', { name: 'Turn off password login' }).click();
   await expect(page.getByRole('dialog', { name: 'Key setup' })).toBeVisible();

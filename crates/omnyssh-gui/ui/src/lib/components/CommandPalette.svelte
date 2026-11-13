@@ -10,6 +10,7 @@
   import { hosts } from '$lib/stores/hosts';
   import { statuses } from '$lib/stores/statuses';
   import { sessions, sessionLabel, sessionStatusDot } from '$lib/stores/sessions';
+  import { hiddenHosts } from '$lib/stores/hiddenHosts';
   import { activeEntity } from '$lib/stores/activeEntity';
   import { spawnSession } from '$lib/stores/navigation';
   import { streamerMode, displayHostname } from '$lib/stores/streamer';
@@ -20,7 +21,15 @@
   let query = $state('');
   let selected = $state(0);
 
-  const items = $derived(paletteItems($palette.mode, $hosts, $sessions, query));
+  const items = $derived(
+    paletteItems(
+      $palette.mode,
+      $hosts,
+      $sessions,
+      query,
+      $hiddenHosts.map((host) => host.name)
+    )
+  );
   // A value-stable key over the result set: unchanged by a background status flip (same
   // ids, new objects), so the reset effect below can ignore those (see the effect).
   const itemsSignature = $derived(paletteSignature(items));

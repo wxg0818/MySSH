@@ -1,10 +1,8 @@
 <script lang="ts">
-  // OmnySSH mark. The logo is a single-colour vector, so it is rendered via a CSS
-  // mask and tinted from a theme token — it stays legible on both light and dark
-  // (ink on light, paper on dark) and never disappears into a same-colour surface.
+  // MySSH application mark, shared by the sidebar and support dialog.
   export let size = 24;
-  export let color = 'var(--accent)'; // any theme token: --accent | --text | ...
-  export let title = 'OmnySSH';
+  export let color = 'var(--accent)';
+  export let title = 'MySSH';
 </script>
 
 <span
@@ -19,8 +17,7 @@
     display: inline-block;
     width: var(--logo-size);
     height: var(--logo-size);
-    background-color: var(--logo-color);
-    -webkit-mask: url(/logo.svg) center / contain no-repeat;
-    mask: url(/logo.svg) center / contain no-repeat;
+    background: var(--logo-color) url(/myssh-icon.png) center / contain no-repeat;
+    border-radius: 22%;
   }
 </style>

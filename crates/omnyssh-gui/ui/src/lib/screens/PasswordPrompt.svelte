@@ -92,7 +92,7 @@
         />
       </label>
       <p class="text-xs text-faint">
-        Kept in memory until you quit OmnySSH, never written to disk.
+        Kept in memory until you quit MySSH, never written to disk.
       </p>
       {#if prompt.retry}
         <p class="text-xs text-status-crit">Permission denied, please try again.</p>

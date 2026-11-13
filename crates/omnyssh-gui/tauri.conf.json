@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "OmnySSH",
-  "identifier": "com.timhartmann.omnyssh",
+  "productName": "MySSH",
+  "identifier": "com.myssh.app",
   "build": {
     "frontendDist": "ui/build",
     "devUrl": "http://localhost:5173",
@@ -12,7 +12,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "OmnySSH",
+        "title": "MySSH",
         "width": 1100,
         "height": 720,
         "minWidth": 880,
@@ -44,8 +44,8 @@
       "signingIdentity": "-"
     },
     "category": "Utility",
-    "shortDescription": "Native GUI for the OmnySSH engine",
-    "longDescription": "OmnySSH Desktop — SSH dashboard, terminal, and SFTP file manager.",
+    "shortDescription": "Lightweight SSH & SFTP Client",
+    "longDescription": "MySSH — Lightweight SSH & SFTP Client.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

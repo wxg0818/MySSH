@@ -100,7 +100,7 @@
         />
       </label>
       <p class="text-xs text-faint">
-        Kept in memory until you quit OmnySSH, never written to disk. A terminal or file
+        Kept in memory until you quit MySSH, never written to disk. A terminal or file
         session that stopped on this key has to be opened again.
       </p>
       {#if error}

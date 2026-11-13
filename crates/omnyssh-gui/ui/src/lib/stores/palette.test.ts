@@ -48,6 +48,11 @@ describe('paletteItems — filter & sections', () => {
     expect(items).toHaveLength(3);
   });
 
+  it('omits hidden hosts from the Terminal/SFTP host picker', () => {
+    const items = paletteItems('pickHost', hosts, sessions, '', ['web-1']);
+    expect(items.map((item) => item.kind === 'host' && item.host.name)).toEqual(['db-1', 'web-2']);
+  });
+
   it('filters hosts by name, hostname, user and tags', () => {
     expect(paletteItems('pickHost', hosts, [], 'web').map((i) => i.kind === 'host' && i.host.name))
       .toEqual(['web-1', 'web-2']);

@@ -22,6 +22,7 @@ async function boot(page: Page): Promise<void> {
       // Backend session id -> its output channel id, so terminal_write can echo.
       const sessionChannel: Record<number, number> = {};
       let nextSession = 0;
+      let nextSftp = 0;
 
       function sendToChannel(chId: number, text: string): void {
         const cb = win[`__cb${chId}`] as ((m: unknown) => void) | undefined;
@@ -88,6 +89,31 @@ async function boot(page: Page): Promise<void> {
               return Promise.resolve(null);
             case 'terminal_close':
               return Promise.resolve(null);
+            case 'list_local_roots':
+              return Promise.resolve(['/']);
+            case 'list_local_dir':
+              return Promise.resolve([]);
+            case 'sftp_open': {
+              const sid = ++nextSftp;
+              setTimeout(() => {
+                fireEvent('sftp-connected', { sessionId: sid, hostName: args.hostName });
+                fireEvent('sftp-dir-listed', { sessionId: sid, path: '/', entries: [] });
+              }, 0);
+              return Promise.resolve(sid);
+            }
+            case 'sftp_list':
+              setTimeout(
+                () =>
+                  fireEvent('sftp-dir-listed', {
+                    sessionId: args.sessionId,
+                    path: args.path,
+                    entries: []
+                  }),
+                0
+              );
+              return Promise.resolve(null);
+            case 'sftp_close':
+              return Promise.resolve(null);
             case 'plugin:event|listen': {
               const { event, handler } = args as { event: string; handler: number };
               (listeners[event] ||= []).push(handler);
@@ -127,6 +153,12 @@ test('host-first: spawn a terminal from a card, run a command, see output, then 
   await expect(page.getByRole('button', { name: 'web-1 · terminal', exact: true })).toBeVisible();
   await expect(page.locator('.xterm')).toBeVisible();
   await expect(page.locator('.xterm-rows')).toContainText('omnyssh-ready');
+  await expect(page.getByRole('region', { name: '文件管理器' })).toBeVisible();
+  await page.locator('[data-sftp-divider]').hover();
+  await page.getByRole('button', { name: 'Hide directory panel' }).click();
+  await expect(page.getByRole('region', { name: '文件管理器' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Show directory panel' }).click();
+  await expect(page.getByRole('region', { name: '文件管理器' })).toBeVisible();
 
   // Run a command: focus the terminal input, type, press Enter -> canned output streams back.
   await page.locator('.xterm-helper-textarea').focus();
@@ -138,6 +170,7 @@ test('host-first: spawn a terminal from a card, run a command, see output, then 
   await page.getByRole('button', { name: 'Close web-1' }).click();
   await expect(page.locator('.xterm')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'web-1 · terminal', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: '文件管理器' })).toHaveCount(0);
 });
 
 test('action-first: the Terminal spawner opens the host picker, then a live terminal', async ({

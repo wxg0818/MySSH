@@ -27,6 +27,8 @@ export interface Session {
   /** The backend public session id, set once `terminal_open` resolves (tech-gui.md
    *  §3.4). Undefined while connecting; the id crossing IPC is always this public id. */
   termId?: number;
+  /** The paired SFTP/terminal session shown beside this session when available. */
+  pairedTo?: number;
 }
 
 /** The visible session label: just the host name. The type (terminal/SFTP) is already
@@ -50,6 +52,14 @@ function createSessions() {
       const session: Session = { id: nextId++, kind, hostName, status: 'connecting' };
       update((list) => [...list, session]);
       return session;
+    },
+    /** Link a terminal to its companion SFTP tab for the split workspace view. */
+    link(first: number, second: number): void {
+      update((list) =>
+        list.map((s) =>
+          s.id === first ? { ...s, pairedTo: second } : s.id === second ? { ...s, pairedTo: first } : s
+        )
+      );
     },
     /** Record the backend public id once `terminal_open` resolves (tech-gui.md §3.4). */
     setTermId(id: number, termId: number): void {

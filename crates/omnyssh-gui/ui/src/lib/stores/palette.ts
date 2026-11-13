@@ -44,11 +44,14 @@ export function paletteItems(
   mode: PaletteMode,
   hosts: HostDto[],
   sessions: Session[],
-  query: string
+  query: string,
+  hiddenNames: readonly string[] = []
 ): PaletteItem[] {
   // One row per name, the first: a session opens a name on its first host, so a second
   // row would open that one too. Deduped before the query, so no search shows the twin.
+  const hidden = new Set(hiddenNames);
   const hostRows: PaletteItem[] = firstOfEachName(hosts)
+    .filter((h) => !hidden.has(h.name))
     .filter((h) => matches(hostHaystack(h), query))
     .map((host) => ({ kind: 'host', host }));
   if (mode === 'pickHost') return hostRows;

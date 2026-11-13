@@ -147,7 +147,7 @@ test('adds a forward in the editor and the card picks it up', async ({ page }) =
   await editor.getByLabel('Forward 1 local port').fill('8080');
   await editor.getByLabel('Forward 1 remote host').fill('127.0.0.1');
   await editor.getByLabel('Forward 1 remote port').fill('80');
-  await editor.getByRole('switch', { name: 'Start tunnel when OmnySSH opens' }).click();
+  await editor.getByRole('switch', { name: 'Start tunnel when MySSH opens' }).click();
   await editor.getByRole('button', { name: 'Save' }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
 
@@ -157,7 +157,7 @@ test('adds a forward in the editor and the card picks it up', async ({ page }) =
 
   await expect(page.getByText('localhost:8080')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Start the tunnel to web-1' })).toBeVisible();
-  await expect(page.getByTitle('Starts when OmnySSH opens')).toBeVisible();
+  await expect(page.getByTitle('Starts when MySSH opens')).toBeVisible();
 });
 
 test('a half-filled forward keeps the editor open with the reason', async ({ page }) => {

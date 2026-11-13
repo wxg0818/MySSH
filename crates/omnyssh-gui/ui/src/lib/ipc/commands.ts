@@ -32,6 +32,12 @@ export async function saveHost(input: HostInputDto): Promise<void> {
   if (res.status === 'error') throw new Error(res.error.message);
 }
 
+/** Test an unsaved host form with a real SSH authentication, without persisting it. */
+export async function testHostConnection(input: HostInputDto): Promise<void> {
+  const res = await commands.testHostConnection(input);
+  if (res.status === 'error') throw new Error(res.error.message);
+}
+
 /** Delete a manual host by name. A missing / SSH-config name is a no-op success. */
 export async function deleteHost(name: string): Promise<void> {
   const res = await commands.deleteHost(name);
