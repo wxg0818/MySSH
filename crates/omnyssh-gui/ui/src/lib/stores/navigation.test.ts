@@ -16,7 +16,9 @@ describe('navigation actions', () => {
   it('spawning a session appends it and makes it active', async () => {
     const { spawnSession, sessions, activeEntity } = await fresh();
     const s = spawnSession('terminal', 'web-1');
-    expect(get(sessions)).toHaveLength(1);
+    const list = get(sessions);
+    expect(list).toHaveLength(2);
+    expect(list.find((entry) => entry.id === s.id)?.pairedTo).toBe(list.find((entry) => entry.kind === 'sftp')?.id);
     expect(get(activeEntity)).toEqual({ kind: 'session', id: s.id });
   });
 
@@ -29,7 +31,7 @@ describe('navigation actions', () => {
 
   it('closing the active session removes only it and falls back to the dashboard', async () => {
     const { spawnSession, closeSession, sessions, activeEntity } = await fresh();
-    const a = spawnSession('terminal', 'a');
+    const a = spawnSession('sftp', 'a');
     const b = spawnSession('sftp', 'b'); // b becomes the active session
     closeSession(b.id);
     expect(get(sessions).map((s) => s.id)).toEqual([a.id]);

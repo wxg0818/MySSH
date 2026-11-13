@@ -9,6 +9,7 @@
   import Modal from '$lib/components/Modal.svelte';
   import Select from '$lib/components/Select.svelte';
   import { isWindows } from '$lib/platform';
+  import { testHostConnection } from '$lib/ipc/commands';
   import { maskAddress, maskHostname, maskText, streamerMode } from '$lib/stores/streamer';
   import { bracketed, emptyForwardRow, formToInput, type HostFormFields } from './hostForm';
 
@@ -35,6 +36,10 @@
   let fields = $state<HostFormFields>({ ...initial });
   let error = $state<string | null>(null);
   let saving = $state(false);
+  let testing = $state(false);
+  let testState = $state<'idle' | 'success' | 'error'>('idle');
+  let testError = $state<string | null>(null);
+  let testGeneration = 0;
   let nameEl = $state<HTMLInputElement>();
   let hostnameEl = $state<HTMLInputElement>();
   let userEl = $state<HTMLInputElement>();
@@ -99,6 +104,38 @@
     }
   }
 
+  function invalidateTest(): void {
+    testGeneration += 1;
+    testing = false;
+    testState = 'idle';
+    testError = null;
+    error = null;
+  }
+
+  async function testConnection(): Promise<void> {
+    const result = formToInput(fields);
+    if (!result.ok) {
+      testState = 'error';
+      testError = result.error;
+      return;
+    }
+    const generation = ++testGeneration;
+    testState = 'idle';
+    testError = null;
+    testing = true;
+    try {
+      await testHostConnection(result.input);
+      if (generation === testGeneration) testState = 'success';
+    } catch (e) {
+      if (generation === testGeneration) {
+        testState = 'error';
+        testError = e instanceof Error ? e.message : String(e);
+      }
+    } finally {
+      if (generation === testGeneration) testing = false;
+    }
+  }
+
   // On edit the DTO omits identity/password (§3.4), so the fields start blank and mean
   // "keep the stored value"; on add they mean "none".
   const secretHint = $derived(mode === 'edit' ? 'Leave blank to keep the current value' : undefined);
@@ -121,6 +158,7 @@
       e.preventDefault();
       void save();
     }}
+    oninput={invalidateTest}
     class="flex min-h-0 flex-col"
   >
     <header class="border-b border-default px-5 py-3.5">
@@ -131,7 +169,7 @@
       {#if imported}
         <p class="rounded-lg bg-surface-inset px-3 py-2 text-xs text-muted">
           Imported from <span class="font-mono">~/.ssh/config</span>. Saving keeps your own copy in
-          <span class="font-mono">hosts.toml</span> and OmnySSH uses it from then on — your SSH config
+          <span class="font-mono">hosts.toml</span> and MySSH uses it from then on — your SSH config
           file is never written, and later edits to it stop showing up for this host.
         </p>
       {/if}
@@ -263,7 +301,10 @@
           aria-checked={fields.forwardAgent}
           aria-label="Forward SSH agent"
           disabled={isWindows}
-          onclick={() => (fields.forwardAgent = !fields.forwardAgent)}
+          onclick={() => {
+            invalidateTest();
+            fields.forwardAgent = !fields.forwardAgent;
+          }}
           class="relative h-6 w-11 shrink-0 rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50 {fields.forwardAgent
             ? 'bg-accent'
             : 'bg-surface-inset'}"
@@ -291,6 +332,7 @@
               type="button"
               class={smallBtn}
               onclick={() => {
+                invalidateTest();
                 fields.forwards.push(emptyForwardRow());
                 heldRows.push({ local: false, remote: false });
               }}
@@ -351,6 +393,7 @@
                 title="Remove forward {i + 1}"
                 aria-label="Remove forward {i + 1}"
                 onclick={() => {
+                  invalidateTest();
                   fields.forwards.splice(i, 1);
                   heldRows.splice(i, 1);
                 }}
@@ -365,13 +408,16 @@
             <span class="font-mono">localhost</span> is the server itself.
           </p>
           <div class="flex items-center justify-between gap-4 pt-1">
-            <span class="text-sm text-fg">Start tunnel when OmnySSH opens</span>
+            <span class="text-sm text-fg">Start tunnel when MySSH opens</span>
             <button
               type="button"
               role="switch"
               aria-checked={fields.tunnelAutostart}
-              aria-label="Start tunnel when OmnySSH opens"
-              onclick={() => (fields.tunnelAutostart = !fields.tunnelAutostart)}
+              aria-label="Start tunnel when MySSH opens"
+              onclick={() => {
+                invalidateTest();
+                fields.tunnelAutostart = !fields.tunnelAutostart;
+              }}
               class="relative h-6 w-11 shrink-0 rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {fields.tunnelAutostart
                 ? 'bg-accent'
                 : 'bg-surface-inset'}"
@@ -394,11 +440,26 @@
       {#if error}
         <p class="text-xs text-status-crit">{$maskText(error)}</p>
       {/if}
+      {#if testError}
+        <p class="text-xs text-status-crit">{$maskText(testError)}</p>
+      {/if}
     </div>
 
     <footer class="flex justify-end gap-2 border-t border-default px-5 py-3">
       <Button variant="ghost" onclick={onCancel}>Cancel</Button>
-      <Button variant="primary" type="submit" disabled={saving}>
+      <button
+        type="button"
+        class="inline-flex items-center justify-center gap-2 rounded-full border px-5 py-2.5 text-sm font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:cursor-not-allowed disabled:opacity-50 {testState ===
+          'success'
+          ? 'border-status-ok text-status-ok hover:bg-surface-inset'
+          : 'border-strong text-fg hover:bg-accent hover:text-accent-fg'}"
+        disabled={testing || saving}
+        onclick={() => void testConnection()}
+      >
+        <Icon name={testState === 'success' ? 'check' : 'key'} size={14} />
+        {testing ? 'Testing…' : testState === 'success' ? 'Success' : 'Test Connection'}
+      </button>
+      <Button variant="primary" type="submit" disabled={saving || testing}>
         {mode === 'add' ? 'Add host' : 'Save'}
       </Button>
     </footer>

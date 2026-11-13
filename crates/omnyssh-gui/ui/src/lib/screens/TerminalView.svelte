@@ -32,7 +32,16 @@
   import { isMac } from '$lib/platform';
   import type { TerminalBytes } from '$lib/bindings';
 
-  let { session, active }: { session: Session; active: boolean } = $props();
+  let {
+    session,
+    active,
+    sidePanelOpen = false
+  }: {
+    session: Session;
+    active: boolean;
+    /** Reserve the right side for the paired SFTP directory panel. */
+    sidePanelOpen?: boolean;
+  } = $props();
 
   // The Nerd Font families come after the generic `monospace`, not merely after the
   // named system ones: the named list is macOS/Windows-only, so on a Linux desktop a
@@ -273,7 +282,10 @@
 <!-- bg-surface fills behind the macOS traffic lights (no seam). Text selection stays
      disabled app-wide (app.css); the terminal is the one selectable surface, handled
      by xterm's own selection (not CSS). -->
-<div class="absolute inset-0 overflow-hidden bg-surface {active ? '' : 'hidden'}">
+<div
+  class="absolute inset-y-0 left-0 overflow-hidden bg-surface
+    {sidePanelOpen && active ? 'right-[36%]' : 'right-0'} {active ? '' : 'hidden'}"
+>
   <!-- Inset via this wrapper, not the xterm host: padding on the element xterm mounts
        into makes FitAddon over-size, sliding the last row under the status bar. The top
        inset clears the macOS traffic-light strip; the bottom gap clears the footer. -->

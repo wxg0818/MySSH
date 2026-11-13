@@ -61,6 +61,19 @@ async deleteHost(name: string) : Promise<Result<null, CommandError>> {
 }
 },
 /**
+ * Test an unsaved host form by completing a real SSH authentication and then
+ * closing the session. The host is kept local to this command: no config write,
+ * poller entry, terminal, or SFTP session is created.
+ */
+async testHostConnection(input: HostInputDto) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("test_host_connection", { input }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * List saved snippets from the shared `snippets.toml` (tech-gui.md §4.2).
  */
 async listSnippets() : Promise<Result<SnippetDto[], CommandError>> {
@@ -578,7 +591,7 @@ export type KeyPassphraseRequired = { hostName: string; keyPath: string }
  */
 export type KeySetupComplete = { hostName: string; keyPath: string; passwordOff: boolean }
 /**
- * Key setup failed (tech-gui.md §4.3). `passwordMayBeOff` is true when OmnySSH could
+ * Key setup failed (tech-gui.md §4.3). `passwordMayBeOff` is true when MySSH could
  * not confirm the server's password login is on: the rollback failed, or the disable
  * step never answered. Otherwise password login was not changed, or was restored.
  */

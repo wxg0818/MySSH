@@ -19,10 +19,12 @@
     pane,
     dropActive = false,
     dropDir,
+    dropZone = false,
     onNavigate,
     onToggleMark,
     onPreview,
     onDragStart,
+    onContextMenu,
     toolbar
   }: {
     title: string;
@@ -32,10 +34,13 @@
     dropActive?: boolean;
     /** The folder row under the pointer while this pane is the drop target. */
     dropDir?: string;
+    /** Render the persistent native-file drop target below the listing. */
+    dropZone?: boolean;
     onNavigate: (entry: FileEntryDto) => void;
     onToggleMark: (path: string) => void;
     onPreview: (entry: FileEntryDto) => void;
     onDragStart?: (entry: FileEntryDto, event: PointerEvent) => void;
+    onContextMenu?: (entry: FileEntryDto, event: MouseEvent) => void;
     toolbar?: Snippet;
   } = $props();
 
@@ -122,6 +127,10 @@
               title={entry.name}
               onclick={() => (entry.isDir ? onNavigate(entry) : onPreview(entry))}
               onpointerdown={(e) => onDragStart?.(entry, e)}
+              oncontextmenu={(e) => {
+                e.preventDefault();
+                onContextMenu?.(entry, e);
+              }}
             >
               <Icon name={entry.isDir ? 'folder' : 'file'} size={15} />
               <span class="min-w-0 flex-1 truncate {entry.isDir ? 'font-medium text-fg' : ''}">
@@ -144,4 +153,17 @@
       </ul>
     {/if}
   </div>
+
+  {#if dropZone}
+    <div
+      data-drop-zone
+      class="mx-3 mb-3 flex shrink-0 flex-col items-center justify-center gap-1 rounded-xl border border-dashed
+        px-4 py-4 text-center text-xs text-faint transition
+        {dropActive ? 'border-accent bg-surface-inset text-fg ring-2 ring-accent/30' : 'border-strong'}"
+      aria-label="Drop files here to upload"
+    >
+      <Icon name="upload" size={18} />
+      <span>Drop files or folders here to upload</span>
+    </div>
+  {/if}
 </section>

@@ -1,4 +1,4 @@
-# Contributing to OmnySSH
+# Contributing to MySSH
 
 Thank you for your interest in contributing!  This document describes the
 development workflow, coding conventions, and review process.
@@ -31,7 +31,7 @@ development workflow, coding conventions, and review process.
 **Clone and build:**
 
 ```bash
-git clone https://github.com/timhartmann7/omnyssh.git
+git clone https://github.com/wxg0818/MySSH.git
 cd omnyssh
 cargo build
 ```
@@ -192,7 +192,7 @@ size.
 
 ## 5. Commit style
 
-OmnySSH uses [Conventional Commits](https://www.conventionalcommits.org/).
+MySSH uses [Conventional Commits](https://www.conventionalcommits.org/).
 
 ```
 <type>(<optional scope>): <short summary>
@@ -258,7 +258,7 @@ chore: bump ratatui to 0.29
 
 Please open a GitHub Issue with:
 
-- OmnySSH version (`omny --version`, or Settings in the desktop app)
+- MySSH version (`omny --version`, or Settings in the desktop app)
 - OS and terminal emulator
 - Steps to reproduce
 - Expected behaviour vs. actual behaviour

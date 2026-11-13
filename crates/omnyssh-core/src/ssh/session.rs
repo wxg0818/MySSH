@@ -35,7 +35,7 @@ use tokio::time;
 use crate::ssh::client::Host;
 use crate::ssh::identity::{self, IdentityError};
 use crate::ssh::known_hosts::{self, Verdict};
-use crate::ssh::password::{self, AskPassword, Method, NoAnswer, Prompt};
+use crate::ssh::password::{self, AskPassword, Method, NoAnswer, Prompt, Prompter};
 
 // ---------------------------------------------------------------------------
 // russh Handler implementation
@@ -602,6 +602,14 @@ impl SshSession {
     /// - An unresolvable `ProxyJump` chain (cycle or too many hops)
     pub async fn connect(host: &Host) -> anyhow::Result<Self> {
         Self::connect_with(host, Passwords::Remembered).await
+    }
+
+    /// Connect and authenticate while allowing the caller to answer interactive
+    /// password prompts. This is used by one-shot connection checks that do not
+    /// create a terminal or SFTP session, but still need the same authentication
+    /// behavior as those interactive surfaces.
+    pub async fn connect_interactive(host: &Host, prompter: &mut Prompter) -> anyhow::Result<Self> {
+        Self::connect_with(host, Passwords::Ask(prompter)).await
     }
 
     /// [`SshSession::connect`] with a say over which passwords it may use.

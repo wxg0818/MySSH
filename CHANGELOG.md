@@ -1,9 +1,15 @@
 # Changelog
 
-All notable changes to OmnySSH are documented in this file.
+All notable changes to MySSH and its OmnySSH upstream are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versions follow [Semantic Versioning](https://semver.org/).
+
+---
+
+## 0.1.0 — 2026-11-13
+
+首个独立 MySSH 开发版本，包含品牌、GUI、前端交互和发布链路的基础整理。
 
 ---
 

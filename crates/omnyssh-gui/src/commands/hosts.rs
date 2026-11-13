@@ -1,8 +1,12 @@
 use tauri::{AppHandle, State};
 use tauri_specta::Event;
+use tokio::sync::mpsc;
 
 use omnyssh_core::config::{load_hosts, save_hosts};
+use omnyssh_core::event::CoreEvent;
 use omnyssh_core::ssh::client::{Host, HostSource};
+use omnyssh_core::ssh::password::Prompter;
+use omnyssh_core::ssh::session::SshSession;
 
 use crate::dto::{check_forwards, HostDto, HostInputDto};
 use crate::error::CommandError;
@@ -22,6 +26,30 @@ pub fn list_hosts(state: State<'_, GuiState>) -> Result<Vec<HostDto>, CommandErr
 #[specta::specta]
 pub fn refresh_metrics(state: State<'_, GuiState>) -> Result<(), CommandError> {
     state.refresh_metrics();
+    Ok(())
+}
+
+/// Test an unsaved host form by completing a real SSH authentication and then
+/// closing the session. The host is kept local to this command: no config write,
+/// poller entry, terminal, or SFTP session is created.
+#[tauri::command]
+#[specta::specta]
+pub async fn test_host_connection(
+    input: HostInputDto,
+    state: State<'_, GuiState>,
+) -> Result<(), CommandError> {
+    let host = Host::from(input);
+    run_connection_test(host, state.engine_sender())
+        .await
+        .map_err(|message| CommandError { message })
+}
+
+async fn run_connection_test(host: Host, engine_tx: mpsc::Sender<CoreEvent>) -> Result<(), String> {
+    let mut prompter = Prompter::new(engine_tx, host.name.clone());
+    let session = SshSession::connect_interactive(&host, &mut prompter)
+        .await
+        .map_err(|e| e.to_string())?;
+    session.disconnect().await;
     Ok(())
 }
 
@@ -196,6 +224,22 @@ mod tests {
             tunnel_autostart: false,
             forward_agent: false,
         }
+    }
+
+    #[tokio::test]
+    async fn connection_test_propagates_a_failed_ssh_dial_without_persisting() {
+        let host = Host {
+            name: "probe".to_string(),
+            hostname: "127.0.0.1".to_string(),
+            port: 1,
+            ..Host::default()
+        };
+        let (tx, _rx) = mpsc::channel(1);
+
+        let error = run_connection_test(host, tx)
+            .await
+            .expect_err("port 1 should refuse a local SSH connection");
+        assert!(error.contains("SSH connection failed"), "{error}");
     }
 
     #[test]

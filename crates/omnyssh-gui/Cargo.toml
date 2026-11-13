@@ -5,14 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "OmnySSH Desktop — native GUI for the OmnySSH engine"
+description = "MySSH Desktop — Lightweight SSH & SFTP Client"
 publish = false
 
-# Named "OmnySSH" (not lowercased) so `cargo tauri dev` — which runs this cargo binary
-# directly, not a bundle — shows "OmnySSH" as the app name (e.g. the macOS menu bar),
-# matching productName. Still distinct from the `omny` TUI binary.
+# Named "MySSH" so `cargo tauri dev` — which runs this cargo binary directly, not a
+# bundle — uses the same app name as the packaged application. Still distinct from
+# the `omny` TUI binary.
 [[bin]]
-name = "OmnySSH"
+name = "MySSH"
 path = "src/main.rs"
 
 [build-dependencies]
@@ -42,6 +42,8 @@ tauri-plugin-updater = "2"
 # Opens external URLs (the GitHub repo + Telegram channel from the support dialog) in
 # the user's default browser; the webview itself must never navigate away from the app.
 tauri-plugin-opener = "2"
+# Native file and folder chooser used by the SFTP upload action.
+tauri-plugin-dialog = "2"
 # Restores the window's size and position between launches. Registered Rust-side only,
 # so none of its commands are granted to the frontend.
 tauri-plugin-window-state = "2"
