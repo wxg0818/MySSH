@@ -228,10 +228,12 @@ mod tests {
 
     #[tokio::test]
     async fn connection_test_propagates_a_failed_ssh_dial_without_persisting() {
-        let mut host = Host::default();
-        host.name = "probe".to_string();
-        host.hostname = "127.0.0.1".to_string();
-        host.port = 1;
+        let host = Host {
+            name: "probe".to_string(),
+            hostname: "127.0.0.1".to_string(),
+            port: 1,
+            ..Host::default()
+        };
         let (tx, _rx) = mpsc::channel(1);
 
         let error = run_connection_test(host, tx)
