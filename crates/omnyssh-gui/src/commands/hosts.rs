@@ -126,6 +126,54 @@ pub async fn delete_host(name: String) -> Result<(), CommandError> {
     persist(move |hosts| remove(hosts, &name)).await
 }
 
+/// Clone a host into a new manual entry named `<name>-Copy`. The clone keeps the
+/// complete backend record, including credentials and connection options. A clone
+/// is independent of an SSH-config import, so it is persisted as a manual host and
+/// does not keep suppressing the original import.
+#[tauri::command]
+#[specta::specta]
+pub async fn clone_host(name: String, state: State<'_, GuiState>) -> Result<(), CommandError> {
+    let source = state.host_by_name(&name).ok_or_else(|| CommandError {
+        message: format!("unknown host '{name}'"),
+    })?;
+    let copy_name = format!("{name}-Copy");
+
+    // Check the merged view first, so an SSH-config entry with the target name is
+    // reported before writing hosts.toml. The on-disk check below also protects
+    // against a stale in-memory cache.
+    if state.host_by_name(&copy_name).is_some() {
+        return Err(CommandError {
+            message: format!("A host named '{copy_name}' already exists"),
+        });
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut hosts = load_hosts().map_err(|e| e.to_string())?;
+        clone_into(&mut hosts, source)?;
+        save_hosts(&hosts).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| CommandError {
+        message: format!("host clone task failed: {e}"),
+    })?
+    .map_err(|message| CommandError { message })
+}
+
+/// Return one host's stored login password. The password is deliberately absent
+/// from `HostDto`; the frontend uses this narrow command either to hydrate the
+/// explicitly opened edit form or, after the copy-password confirmation, to write
+/// the value to the system clipboard.
+#[tauri::command]
+#[specta::specta]
+pub fn host_password(name: String, state: State<'_, GuiState>) -> Result<String, CommandError> {
+    state
+        .host_by_name(&name)
+        .and_then(|host| host.password)
+        .ok_or_else(|| CommandError {
+            message: format!("No saved password for host '{name}'"),
+        })
+}
+
 /// Upsert `input` into the manual host list by name. A new name appends; an existing
 /// name is an in-place edit that **preserves every field the edit form cannot observe**
 /// — password, identity file, and proxy jump (the outbound `HostDto` omits all three,
@@ -181,6 +229,23 @@ fn upsert(hosts: &mut Vec<Host>, input: HostInputDto, imported: Option<Host>) {
 /// desired end state (absent) already holds (tech-gui.md §4.2).
 fn remove(hosts: &mut Vec<Host>, name: &str) {
     hosts.retain(|h| h.name != name);
+}
+
+/// Add a complete clone to the manually persisted list. The name collision check
+/// lives here as well as in the command so a stale frontend cache cannot overwrite
+/// an already persisted copy.
+fn clone_into(hosts: &mut Vec<Host>, source: Host) -> Result<(), String> {
+    let copy_name = format!("{}-Copy", source.name);
+    if hosts.iter().any(|host| host.name == copy_name) {
+        return Err(format!("A host named '{copy_name}' already exists"));
+    }
+
+    let mut copy = source;
+    copy.name = copy_name;
+    copy.source = HostSource::Manual;
+    copy.original_ssh_host = None;
+    hosts.push(copy);
+    Ok(())
 }
 
 /// Load the manual host list, apply `mutate`, and write it back off the async worker
@@ -249,6 +314,62 @@ mod tests {
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].name, "web");
         assert_eq!(hosts[0].source, HostSource::Manual);
+    }
+
+    #[test]
+    fn clone_keeps_connection_fields_and_changes_only_identity_metadata() {
+        let source = Host {
+            name: "web".to_string(),
+            hostname: "10.0.0.5".to_string(),
+            user: "deploy".to_string(),
+            port: 2222,
+            identity_file: Some("/keys/web".to_string()),
+            identities_only: true,
+            password: Some("keep-me".to_string()),
+            proxy_jump: Some("bastion".to_string()),
+            tags: vec!["prod".to_string()],
+            notes: Some("primary".to_string()),
+            source: HostSource::SshConfig,
+            original_ssh_host: Some("legacy-web".to_string()),
+            ..Host::default()
+        };
+        let mut hosts = vec![];
+        clone_into(&mut hosts, source).expect("clone should be added");
+
+        assert_eq!(hosts.len(), 1);
+        let copy = &hosts[0];
+        assert_eq!(copy.name, "web-Copy");
+        assert_eq!(copy.source, HostSource::Manual);
+        assert_eq!(copy.original_ssh_host, None);
+        assert_eq!(copy.hostname, "10.0.0.5");
+        assert_eq!(copy.user, "deploy");
+        assert_eq!(copy.port, 2222);
+        assert_eq!(copy.identity_file.as_deref(), Some("/keys/web"));
+        assert_eq!(copy.password.as_deref(), Some("keep-me"));
+        assert_eq!(copy.proxy_jump.as_deref(), Some("bastion"));
+        assert_eq!(copy.tags, ["prod"]);
+        assert_eq!(copy.notes.as_deref(), Some("primary"));
+    }
+
+    #[test]
+    fn clone_rejects_an_existing_copy_without_overwriting_it() {
+        let source = Host {
+            name: "web".to_string(),
+            hostname: "source.example.com".to_string(),
+            source: HostSource::Manual,
+            ..Host::default()
+        };
+        let existing = Host {
+            name: "web-Copy".to_string(),
+            hostname: "existing.example.com".to_string(),
+            source: HostSource::Manual,
+            ..Host::default()
+        };
+        let mut hosts = vec![existing];
+        let error = clone_into(&mut hosts, source).expect_err("duplicate clone must fail");
+        assert!(error.contains("web-Copy"));
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].hostname, "existing.example.com");
     }
 
     #[test]

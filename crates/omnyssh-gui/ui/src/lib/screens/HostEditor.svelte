@@ -9,7 +9,7 @@
   import Modal from '$lib/components/Modal.svelte';
   import Select from '$lib/components/Select.svelte';
   import { isWindows } from '$lib/platform';
-  import { testHostConnection } from '$lib/ipc/commands';
+  import { hostPassword, testHostConnection } from '$lib/ipc/commands';
   import { maskAddress, maskHostname, maskText, streamerMode } from '$lib/stores/streamer';
   import { bracketed, emptyForwardRow, formToInput, type HostFormFields } from './hostForm';
 
@@ -40,6 +40,7 @@
   let testState = $state<'idle' | 'success' | 'error'>('idle');
   let testError = $state<string | null>(null);
   let testGeneration = 0;
+  let passwordTouched = false;
   let nameEl = $state<HTMLInputElement>();
   let hostnameEl = $state<HTMLInputElement>();
   let userEl = $state<HTMLInputElement>();
@@ -84,8 +85,22 @@
 
   // The name is the on-disk key; a rename can't carry backend-only secrets across the
   // boundary (§3.4), so on edit it is immutable — rename by delete + re-add. Focus the
-  // first editable field accordingly.
-  onMount(() => (mode === 'add' ? nameEl : hostnameMasked ? userEl : hostnameEl)?.focus());
+  // first editable field accordingly. Password is fetched only for this explicitly
+  // opened editor; it is not included in the dashboard host DTO.
+  onMount(() => {
+    (mode === 'add' ? nameEl : hostnameMasked ? userEl : hostnameEl)?.focus();
+    if (mode === 'edit' && previousName) void loadSavedPassword(previousName);
+  });
+
+  async function loadSavedPassword(name: string): Promise<void> {
+    try {
+      const saved = await hostPassword(name);
+      if (!passwordTouched) fields.password = saved;
+    } catch {
+      // A host authenticated only by key, or an SSH-config import without a saved
+      // password, legitimately has nothing to fill into the field.
+    }
+  }
 
   async function save(): Promise<void> {
     const result = formToInput(fields);
@@ -136,8 +151,9 @@
     }
   }
 
-  // On edit the DTO omits identity/password (§3.4), so the fields start blank and mean
-  // "keep the stored value"; on add they mean "none".
+  // Identity remains intentionally blank because it is a path, while the saved login
+  // password is hydrated once the edit form opens. A blank password still means
+  // "keep the stored value"; on add it means "none".
   const secretHint = $derived(mode === 'edit' ? 'Leave blank to keep the current value' : undefined);
 
   const label = 'block space-y-1 text-xs font-medium text-muted';
@@ -237,6 +253,7 @@
           class={field}
           placeholder={secretHint ?? 'Login password, not the key passphrase'}
           autocomplete="off"
+          oninput={() => (passwordTouched = true)}
         />
       </label>
 

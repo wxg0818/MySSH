@@ -82,6 +82,13 @@ export function applyListing(pane: Pane, path: string, entries: FileEntryDto[]):
   return { ...pane, path, entries, loading: false, marked: new Set(), error: undefined };
 }
 
+/** A missing path gets a short label beside the directory; other errors keep their reason. */
+export function directoryErrorMessage(error: string): string {
+  return /no such file|not found|does not exist|enoent|not a director/i.test(error)
+    ? '目录不存在'
+    : error;
+}
+
 /** Toggle an entry's marked state (the batch transfer/delete set). */
 export function toggleMark(pane: Pane, path: string): Pane {
   const marked = new Set(pane.marked);
@@ -272,7 +279,7 @@ function createSftp() {
     },
     /** Mark a pane as loading before a listing request goes out. */
     beginLoading(id: number, side: PaneSide): void {
-      mut(id, (s) => ({ ...s, [side]: { ...s[side], loading: true } }));
+      mut(id, (s) => ({ ...s, [side]: { ...s[side], loading: true, error: undefined } }));
     },
     listing(id: number, side: PaneSide, path: string, entries: FileEntryDto[]): void {
       mut(id, (s) => ({ ...s, [side]: applyListing(s[side], path, entries) }));
@@ -306,12 +313,10 @@ function createSftp() {
     clearError(id: number): void {
       mut(id, (s) => ({ ...s, error: undefined }));
     },
-    /** A soft error (e.g. a failed listing reported as `sftp-disconnected`, §4.3). The
-     *  core emits it only for a remote `ListDir`, so clear just the remote pane's loading
-     *  (leaving it set strands it on "Loading…"); a legit in-flight local listing keeps
-     *  its own spinner. */
+    /** A failed remote listing reported as `sftp-disconnected` (§4.3). It belongs to
+     *  the path bar, not the transfer status. Keep the last successful listing visible. */
     sessionError(id: number, error: string): void {
-      mut(id, (s) => ({ ...s, error, remote: { ...s.remote, loading: false } }));
+      mut(id, (s) => ({ ...s, remote: { ...s.remote, loading: false, error } }));
     },
     remove(id: number): void {
       update((m) => {

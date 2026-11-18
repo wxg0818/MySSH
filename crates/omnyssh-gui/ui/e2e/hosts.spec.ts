@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openHostActions, selectHostAction } from './helpers/dashboard';
 
 // Host management CRUD (tech-gui.md §4.1). e2e runs against the static SPA; Tauri is
 // absent, so we stub `__TAURI_INTERNALS__` at the boundary (§6.4). The stub is
@@ -36,6 +37,8 @@ async function boot(page: Page, seed: Array<Record<string, unknown>> = HOSTS): P
           switch (cmd) {
             case 'list_hosts':
               return Promise.resolve([...state.hosts]);
+            case 'host_password':
+              return Promise.reject({ message: 'No saved password' });
             case 'reload_hosts':
               // The real command reloads + restarts pollers, then broadcasts the list.
               setTimeout(() => fire('hosts-loaded', [...state.hosts]), 0);
@@ -155,8 +158,9 @@ test('hides a failed host and restores it from the hidden-host page', async ({ p
   });
 
   const card = page.locator('[data-card]').filter({ hasText: 'web-1' });
-  await expect(card.getByRole('button', { name: 'Hide web-1' })).toBeVisible();
-  await card.getByRole('button', { name: 'Hide web-1' }).click();
+  await openHostActions(page, 'web-1');
+  await expect(card.getByRole('menuitem', { name: '隐藏' })).toBeVisible();
+  await card.getByRole('menuitem', { name: '隐藏' }).click();
   await expect(page.locator('[data-card]').filter({ hasText: 'web-1' })).toHaveCount(0);
 
   await page.getByRole('button', { name: 'HidenAccess', exact: true }).click();
@@ -171,7 +175,7 @@ test('hides a failed host and restores it from the hidden-host page', async ({ p
 test('edits a manual host in place', async ({ page }) => {
   await boot(page);
 
-  await page.getByRole('button', { name: 'Edit web-1' }).click();
+  await selectHostAction(page, 'web-1', '编辑');
   const editor = page.getByRole('dialog', { name: 'Edit host' });
   await expect(editor).toBeVisible();
   await expect(editor.getByRole('button', { name: 'Test Connection' })).toBeVisible();
@@ -193,7 +197,7 @@ test.describe('on Linux', () => {
   test('agent forwarding is off until switched on, and stays on', async ({ page }) => {
     await boot(page);
 
-    await page.getByRole('button', { name: 'Edit web-1' }).click();
+    await selectHostAction(page, 'web-1', '编辑');
     let editor = page.getByRole('dialog', { name: 'Edit host' });
     const agent = editor.getByRole('switch', { name: 'Forward SSH agent' });
     await expect(agent).toHaveAttribute('aria-checked', 'false');
@@ -201,7 +205,7 @@ test.describe('on Linux', () => {
     await editor.getByRole('button', { name: 'Save' }).click();
     await expect(page.getByRole('dialog')).toHaveCount(0);
 
-    await page.getByRole('button', { name: 'Edit web-1' }).click();
+    await selectHostAction(page, 'web-1', '编辑');
     editor = page.getByRole('dialog', { name: 'Edit host' });
     await expect(editor.getByRole('switch', { name: 'Forward SSH agent' })).toHaveAttribute(
       'aria-checked',
@@ -214,7 +218,7 @@ test.describe('on Linux', () => {
 test('agent forwarding says it is not on Windows yet', async ({ page }) => {
   await boot(page);
 
-  await page.getByRole('button', { name: 'Edit web-1' }).click();
+  await selectHostAction(page, 'web-1', '编辑');
   const editor = page.getByRole('dialog', { name: 'Edit host' });
   await expect(editor.getByRole('switch', { name: 'Forward SSH agent' })).toBeDisabled();
   await expect(editor.getByText('Not available on Windows yet.')).toBeVisible();
@@ -224,7 +228,7 @@ test('deletes a manual host after confirmation', async ({ page }) => {
   await boot(page);
   await expect(page.getByText('web-1', { exact: true })).toBeVisible();
 
-  await page.getByRole('button', { name: 'Delete web-1' }).click();
+  await selectHostAction(page, 'web-1', '删除');
   const confirm = page.getByRole('dialog', { name: 'Delete host' });
   await expect(confirm).toBeVisible();
   await confirm.getByRole('button', { name: 'Delete', exact: true }).click();
@@ -235,12 +239,10 @@ test('deletes a manual host after confirmation', async ({ page }) => {
 test('an SSH-config host is adopted by editing it', async ({ page }) => {
   await boot(page);
 
-  // The import is marked, and there is nothing here to delete: it lives in
-  // ~/.ssh/config, which this app never writes.
-  await expect(page.getByText('ssh config')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Delete imported' })).toHaveCount(0);
-
-  await page.getByRole('button', { name: 'Edit imported' }).click();
+  // An import has no delete action: it lives in ~/.ssh/config, which this app never writes.
+  const card = await openHostActions(page, 'imported');
+  await expect(card.getByRole('menuitem', { name: '删除' })).toHaveCount(0);
+  await card.getByRole('menuitem', { name: '编辑' }).click();
   const editor = page.getByRole('dialog', { name: 'Edit host' });
   await expect(editor).toBeVisible();
   // The form states what saving does, since the SSH config file itself does not change.
@@ -249,11 +251,11 @@ test('an SSH-config host is adopted by editing it', async ({ page }) => {
   await editor.getByLabel('Hostname / IP').fill('adopted.example.com');
   await editor.getByRole('button', { name: 'Save' }).click();
 
-  // Saved as a manual copy: the import badge is gone and delete is now offered.
+  // Saved as a manual copy, so its menu now offers delete.
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.getByText('root@adopted.example.com:22')).toBeVisible();
-  await expect(page.getByText('ssh config')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Delete imported' })).toHaveCount(1);
+  await openHostActions(page, 'imported');
+  await expect(card.getByRole('menuitem', { name: '删除' })).toBeVisible();
 });
 
 test('View options groups hosts under their first tag', async ({ page }) => {
@@ -337,7 +339,7 @@ test('a host with a repeated tag renders once', async ({ page }) => {
   page.on('pageerror', (e) => errors.push(e));
   await boot(page);
 
-  await page.getByRole('button', { name: 'Edit web-1' }).click();
+  await selectHostAction(page, 'web-1', '编辑');
   const editor = page.getByRole('dialog', { name: 'Edit host' });
   await expect(editor.getByText('The first tag groups the host on the dashboard.')).toBeVisible();
   await editor.getByLabel('Tags').fill('prod, prod');
@@ -382,7 +384,7 @@ test('g is ignored under a modal and while typing', async ({ page }) => {
   await expect(grouped).toBeVisible();
 });
 
-// Card order as the grips name it, top-left to bottom-right.
+// Card order as the name buttons identify it, top-left to bottom-right.
 async function cardOrder(page: Page): Promise<string[]> {
   const grips = page.getByRole('button', { name: /^Move / });
   return (await grips.evaluateAll((els) => els.map((el) => el.getAttribute('aria-label') ?? ''))).map(
@@ -390,7 +392,7 @@ async function cardOrder(page: Page): Promise<string[]> {
   );
 }
 
-// Drags a card by its grip onto the left half of another card, in small steps.
+// Drags a card by its name onto the left half of another card, in small steps.
 async function dragOnto(page: Page, host: string, onto: string): Promise<void> {
   await page.getByText(host, { exact: true }).hover();
   const grip = await page.getByRole('button', { name: `Move ${host}` }).boundingBox();
@@ -426,7 +428,7 @@ test('View options sorts by name and status with the arrow keys', async ({ page 
   await expect.poll(() => cardOrder(page)).toEqual(['api-1', 'imported', 'web-1']);
 });
 
-test('dragging a card by its grip reorders the grid and persists', async ({ page }) => {
+test('dragging a card by its name reorders the grid and persists', async ({ page }) => {
   await boot(page);
   await dragOnto(page, 'api-1', 'web-1');
   await expect.poll(() => cardOrder(page)).toEqual(['api-1', 'web-1', 'imported']);
@@ -476,7 +478,7 @@ test('a drag while sorted by name starts from the name order', async ({ page }) 
   await expect(page.getByRole('radio', { name: 'Custom' })).toHaveAttribute('aria-checked', 'true');
 });
 
-test('the grip moves a card with the keyboard, within its section when grouped', async ({ page }) => {
+test('the name button moves a card with the keyboard, within its section when grouped', async ({ page }) => {
   await boot(page);
   const grip = page.getByRole('button', { name: 'Move web-1' });
   await grip.focus();

@@ -44,6 +44,19 @@ export async function deleteHost(name: string): Promise<void> {
   if (res.status === 'error') throw new Error(res.error.message);
 }
 
+/** Clone a host into `<name>-Copy`, preserving its backend-only settings and secrets. */
+export async function cloneHost(name: string): Promise<void> {
+  const res = await commands.cloneHost(name);
+  if (res.status === 'error') throw new Error(res.error.message);
+}
+
+/** Read a saved host password for an opened edit form or an already-confirmed copy. */
+export async function hostPassword(name: string): Promise<string> {
+  const res = await commands.hostPassword(name);
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
 /** Read the saved snippets from the shared `snippets.toml`. */
 export async function listSnippets(): Promise<SnippetDto[]> {
   const res = await commands.listSnippets();

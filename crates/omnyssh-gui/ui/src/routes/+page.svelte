@@ -18,6 +18,13 @@
   import Settings from '$lib/screens/Settings.svelte';
   import TerminalView from '$lib/screens/TerminalView.svelte';
   import SftpView from '$lib/screens/SftpView.svelte';
+  import {
+    clampPanelWidth,
+    DEFAULT_PANEL_WIDTH,
+    MAX_PANEL_WIDTH,
+    MIN_PANEL_WIDTH,
+    panelWidthFromPointer
+  } from '$lib/screens/sftpPanel';
 
   onMount(async () => {
     void hiddenHosts.hydrate();
@@ -36,6 +43,10 @@
   );
   const pairedSftpId = $derived(activeTerminal?.pairedTo);
   let sidePanelVisible = $state(true);
+  let sidePanelPercent = $state(DEFAULT_PANEL_WIDTH);
+  let workspace: HTMLDivElement;
+  let dividerPointer: number | undefined;
+  let dividerDragging = $state(false);
   const sidePanelOpen = $derived(
     activeTerminal != null && pairedSftpId != null && sidePanelVisible
   );
@@ -47,16 +58,51 @@
       $activeEntity.kind === 'hidden' ||
       $activeEntity.kind === 'settings'
   );
+
+  function startDividerResize(e: PointerEvent): void {
+    if (e.button !== 0 || !workspace) return;
+    e.preventDefault();
+    dividerPointer = e.pointerId;
+    dividerDragging = true;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  }
+
+  function moveDividerResize(e: PointerEvent): void {
+    if (!dividerDragging || dividerPointer !== e.pointerId || !workspace) return;
+    const rect = workspace.getBoundingClientRect();
+    sidePanelPercent = panelWidthFromPointer(e.clientX, rect.left, rect.width);
+  }
+
+  function endDividerResize(e: PointerEvent): void {
+    if (dividerPointer !== e.pointerId) return;
+    const target = e.currentTarget as HTMLElement;
+    if (target.hasPointerCapture(e.pointerId)) target.releasePointerCapture(e.pointerId);
+    dividerPointer = undefined;
+    dividerDragging = false;
+  }
+
+  function resizeDividerByKeyboard(e: KeyboardEvent): void {
+    const step = e.shiftKey ? 5 : 2;
+    let next: number | undefined;
+    if (e.key === 'ArrowLeft') next = sidePanelPercent + step;
+    else if (e.key === 'ArrowRight') next = sidePanelPercent - step;
+    else if (e.key === 'Home') next = MAX_PANEL_WIDTH;
+    else if (e.key === 'End') next = MIN_PANEL_WIDTH;
+    if (next === undefined) return;
+    e.preventDefault();
+    sidePanelPercent = clampPanelWidth(next);
+  }
 </script>
 
 <AppShell>
-  <div class="relative h-full">
+  <div bind:this={workspace} class="relative h-full {dividerDragging ? 'select-none' : ''}">
     {#each $sessions as s (s.id)}
       {#if s.kind === 'terminal'}
         <TerminalView
           session={s}
           active={activeSessionId === s.id}
           sidePanelOpen={activeSessionId === s.id && sidePanelOpen}
+          sidePanelWidth={sidePanelPercent}
         />
       {:else}
         <SftpView
@@ -66,6 +112,7 @@
             (pairedSftpId !== s.id || sidePanelVisible)
           }
           compact={activeTerminal != null && pairedSftpId === s.id}
+          panelWidth={sidePanelPercent}
         />
       {/if}
     {/each}
@@ -74,9 +121,25 @@
       {#if sidePanelOpen}
         <div
           data-sftp-divider
-          class="group absolute inset-y-0 z-50 w-8 translate-x-1/2"
-          style="right: 36%"
+          class="group absolute inset-y-0 z-50 w-4 translate-x-1/2"
+          style:right={`${sidePanelPercent}%`}
         >
+          <button
+            type="button"
+            tabindex="0"
+            aria-label="调整文件浏览器宽度"
+            class="absolute inset-0 cursor-col-resize touch-none bg-transparent p-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus"
+            onpointerdown={startDividerResize}
+            onpointermove={moveDividerResize}
+            onpointerup={endDividerResize}
+            onpointercancel={endDividerResize}
+            onkeydown={resizeDividerByKeyboard}
+          >
+            <span
+              class="pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-default transition-colors group-hover:bg-accent"
+              class:bg-accent={dividerDragging}
+            ></span>
+          </button>
           <button
             type="button"
             class="pointer-events-none absolute left-1/2 top-1/2 grid h-8 w-8 -translate-x-1/2 -translate-y-1/2
@@ -84,6 +147,7 @@
               transition-opacity hover:bg-surface-inset hover:text-fg group-hover:pointer-events-auto group-hover:opacity-100"
             title="Hide directory panel"
             aria-label="Hide directory panel"
+            onpointerdown={(e) => e.stopPropagation()}
             onclick={() => (sidePanelVisible = false)}
           >
             <Icon name="expand" size={15} />

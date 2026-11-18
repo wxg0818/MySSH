@@ -7,29 +7,39 @@
   // `data-dir-path` are how the parent finds the pane and folder under the pointer.
   // A listing on its way dims the current one: a remote one can wait behind a transfer.
   // Semantic tokens only — no colour literals (§5.1).
-  import type { Snippet } from 'svelte';
+  import { tick, type Snippet } from 'svelte';
   import { Icon } from '$lib/theme';
+  import UploadDropZone from './UploadDropZone.svelte';
   import type { FileEntryDto } from '$lib/bindings';
-  import { formatBytes, formatDate, type Pane, type PaneSide } from '$lib/stores/sftp';
+  import { directoryErrorMessage, formatBytes, formatDate, type Pane, type PaneSide } from '$lib/stores/sftp';
   import { maskText } from '$lib/stores/streamer';
 
   let {
     title,
     side,
     pane,
+    active = true,
     dropActive = false,
     dropDir,
     dropZone = false,
     onNavigate,
     onToggleMark,
     onPreview,
+    onPathSubmit,
+    onChooseUpload,
     onDragStart,
     onContextMenu,
-    toolbar
+    onBackgroundContextMenu,
+    toolbar,
+    pathToolbar,
+    beforePath,
+    showTitle = true
   }: {
     title: string;
     side: PaneSide;
     pane: Pane;
+    /** Whether this pane belongs to the currently visible SFTP view. */
+    active?: boolean;
     /** The pane is the target of a drag in progress. */
     dropActive?: boolean;
     /** The folder row under the pointer while this pane is the drop target. */
@@ -39,62 +49,169 @@
     onNavigate: (entry: FileEntryDto) => void;
     onToggleMark: (path: string) => void;
     onPreview: (entry: FileEntryDto) => void;
+    onPathSubmit: (path: string) => void;
+    onChooseUpload?: (directory: boolean) => void;
     onDragStart?: (entry: FileEntryDto, event: PointerEvent) => void;
     onContextMenu?: (entry: FileEntryDto, event: MouseEvent) => void;
+    onBackgroundContextMenu?: (position: { clientX: number; clientY: number }) => void;
     toolbar?: Snippet;
+    /** Optional controls placed to the right of the editable path. */
+    pathToolbar?: Snippet;
+    /** Optional content shown between the toolbar and the current path. */
+    beforePath?: Snippet;
+    /** Hide the visual title while keeping the pane's accessible label. */
+    showTitle?: boolean;
   } = $props();
+
+  let editingPath = $state(false);
+  let pathDraft = $state('');
+  let pathAtEditStart = $state('');
+  let pathInput = $state<HTMLInputElement>();
+
+  async function beginPathEdit(): Promise<void> {
+    pathDraft = pane.path;
+    pathAtEditStart = pane.path;
+    editingPath = true;
+    await tick();
+    pathInput?.focus();
+    pathInput?.select();
+  }
+
+  function finishPathEdit(): void {
+    const path = pathDraft.trim();
+    if (!path) return;
+    editingPath = false;
+    onPathSubmit(path);
+  }
+
+  function cancelPathEdit(): void {
+    editingPath = false;
+    pathDraft = pane.path;
+  }
+
+  // A listing may arrive without moving focus out of the editor (for example in a
+  // native webview). Do not leave an old draft covering the newly opened directory.
+  $effect(() => {
+    if (editingPath && pane.path !== pathAtEditStart) cancelPathEdit();
+  });
 
   const rowBase =
     'flex w-full min-w-0 items-center gap-2 rounded px-2 py-1.5 text-left text-sm transition ' +
     'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
-  // The date column appears once the pane is wide enough to keep names readable. It
+  // The date column appears once this pane is wide enough to keep names readable. It
   // never wraps: under GDK_DPI_SCALE the rem it is sized in can shrink below its text.
-  const modifiedCol = 'hidden min-w-36 shrink-0 whitespace-nowrap text-right lg:inline';
+  const modifiedCol = 'min-w-36 shrink-0 whitespace-nowrap text-right';
 </script>
 
 <section
   aria-label={title}
   aria-busy={pane.loading}
   data-pane={side}
-  class="flex min-h-0 min-w-0 flex-1 flex-col transition
+  class="sftp-pane flex min-h-0 min-w-0 flex-1 flex-col transition
     {dropActive ? 'bg-surface-inset ring-2 ring-inset ring-accent' : ''}"
 >
   <header class="shrink-0 border-b border-default px-3 py-2.5">
-    <div class="flex items-center justify-between gap-2">
-      <h2
-        title={title}
-        class="truncate text-xs font-semibold uppercase tracking-[0.14em] text-muted"
-      >
-        {title}
-      </h2>
-      <div class="flex shrink-0 items-center gap-1">
-        {@render toolbar?.()}
+    {#if showTitle || toolbar}
+      <div class="sftp-header-row flex items-center justify-between gap-2">
+        {#if showTitle}
+          <h2
+            title={title}
+            class="truncate text-xs font-semibold uppercase tracking-[0.14em] text-muted"
+          >
+            {title}
+          </h2>
+        {/if}
+        {#if toolbar}
+          <div class="sftp-toolbar flex shrink-0 items-center gap-1" class:ml-auto={!showTitle}>
+            {@render toolbar()}
+          </div>
+        {/if}
       </div>
-    </div>
+    {/if}
+    {@render beforePath?.()}
     <div class="mt-1 flex items-center gap-2 text-xs text-faint">
-      <span class="min-w-0 truncate font-mono" title={pane.path}>{pane.path || '—'}</span>
+      {#if editingPath}
+        <input
+          bind:this={pathInput}
+          bind:value={pathDraft}
+          class="min-w-0 flex-1 rounded bg-surface-inset px-1.5 py-0.5 font-mono text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          aria-label="当前目录"
+          onblur={cancelPathEdit}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              finishPathEdit();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              cancelPathEdit();
+            }
+          }}
+        />
+      {:else}
+        <button
+          type="button"
+          class="min-w-0 flex-1 truncate rounded px-1.5 py-0.5 text-left font-mono text-xs text-faint transition hover:bg-surface-inset hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          title="点击编辑或复制目录路径"
+          aria-label="编辑目录路径"
+          onclick={() => void beginPathEdit()}
+        >
+          {pane.path || '—'}
+        </button>
+      {/if}
+      {#if pane.error}
+        <span
+          role="alert"
+          class="max-w-[55%] shrink truncate text-status-crit"
+          title={$maskText(directoryErrorMessage(pane.error))}
+        >{$maskText(directoryErrorMessage(pane.error))}</span>
+      {/if}
       {#if pane.loading && pane.entries.length > 0}
         <span class="shrink-0">Loading…</span>
       {/if}
+      {@render pathToolbar?.()}
     </div>
   </header>
 
-  <div class="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
-    {#if pane.error}
-      <p class="px-2 py-6 text-center text-sm text-status-crit">{$maskText(pane.error)}</p>
-    {:else if pane.loading && pane.entries.length === 0}
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions
+    The scrollable file list is keyboard-focusable so its directory menu remains
+    available with Shift+F10 or the context-menu key, including in empty folders. -->
+  <div
+    data-sftp-list
+    role="region"
+    aria-label={side === 'remote' ? '远程文件列表' : '本地文件列表'}
+    tabindex={onBackgroundContextMenu ? 0 : undefined}
+    class="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus"
+    oncontextmenu={(event) => {
+      if (!event.defaultPrevented && onBackgroundContextMenu) {
+        event.preventDefault();
+        onBackgroundContextMenu(event);
+      }
+    }}
+    onkeydown={(event) => {
+      if (
+        event.target === event.currentTarget &&
+        onBackgroundContextMenu &&
+        (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))
+      ) {
+        event.preventDefault();
+        const rect = event.currentTarget.getBoundingClientRect();
+        onBackgroundContextMenu({ clientX: rect.left + 12, clientY: rect.top + 12 });
+      }
+    }}
+  >
+    {#if pane.loading && pane.entries.length === 0}
       <p class="px-2 py-6 text-center text-sm text-faint">Loading…</p>
-    {:else if pane.entries.length === 0}
+    {:else if pane.entries.length === 0 && !pane.error}
       <p class="px-2 py-6 text-center text-sm text-faint">Empty directory</p>
-    {:else}
+    {:else if pane.entries.length > 0}
       <div
         class="flex items-center gap-2 px-2 pb-1 pl-[2.125rem] text-[0.65rem] font-semibold uppercase
           tracking-[0.12em] text-faint"
         aria-hidden="true"
       >
         <span class="min-w-0 flex-1 pl-[1.4rem]">Name</span>
-        <span class="shrink-0">Size</span>
-        <span class={modifiedCol}>Modified</span>
+        <span class="sftp-size shrink-0">Size</span>
+        <span class="sftp-modified {modifiedCol}">Modified</span>
       </div>
       <ul class="space-y-0.5 transition-opacity {pane.loading ? 'opacity-50' : ''}">
         {#each pane.entries as entry, i (i)}
@@ -137,11 +254,11 @@
                 {entry.name}
               </span>
               {#if !entry.isDir}
-                <span class="shrink-0 tabular-nums text-xs text-faint">{formatBytes(entry.size)}</span>
+                <span class="sftp-size shrink-0 tabular-nums text-xs text-faint">{formatBytes(entry.size)}</span>
               {/if}
               {#if !isParent}
                 <span
-                  class="{modifiedCol} tabular-nums text-xs text-faint"
+                  class="sftp-modified {modifiedCol} tabular-nums text-xs text-faint"
                   title={entry.modified != null ? `Modified ${formatDate(entry.modified, true)}` : undefined}
                 >
                   {formatDate(entry.modified)}
@@ -155,15 +272,37 @@
   </div>
 
   {#if dropZone}
-    <div
-      data-drop-zone
-      class="mx-3 mb-3 flex shrink-0 flex-col items-center justify-center gap-1 rounded-xl border border-dashed
-        px-4 py-4 text-center text-xs text-faint transition
-        {dropActive ? 'border-accent bg-surface-inset text-fg ring-2 ring-accent/30' : 'border-strong'}"
-      aria-label="Drop files here to upload"
-    >
-      <Icon name="upload" size={18} />
-      <span>Drop files or folders here to upload</span>
-    </div>
+    <UploadDropZone {active} {dropActive} onChoose={(directory) => onChooseUpload?.(directory)} />
   {/if}
 </section>
+
+<style>
+  .sftp-pane {
+    container-type: inline-size;
+  }
+
+  .sftp-modified {
+    display: none;
+  }
+
+  @container (min-width: 384px) {
+    .sftp-modified {
+      display: inline;
+    }
+  }
+
+  @container (max-width: 200px) {
+    .sftp-header-row {
+      flex-wrap: wrap;
+    }
+
+    .sftp-toolbar {
+      margin-left: auto;
+    }
+
+    .sftp-size {
+      display: none;
+    }
+  }
+
+</style>

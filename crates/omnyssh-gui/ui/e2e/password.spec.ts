@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openHostFiles } from './helpers/dashboard';
 
 // Login passwords (tech-gui.md §4.2/§4.3). e2e runs against the static SPA with
 // Tauri absent, so `__TAURI_INTERNALS__` is stubbed at the boundary (§6.4). The
@@ -101,7 +102,7 @@ const answers = (page: Page): Promise<Answer[]> =>
 
 test('a login without a usable key asks for the password until the server takes one', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on nas').click();
+  await openHostFiles(page, 'nas');
 
   const dialog = page.getByRole('dialog', { name: 'SSH login' });
   await expect(dialog.getByText('SSH login — nas')).toBeVisible();
@@ -129,7 +130,7 @@ test('a login without a usable key asks for the password until the server takes 
 
 test('cancelling ends the login with the reason', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on nas').click();
+  await openHostFiles(page, 'nas');
 
   const dialog = page.getByRole('dialog', { name: 'SSH login' });
   await expect(dialog.getByLabel('Password')).toBeFocused();
@@ -171,7 +172,7 @@ test('a prompt its login gave up on closes and says so when answered', async ({ 
 
 test('a click beside the dialog does not cancel the login', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on nas').click();
+  await openHostFiles(page, 'nas');
   const dialog = page.getByRole('dialog', { name: 'SSH login' });
   await expect(dialog.getByLabel('Password')).toBeFocused();
   await page.mouse.click(5, 5);
@@ -182,7 +183,7 @@ test('a click beside the dialog does not cancel the login', async ({ page }) => 
 test('streamer mode keeps the host out of the prompt', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('omnyssh-streamer-mode', 'true'));
   await boot(page);
-  await page.getByTitle('files on nas').click();
+  await openHostFiles(page, 'nas');
 
   const dialog = page.getByRole('dialog', { name: 'SSH login' });
   await expect(dialog.getByLabel('Password')).toBeFocused();

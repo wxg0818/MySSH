@@ -66,9 +66,9 @@ function rowFromForward(f: LocalForwardDto): ForwardRow {
   };
 }
 
-/** Seed the edit form from a `HostDto`. `identityFile`/`password` are intentionally
- *  blank: the DTO omits both (§3.4), so on edit they stay empty and mean "keep the
- *  stored value" — `save_host` preserves them unless the user types a new one. */
+/** Seed the edit form from a `HostDto`. The DTO omits `identityFile` and `password`,
+ *  so this pure mapper leaves both blank; `HostEditor` hydrates the saved password
+ *  separately when the user opens an edit form, while the identity path remains blank. */
 export function formFromHost(h: HostDto): HostFormFields {
   return {
     name: h.name,

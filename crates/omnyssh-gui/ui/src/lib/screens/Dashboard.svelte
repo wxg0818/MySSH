@@ -1,15 +1,13 @@
 <script lang="ts">
-  // Server-card grid (tech-gui.md §2, 2.1): one card per host with live health and
-  // detected services. Colour is reserved for semantic state — the header dot and
-  // the metric fills read from `statusToken`; everything else is ink-on-paper. The
-  // per-card `sh`/`files` buttons are the host-first spawn path (§2). Host management
+  // Server-card grid (tech-gui.md §2, 2.1): one card per host with its connection
+  // status, uptime, operating system and a host-first terminal action. Host management
   // (add/edit/delete, §4.1) lives here — there is no separate Hosts screen (§2).
   // Editing an SSH-config host adopts it into hosts.toml; the file itself is never
   // written, so only Delete stays manual-only.
   import { onDestroy, tick } from 'svelte';
   import { get } from 'svelte/store';
   import type { HostDto, HostInputDto } from '$lib/bindings';
-  import { Surface, StatusDot, Icon, Button, statusToken } from '$lib/theme';
+  import { Surface, StatusDot, Icon, Button } from '$lib/theme';
   import {
     serverCards,
     filterHosts,
@@ -26,12 +24,16 @@
   import { spawnSession } from '$lib/stores/navigation';
   import { streamerMode, displayHostname } from '$lib/stores/streamer';
   import { hosts } from '$lib/stores/hosts';
+  import { statuses } from '$lib/stores/statuses';
+  import { hostStatusDot } from '$lib/stores/palette';
   import { hiddenHosts } from '$lib/stores/hiddenHosts';
   import { activeEntity } from '$lib/stores/activeEntity';
   import { lastError } from '$lib/stores/notifications';
   import {
     saveHost,
     deleteHost,
+    cloneHost,
+    hostPassword,
     reloadHosts,
     startKeySetup,
     refreshMetrics,
@@ -44,15 +46,20 @@
   import { clampToScroller, dropTarget, scrollParent, scrollStep, swallowClick } from './cardDrag';
   import HostEditor from './HostEditor.svelte';
   import KeySetupConfirm from './KeySetupConfirm.svelte';
+  import PasswordCopyConfirm from './PasswordCopyConfirm.svelte';
   import Modal from '$lib/components/Modal.svelte';
 
   type Dialog =
     | { kind: 'add' }
     | { kind: 'edit'; host: HostDto }
     | { kind: 'delete'; host: HostDto }
+    | { kind: 'copyPassword'; host: HostDto }
     | { kind: 'keySetup'; host: HostDto; rerun: boolean };
 
   let dialog = $state<Dialog | null>(null);
+  // Only one card menu is open at a time. Management and file actions stay behind
+  // this menu while the terminal's quick-connect action remains visible.
+  let actionOpen = $state<string | null>(null);
 
   // Host search (task 6): a round toggle slides a filter field out to its left and the
   // grid filters live. Frontend-only, like the snippet search — the core stays untouched.
@@ -125,9 +132,12 @@
   function onPointerDown(e: PointerEvent): void {
     const target = e.target as Node;
     if (viewOpen && !viewPanel?.contains(target) && !viewButton?.contains(target)) closeView(true);
+    if (actionOpen && !(target instanceof Element && target.closest('[data-action-menu]'))) {
+      actionOpen = null;
+    }
   }
 
-  // Drag to reorder, by a card's grip. Pointer events with capture, not HTML5 drag and
+  // Drag to reorder, by a card's name. Pointer events with capture, not HTML5 drag and
   // drop, which Tauri's native file-drop handler swallows on Windows. A card moves only
   // within its run (its section, or the whole grid). A move under a name or status sort
   // turns it into the custom order, seeded from the screen, so the move is relative to
@@ -243,7 +253,7 @@
     announcement = `${run[from].host.name} moved to position ${to + 1} of ${run.length}`;
   }
 
-  // Keyboard reorder on the grip; focus follows the card to its new place.
+  // Keyboard reorder on the name; focus follows the card to its new place.
   async function gripKey(e: KeyboardEvent, run: ServerCard[], from: number): Promise<void> {
     const last = run.length - 1;
     const keys: Record<string, number> = {
@@ -299,6 +309,11 @@
         e.preventDefault();
         endDrag();
       }
+      return;
+    }
+    if (actionOpen && e.key === 'Escape') {
+      e.preventDefault();
+      actionOpen = null;
       return;
     }
     if (viewOpen && e.key === 'Escape') {
@@ -384,7 +399,27 @@
     dialog = null;
   }
 
-  // Shared pill used by the header/empty-state "Add host" and the per-card quick actions.
+  async function clone(name: string): Promise<void> {
+    actionOpen = null;
+    try {
+      await cloneHost(name);
+      await reloadHosts();
+    } catch (e) {
+      lastError.set(message(e));
+    }
+  }
+
+  async function copyPassword(name: string): Promise<void> {
+    dialog = null;
+    try {
+      const password = await hostPassword(name);
+      await navigator.clipboard.writeText(password);
+    } catch (e) {
+      lastError.set(message(e));
+    }
+  }
+
+  // Shared pill used by the header/empty-state "Add host".
   const pill =
     'inline-flex items-center gap-1.5 rounded-full border border-default px-2.5 py-1 text-xs ' +
     'font-medium text-muted transition hover:border-strong hover:bg-accent hover:text-accent-fg ' +
@@ -403,6 +438,11 @@
   const search =
     'min-w-0 rounded-full bg-surface-inset py-1.5 text-sm text-fg outline-none transition-all duration-200 ' +
     'placeholder:text-faint focus-visible:ring-2 focus-visible:ring-focus';
+  const menuItem =
+    'flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm text-muted transition ' +
+    'hover:bg-surface-inset hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
+  const terminalAction = QUICK_ACTIONS.find((action) => action.id === 'sh')!;
+  const filesAction = QUICK_ACTIONS.find((action) => action.id === 'files')!;
 </script>
 
 <svelte:window onkeydown={onKeydown} onpointerdown={onPointerDown} />
@@ -512,7 +552,7 @@
                   </button>
                 {/each}
               </div>
-              <p class="mt-2 text-xs text-muted">Drag a card's handle to set your own order.</p>
+              <p class="mt-2 text-xs text-muted">Drag a server name to set your own order.</p>
             </div>
           </div>
         {/if}
@@ -623,245 +663,231 @@
 <!-- `run` is the card's section (or the whole grid), which a reorder stays within. -->
 {#snippet serverCard(card: ServerCard, run: ServerCard[], i: number, grid: string | null)}
   {@const lift = lifted && lifted.grid === grid && lifted.index === i ? lifted : null}
+  {@const connection = $statuses.get(card.host.name)}
   <div
     data-card
-    class="group/card relative {lift ? 'z-20 opacity-90' : ''}"
+    class="relative {lift ? 'z-20 opacity-90' : ''}"
     style:transform={lift ? `translate(${lift.dx}px, ${lift.dy}px)` : undefined}
   >
     <Surface class="flex h-full flex-col gap-4 p-5 {lift ? 'shadow-soft' : ''}">
-      <!-- Identity, then the actions on their own row so the name and address
-           stay readable at any card width (a full row instead of sharing it). -->
+      <!-- Host identity and its management menu. -->
       <div class="flex flex-col gap-3">
         <div class="flex min-w-0 items-start gap-2.5">
-          <span class="mt-1 shrink-0">
-            <StatusDot status={card.overall} size={9} label="{card.host.name} status" />
+          <span
+            class="mt-1 shrink-0"
+            title={card.failure
+              ? $streamerMode ? 'Details hidden in streamer mode' : card.failure
+              : `Connection: ${connection?.kind ?? 'unknown'}`}
+          >
+            <StatusDot
+              status={hostStatusDot(connection)}
+              size={9}
+              label="{card.host.name} status: {connection?.kind ?? 'unknown'}"
+            />
           </span>
-          <div class="min-w-0">
-            <div class="flex min-w-0 items-center gap-2">
-              <span class="truncate font-medium" title={card.host.name}>{card.host.name}</span>
-              {#if card.host.source === 'sshConfig'}
-                <span
-                  class="shrink-0 rounded-full border border-default px-1.5 py-0.5 text-[10px] text-faint"
-                  title="Imported from ~/.ssh/config — editing saves your own copy, which takes priority"
-                >
-                  ssh config
-                </span>
-              {/if}
-              <!-- Auth-state reflection (tech-gui.md §4.2): a shield once password login
-                   is off; "Password on" when MySSH set up the key but the server still
-                   takes passwords (offers the re-run); else a plain key badge. -->
-              {#if card.host.passwordAuthDisabled === true}
-                <span
-                  class="inline-flex shrink-0 items-center rounded-full border border-default p-1 text-faint"
-                  role="img"
-                  title="Key login only"
-                  aria-label="Key login only"
-                >
-                  <Icon name="shield" size={10} />
-                </span>
-              {:else if card.host.passwordAuthDisabled === false}
-                <button
-                  type="button"
-                  class="inline-flex shrink-0 items-center gap-1 rounded-full border border-status-warn px-1.5 py-0.5 text-[10px] text-status-warn hover:bg-surface-inset"
-                  title="Key login works, but the server still accepts passwords. Turn off password login…"
-                  onclick={() => (dialog = { kind: 'keySetup', host: card.host, rerun: true })}
-                >
-                  Password on
-                </button>
-              {:else if card.host.hasKey}
-                <span
-                  class="inline-flex shrink-0 items-center gap-1 rounded-full border border-default px-1.5 py-0.5 text-[10px] text-faint"
-                  title="Key authentication configured"
-                >
-                  <Icon name="key" size={10} />
-                  key
-                </span>
-              {/if}
-            </div>
-            <div class="truncate font-mono text-xs text-faint">
+          <div class="min-w-0 flex-1">
+            <button
+              type="button"
+              data-grip
+              class="block max-w-full truncate rounded text-left font-semibold touch-none
+                focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus
+                {lift ? 'cursor-grabbing' : 'cursor-grab'}"
+              title="Drag to reorder"
+              aria-label="Move {card.host.name}"
+              aria-describedby="dashboard-reorder-help"
+              onpointerdown={(e) => gripDown(e, run, i, grid)}
+              onpointermove={gripMove}
+              onpointerup={gripUp}
+              onpointercancel={endDrag}
+              onlostpointercapture={endDrag}
+              onkeydown={(e) => gripKey(e, run, i)}
+            ><span title={card.host.name}>{card.host.name}</span></button>
+            <div
+              class="truncate font-mono text-xs text-faint"
+              title="{card.host.user}@{displayHostname(card.host.hostname, $streamerMode)}:{card.host.port}"
+            >
               {card.host.user}@{displayHostname(card.host.hostname, $streamerMode)}:{card.host
                 .port}
             </div>
           </div>
-          <button
-            type="button"
-            data-grip
-            class="{iconBtn} -mr-2 -mt-1 ml-auto shrink-0 touch-none focus-visible:opacity-100 group-hover/card:opacity-100 {lift
-              ? 'cursor-grabbing opacity-100'
-              : 'cursor-grab opacity-0'}"
-            title="Drag to reorder"
-            aria-label="Move {card.host.name}"
-            aria-describedby="dashboard-reorder-help"
-            onpointerdown={(e) => gripDown(e, run, i, grid)}
-            onpointermove={gripMove}
-            onpointerup={gripUp}
-            onpointercancel={endDrag}
-            onlostpointercapture={endDrag}
-            onkeydown={(e) => gripKey(e, run, i)}
-          >
-            <Icon name="grip" size={14} />
-          </button>
-        </div>
-        <div class="flex flex-wrap items-center gap-1.5">
-          {#each QUICK_ACTIONS as action (action.id)}
-            <button
-              type="button"
-              class={pill}
-              title="{action.label} on {card.host.name}"
-              onclick={() => spawnSession(action.kind, card.host.name)}
-            >
-              <Icon name={action.kind} size={13} />
-              {action.label}
-            </button>
-          {/each}
-          <!-- Key setup stays manual-only even though edit no longer is: it records
-               `key_setup_date`/`password_auth_disabled` through `save_hosts`, which
-               keeps manual entries only — on an import that outcome would be dropped.
-               Adopt the host first, then set up its key. -->
-          {#if card.host.source === 'manual' && !card.host.hasKey}
-            <button
-              type="button"
-              class={iconBtn}
-              title="Set up an SSH key for {card.host.name}"
-              aria-label="Set up an SSH key for {card.host.name}"
-              onclick={() => (dialog = { kind: 'keySetup', host: card.host, rerun: false })}
-            >
-              <Icon name="key" size={14} />
-            </button>
-          {/if}
-          <!-- Editing an import adopts it into hosts.toml (§4.2); ~/.ssh/config is
-               never written, so the action is offered whatever the source. Delete
-               stays manual-only: there is nothing of an import to remove here. -->
-          <button
-            type="button"
-            class={iconBtn}
-            title="Edit {card.host.name}"
-            aria-label="Edit {card.host.name}"
-            onclick={() => (dialog = { kind: 'edit', host: card.host })}
-          >
-            <Icon name="edit" size={14} />
-          </button>
-          {#if card.failure}
-            <button
-              type="button"
-              class={iconBtn}
-              title="Hide {card.host.name}"
-              aria-label="Hide {card.host.name}"
-              onclick={() => hiddenHosts.hide(card.host, card.failure)}
-            >
-              <Icon name="eye" size={14} />
-            </button>
-          {/if}
-          {#if card.host.source === 'manual'}
-            <button
-              type="button"
-              class={iconBtn}
-              title="Delete {card.host.name}"
-              aria-label="Delete {card.host.name}"
-              onclick={() => (dialog = { kind: 'delete', host: card.host })}
-            >
-              <Icon name="trash" size={14} />
-            </button>
-          {/if}
+          <div class="relative ml-auto flex shrink-0 items-start gap-1">
+            <div data-action-menu class="relative">
+              <button
+                type="button"
+                class={iconBtn}
+                title="主机操作"
+                aria-label="主机操作"
+                aria-haspopup="menu"
+                aria-expanded={actionOpen === card.host.name}
+                onclick={() => (actionOpen = actionOpen === card.host.name ? null : card.host.name)}
+              >
+                <Icon name="more" size={16} />
+              </button>
+              {#if actionOpen === card.host.name}
+                <div
+                  role="menu"
+                  aria-label="{card.host.name} 操作"
+                  tabindex="-1"
+                  class="absolute right-0 top-9 z-40 min-w-44 rounded-xl border border-default bg-surface-raised p-1.5 shadow-soft"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class={menuItem}
+                    aria-label="文件管理 {card.host.name}"
+                    onclick={() => {
+                      actionOpen = null;
+                      spawnSession(filesAction.kind, card.host.name);
+                    }}
+                  >
+                    <Icon name="sftp" size={16} />
+                    文件管理
+                  </button>
+                  {#if card.tunnel}
+                    {@const tunnel = card.tunnel}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class={menuItem}
+                      aria-label="{tunnel.running ? '停止' : '启动'} {card.host.name} 的隧道"
+                      title={[
+                        tunnel.label,
+                        ...(tunnel.autostart ? ['Starts when MySSH opens'] : []),
+                        ...tunnel.forwards.map((forward) =>
+                          `${forwardListen(forward, $streamerMode)} → ${forwardTarget(forward, $streamerMode)}`
+                        ),
+                        ...(tunnel.message ? [$streamerMode ? 'Details hidden in streamer mode' : tunnel.message] : [])
+                      ].join('\n')}
+                      onclick={() => {
+                        actionOpen = null;
+                        void toggleTunnel(card.host.name, tunnel.running);
+                      }}
+                    >
+                      <Icon name="tunnel" size={16} />
+                      {tunnel.running ? '停止隧道' : '启动隧道'}
+                      <span class="ml-auto text-xs text-faint">{tunnel.label}</span>
+                    </button>
+                  {/if}
+                  {#if card.host.passwordAuthDisabled === false}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class={menuItem}
+                      onclick={() => {
+                        actionOpen = null;
+                        dialog = { kind: 'keySetup', host: card.host, rerun: true };
+                      }}
+                    >
+                      <Icon name="key" size={16} />
+                      密钥
+                    </button>
+                  {:else if card.host.source === 'manual' && !card.host.hasKey}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class={menuItem}
+                      onclick={() => {
+                        actionOpen = null;
+                        dialog = { kind: 'keySetup', host: card.host, rerun: false };
+                      }}
+                    >
+                      <Icon name="key" size={16} />
+                      密钥
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class={menuItem}
+                    onclick={() => {
+                      actionOpen = null;
+                      dialog = { kind: 'edit', host: card.host };
+                    }}
+                  >
+                    <Icon name="edit" size={16} />
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class={menuItem}
+                    onclick={() => {
+                      actionOpen = null;
+                      dialog = { kind: 'copyPassword', host: card.host };
+                    }}
+                  >
+                    <Icon name="key" size={16} />
+                    复制密码
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class={menuItem}
+                    onclick={() => void clone(card.host.name)}
+                  >
+                    <Icon name="copy" size={16} />
+                    克隆
+                  </button>
+                  {#if card.failure}
+                    <p class="select-text break-words px-3 py-2 text-xs text-status-crit">
+                      {$streamerMode ? 'Details hidden in streamer mode' : card.failure}
+                    </p>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class={menuItem}
+                      onclick={() => {
+                        actionOpen = null;
+                        hiddenHosts.hide(card.host, card.failure);
+                      }}
+                    >
+                      <Icon name="eye" size={16} />
+                      隐藏
+                    </button>
+                  {/if}
+                  {#if card.host.source === 'manual'}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="{menuItem} text-status-crit hover:text-status-crit"
+                      onclick={() => {
+                        actionOpen = null;
+                        dialog = { kind: 'delete', host: card.host };
+                      }}
+                    >
+                      <Icon name="trash" size={16} />
+                      删除
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          </div>
         </div>
       </div>
 
-      <!-- Reachability, live metrics, or an offline state -->
-      {#if card.reachability}
-        <div
-          class="rounded-lg bg-surface-inset px-3 py-3 text-center text-xs"
-          style="color: {statusToken(card.overall)};"
-        >
-          {card.reachability}{card.host.monitorPort ? ` · port ${card.host.monitorPort}` : ''}
-        </div>
-      {:else if card.offline}
-        <div class="rounded-lg bg-surface-inset px-3 py-3 text-center text-xs text-faint">offline</div>
-      {:else}
-        <div class="space-y-2">
-          {#each card.metricRows as row (row.label)}
-            <div class="flex items-center gap-3">
-              <span class="w-9 shrink-0 text-[11px] uppercase tracking-wider text-faint">{row.label}</span>
-              <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-inset">
-                {#if row.percent != null}
-                  <div
-                    class="h-full rounded-full"
-                    style="width: {Math.min(row.percent, 100)}%; background-color: {statusToken(row.status)};"
-                  ></div>
-                {/if}
-              </div>
-              <span
-                class="w-10 shrink-0 text-right text-xs tabular-nums {row.percent == null
-                  ? 'text-faint'
-                  : 'text-muted'}"
-              >
-                {row.percent != null ? `${Math.round(row.percent)}%` : '—'}
-              </span>
-            </div>
-          {/each}
-        </div>
+      <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 border-t border-default pt-4 text-xs text-muted">
+        <span class="inline-flex shrink-0 items-center gap-1.5" aria-label="运行时间">
+          <Icon name="clock" size={15} />
+          <span>up {card.uptime ?? '—'}</span>
+        </span>
+        <span aria-hidden="true" class="h-3 border-l border-default"></span>
+        <span class="inline-flex min-w-0 flex-1 items-center gap-1.5" aria-label="系统信息">
+          <Icon name="monitor" size={15} />
+          <span class="min-w-0 break-words" title={card.osInfo ?? undefined}>{card.osInfo ?? '—'}</span>
+        </span>
+      </div>
 
-        {#if card.uptime || card.osInfo}
-          <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
-            {#if card.uptime}<span>up {card.uptime}</span>{/if}
-            {#if card.uptime && card.osInfo}<span class="text-faint">·</span>{/if}
-            {#if card.osInfo}<span class="min-w-0 truncate">{card.osInfo}</span>{/if}
-          </div>
-        {/if}
-
-      {/if}
-
-      <!-- Why it is down. It can name hosts and addresses, so streamer mode keeps it off screen.
-           Selectable: a refused host key comes with a command to copy. -->
-      {#if card.failure}
-        <p class="select-text break-words text-xs text-status-crit">
-          {$streamerMode ? 'Details hidden in streamer mode' : card.failure}
-        </p>
-      {/if}
-
-      <!-- Port forwarding: one tunnel per host carries every forward. -->
-      {#if card.tunnel}
-        {@const tunnel = card.tunnel}
-        <div class="space-y-2 border-t border-default pt-3">
-          <div class="flex items-center gap-2">
-            <span class="text-faint"><Icon name="tunnel" size={13} /></span>
-            <StatusDot status={tunnel.dot} size={7} label="{card.host.name} tunnel {tunnel.label}" />
-            <span class="text-xs text-muted">{tunnel.label}</span>
-            {#if tunnel.autostart}
-              <span
-                class="shrink-0 rounded-full border border-default px-1.5 py-0.5 text-[10px] text-faint"
-                title="Starts when MySSH opens"
-              >
-                auto
-              </span>
-            {/if}
-            <button
-              type="button"
-              class="{pill} ml-auto"
-              title="{tunnel.running ? 'Stop' : 'Start'} the tunnel to {card.host.name}"
-              aria-label="{tunnel.running ? 'Stop' : 'Start'} the tunnel to {card.host.name}"
-              onclick={() => toggleTunnel(card.host.name, tunnel.running)}
-            >
-              <Icon name={tunnel.running ? 'close' : 'play'} size={12} />
-              {tunnel.running ? 'Stop' : 'Start'}
-            </button>
-          </div>
-          <ul class="space-y-1">
-            {#each tunnel.forwards as forward, f (f)}
-              <li class="flex min-w-0 items-center gap-1.5 font-mono text-xs text-muted">
-                <span class="truncate">{forwardListen(forward, $streamerMode)}</span>
-                <span class="shrink-0 text-faint">→</span>
-                <span class="truncate">{forwardTarget(forward, $streamerMode)}</span>
-              </li>
-            {/each}
-          </ul>
-          <!-- The reason names hosts and addresses, so streamer mode keeps it off screen. -->
-          {#if tunnel.message}
-            <p class="break-words text-xs {tunnel.running ? 'text-faint' : 'text-status-crit'}">
-              {$streamerMode ? 'Details hidden in streamer mode' : tunnel.message}
-            </p>
-          {/if}
-        </div>
-      {/if}
+      <button
+        type="button"
+        class="mt-auto inline-flex w-full items-center justify-center gap-2 rounded-xl border border-connect-border bg-connect-surface px-3 py-2.5 text-sm font-semibold text-connect transition-colors hover:bg-connect-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-connect"
+        title="快速连接 {card.host.name}"
+        aria-label="快速连接 {card.host.name}"
+        onclick={() => spawnSession(terminalAction.kind, card.host.name)}
+      >
+        <Icon name="link" size={17} />
+        快速连接
+      </button>
     </Surface>
   </div>
 {/snippet}
@@ -884,6 +910,12 @@
     {host}
     rerun={dialog.rerun}
     onConfirm={() => confirmKeySetup(host)}
+    onCancel={() => (dialog = null)}
+  />
+{:else if dialog?.kind === 'copyPassword'}
+  {@const host = dialog.host}
+  <PasswordCopyConfirm
+    onConfirm={() => void copyPassword(host.name)}
     onCancel={() => (dialog = null)}
   />
 {:else if dialog?.kind === 'delete'}

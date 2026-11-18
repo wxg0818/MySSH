@@ -5,6 +5,7 @@ import {
   sftp,
   newSession,
   applyListing,
+  directoryErrorMessage,
   toggleMark,
   markedEntries,
   mergeRefresh,
@@ -373,16 +374,36 @@ describe('sftp store', () => {
     sftp.remove(1);
   });
 
-  it('sessionError clears the remote pane loading so a failed listing never sticks, but leaves a live local load', () => {
+  it('keeps a failed remote listing beside its path without hiding prior contents or transfer errors', () => {
     sftp.open(1, 'web-1');
+    sftp.listing(1, 'remote', '/srv', [entry('logs', true)]);
+    sftp.pushOp(1, { kind: 'delete', name: 'logs', refresh: 'remote' });
+    sftp.opDone(1, false, 'Permission denied');
     sftp.beginLoading(1, 'remote');
     sftp.beginLoading(1, 'local');
-    sftp.sessionError(1, 'ListDir failed: connection reset');
+    sftp.sessionError(1, "ListDir failed: read remote dir '/missing': No such file");
     const s = get(sftp).get(1);
-    expect(s?.error).toBe('ListDir failed: connection reset');
+    expect(s?.error).toBe('Permission denied');
+    expect(s?.remote.error).toContain('No such file');
+    expect(directoryErrorMessage(s!.remote.error!)).toBe('目录不存在');
+    expect(s?.remote.path).toBe('/srv');
+    expect(s?.remote.entries.map((entry) => entry.name)).toEqual(['logs']);
     expect(s?.remote.loading).toBe(false);
     // A remote failure must not drop a legitimately in-flight local listing's spinner.
     expect(s?.local.loading).toBe(true);
+
+    sftp.beginLoading(1, 'remote');
+    expect(get(sftp).get(1)?.remote.error).toBeUndefined();
+    expect(get(sftp).get(1)?.error).toBe('Permission denied');
+    sftp.listing(1, 'remote', '/etc', [entry('hosts')]);
+    expect(get(sftp).get(1)?.remote.path).toBe('/etc');
     sftp.remove(1);
+  });
+
+  it('preserves the actual reason for non-missing directory errors', () => {
+    expect(directoryErrorMessage('ListDir failed: Permission denied')).toBe(
+      'ListDir failed: Permission denied'
+    );
+    expect(directoryErrorMessage('Not a directory')).toBe('目录不存在');
   });
 });

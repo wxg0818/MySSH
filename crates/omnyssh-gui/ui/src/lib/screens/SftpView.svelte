@@ -5,7 +5,7 @@
   // sftp_* commands, and reads its per-session state from the sftp store (fed by the
   // `sftp-*` events, §3.4). Local browsing uses list_local_dir (returns directly);
   // remote uses sftp_list (arrives as an event). Semantic tokens only (§5.1).
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
   import { homeDir } from '@tauri-apps/api/path';
   import { getCurrentWebview } from '@tauri-apps/api/webview';
   import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
@@ -13,6 +13,8 @@
   import Modal from '$lib/components/Modal.svelte';
   import Select from '$lib/components/Select.svelte';
   import SftpPane from './SftpPane.svelte';
+  import HostResources from './HostResources.svelte';
+  import { DEFAULT_PANEL_WIDTH } from './sftpPanel';
   import type { FileEntryDto } from '$lib/bindings';
   import { sessions, type Session } from '$lib/stores/sessions';
   import {
@@ -51,18 +53,23 @@
   let {
     session,
     active,
-    compact = false
+    compact = false,
+    panelWidth = DEFAULT_PANEL_WIDTH
   }: {
     session: Session;
     active: boolean;
     /** Render only the remote directory as the terminal's right-side panel. */
     compact?: boolean;
+    /** Width percentage of the right-hand directory panel. */
+    panelWidth?: number;
   } = $props();
 
   let backendId = $state<number | undefined>(undefined);
   let openError = $state<string | undefined>(undefined);
   let destroyed = false;
   let mirrored: string | undefined;
+  let choosingDownload = false;
+  let downloadSelectionGeneration = 0;
 
   // Queued mutations, dispatched one at a time (see the pump effect). The core's SFTP
   // command channel is bounded and drops on overflow, so a large batch fired at once
@@ -86,11 +93,13 @@
     | 'delete';
   let contextMenu = $state<{
     side: PaneSide;
-    entry: FileEntryDto;
+    entry?: FileEntryDto;
     files: FileEntryDto[];
     x: number;
     y: number;
   } | null>(null);
+  let contextMenuElement = $state<HTMLDivElement>();
+  let contextReturnFocus: HTMLElement | null = null;
 
   const view = $derived(backendId != null ? $sftp.get(backendId) : undefined);
 
@@ -114,8 +123,10 @@
   // Folders transfer whole, so toolbar and context-menu transfers take them like files.
   const remoteMarked = $derived(view ? markedEntries(view.remote) : []);
 
-  function closeContextMenu(): void {
+  function closeContextMenu(refocus = false): void {
     contextMenu = null;
+    if (refocus) contextReturnFocus?.focus();
+    contextReturnFocus = null;
   }
 
   function errMsg(err: unknown): string {
@@ -241,6 +252,11 @@
     else refreshRemote(entry.path);
   }
 
+  function navigateToPath(side: PaneSide, path: string): void {
+    if (side === 'local') void refreshLocal(path);
+    else refreshRemote(path);
+  }
+
   function toggleMark(side: PaneSide, path: string): void {
     if (backendId != null) sftp.toggleMark(backendId, side, path);
   }
@@ -291,10 +307,16 @@
   // A transfer held back until the user agrees to replace what is there.
   let overwrite = $state<{ count: number; dir: string; run: () => void } | null>(null);
 
-  // Runs a transfer of `names` into `dir`, asking first when the listing on show there
+  // Runs a transfer of `names` into `dir`, asking first when the destination listing
   // already has some of them. A folder row's listing is unknown, so a drop on one goes.
   // Two items bound for one name do not go: the second would replace the first unasked.
-  function unlessClashing(side: PaneSide, names: string[], dir: string, run: () => void): void {
+  function unlessClashing(
+    side: PaneSide,
+    names: string[],
+    dir: string,
+    run: () => void,
+    destinationEntries?: FileEntryDto[]
+  ): void {
     const pane = view?.[side];
     const caseless = side === 'local' && (isWindows || isMac);
     const twice = repeatedName(names, caseless);
@@ -302,7 +324,8 @@
       lastError.set(`Two of the items would both be '${twice}' in ${dir}.`);
       return;
     }
-    const count = pane?.path === dir ? clashCount(names, pane.entries, caseless) : 0;
+    const entries = destinationEntries ?? (pane?.path === dir ? pane.entries : []);
+    const count = clashCount(names, entries, caseless);
     if (count > 0) overwrite = { count, dir, run };
     else run();
   }
@@ -330,21 +353,58 @@
   }
 
   // The local path is the listed name joined onto `dir`, so only a plain name goes.
-  function download(files: FileEntryDto[], dir = view?.local.path): void {
+  function download(
+    files: FileEntryDto[],
+    dir = view?.local.path,
+    destinationEntries?: FileEntryDto[]
+  ): void {
     const id = backendId;
     if (id == null || !view || dir == null) return;
     const odd = files.find((file) => !isPlainName(file.name, isWindows));
     if (odd) lastError.set(`'${odd.name}' is not a name that can be created here.`);
     const plain = files.filter((file) => isPlainName(file.name, isWindows));
-    unlessClashing('local', plain.map((file) => file.name), dir, () =>
-      enqueue(
-        plain.map((file) => () => {
-          sftp.pushOp(id, { kind: 'download', name: file.name, refresh: 'local' });
-          void sftpDownload(id, joinLocal(dir, file.name), file.path).catch(onDispatchError(id));
-        }),
-        true
-      )
+    unlessClashing(
+      'local',
+      plain.map((file) => file.name),
+      dir,
+      () =>
+        enqueue(
+          plain.map((file) => () => {
+            sftp.pushOp(id, { kind: 'download', name: file.name, refresh: 'local' });
+            void sftpDownload(id, joinLocal(dir, file.name), file.path).catch(onDispatchError(id));
+          }),
+          true
+        ),
+      destinationEntries
     );
+  }
+
+  // A context-menu download can target any local directory, including one not shown
+  // in the local pane. Read that directory so the existing replace prompt still works.
+  async function chooseDownload(files: FileEntryDto[]): Promise<void> {
+    const id = backendId;
+    const defaultPath = view?.local.path;
+    if (!active || destroyed || id == null || !view || choosingDownload || files.length === 0) return;
+    const generation = ++downloadSelectionGeneration;
+    const stillActive = () =>
+      active && !destroyed && backendId === id && generation === downloadSelectionGeneration;
+    choosingDownload = true;
+    try {
+      const directory = await openFileDialog({
+        title: '选择下载目录',
+        directory: true,
+        multiple: false,
+        recursive: true,
+        defaultPath: defaultPath || undefined
+      });
+      if (!directory || !stillActive()) return;
+      const entries = await listLocalDir(directory);
+      if (stillActive()) download(files, directory, entries);
+    } catch (err) {
+      if (stillActive()) lastError.set(errMsg(err));
+    } finally {
+      choosingDownload = false;
+    }
   }
 
   // --- Drag and drop -----------------------------------------------------------------
@@ -389,6 +449,7 @@
   // transfer from a release there, and no Replace prompt to come back with a stale count.
   $effect(() => {
     if (!active) {
+      downloadSelectionGeneration += 1;
       endGesture();
       osDrop = null;
       overwrite = null;
@@ -462,7 +523,7 @@
   function onKeyDown(e: KeyboardEvent): void {
     if (e.key !== 'Escape') return;
     if (drag) drag = null;
-    if (contextMenu) closeContextMenu();
+    if (contextMenu) closeContextMenu(true);
   }
 
   // Drops from the OS file manager, with absolute paths and a position in the webview's
@@ -521,19 +582,22 @@
     upload(items.filter((item) => item.name), dir);
   }
 
-  async function chooseUpload(): Promise<void> {
+  async function chooseUpload(directory: boolean): Promise<void> {
+    const id = backendId;
     const dir = view?.remote.path;
-    if (dir == null) return;
+    if (!active || id == null || dir == null) return;
     try {
       const selected = await openFileDialog({
-        title: 'Upload files',
+        title: directory ? 'Upload folders' : 'Upload files',
         multiple: true,
-        directory: false
+        directory,
+        ...(directory ? { recursive: true } : {})
       });
+      if (!active || destroyed || backendId !== id) return;
       const paths = selected == null ? [] : Array.isArray(selected) ? selected : [selected];
       if (paths.length > 0) uploadDropped(paths, dir);
     } catch (err) {
-      lastError.set(errMsg(err));
+      if (active && !destroyed) lastError.set(errMsg(err));
     }
   }
 
@@ -541,8 +605,23 @@
     if (!active || !view || entry.name === '..') return;
     const pane = view[side];
     const files = pane.marked.has(entry.path) ? markedEntries(pane) : [entry];
+    showContextMenu(side, event, entry, files);
+  }
+
+  function openDirectoryContextMenu(event: { clientX: number; clientY: number }): void {
+    if (!active || !view) return;
+    showContextMenu('remote', event);
+  }
+
+  function showContextMenu(
+    side: PaneSide,
+    event: { clientX: number; clientY: number },
+    entry?: FileEntryDto,
+    files: FileEntryDto[] = []
+  ): void {
     const menuWidth = 190;
     const menuHeight = 300;
+    contextReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     contextMenu = {
       side,
       entry,
@@ -550,6 +629,22 @@
       x: Math.max(8, Math.min(event.clientX, window.innerWidth - menuWidth - 8)),
       y: Math.max(8, Math.min(event.clientY, window.innerHeight - menuHeight - 8))
     };
+    void tick().then(() => {
+      if (active && contextMenu) contextMenuElement?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+    });
+  }
+
+  function onContextMenuKeyDown(event: KeyboardEvent): void {
+    const items = [...(contextMenuElement?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])];
+    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    let next: number;
+    if (event.key === 'ArrowDown') next = (index + 1) % items.length;
+    else if (event.key === 'ArrowUp') next = (index - 1 + items.length) % items.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = items.length - 1;
+    else return;
+    event.preventDefault();
+    items[next]?.focus();
   }
 
   function renameEntry(entry: FileEntryDto): void {
@@ -573,16 +668,16 @@
     closeContextMenu();
     switch (action) {
       case 'open':
-        if (menu.entry.isDir) navigate(menu.side, menu.entry);
+        if (menu.entry?.isDir) navigate(menu.side, menu.entry);
         break;
       case 'preview':
-        if (!menu.entry.isDir) void preview(menu.side, menu.entry);
+        if (menu.entry && !menu.entry.isDir) void preview(menu.side, menu.entry);
         break;
       case 'upload':
         if (menu.side === 'local') upload(menu.files);
         break;
       case 'download':
-        if (menu.side === 'remote') download(menu.files);
+        if (menu.side === 'remote') void chooseDownload(menu.files);
         break;
       case 'mkdir':
         if (menu.side === 'remote') openPrompt('mkdir');
@@ -662,7 +757,7 @@
   onpointerup={onPointerUp}
   onpointercancel={endGesture}
   onkeydown={onKeyDown}
-  onclick={closeContextMenu}
+  onclick={() => closeContextMenu()}
 />
 
 {#if active && drag}
@@ -682,13 +777,15 @@
 {#if active && contextMenu}
   {@const menu = contextMenu}
   <div
+    bind:this={contextMenuElement}
     role="menu"
     aria-label="File actions"
     tabindex="-1"
     class="fixed z-[60] min-w-44 rounded-xl border border-default bg-surface p-1.5 shadow-soft"
     style="left: {menu.x}px; top: {menu.y}px"
+    onkeydown={onContextMenuKeyDown}
   >
-    {#if menu.entry.isDir}
+    {#if menu.entry?.isDir}
       <button
         type="button"
         role="menuitem"
@@ -698,7 +795,7 @@
         <Icon name="folder" size={14} />
         Open
       </button>
-    {:else}
+    {:else if menu.entry}
       <button
         type="button"
         role="menuitem"
@@ -709,7 +806,7 @@
         Online view
       </button>
     {/if}
-    {#if menu.side === 'local'}
+    {#if menu.side === 'local' && menu.entry}
       <button
         type="button"
         role="menuitem"
@@ -719,16 +816,18 @@
         <Icon name="upload" size={14} />
         Upload
       </button>
-    {:else}
-      <button
-        type="button"
-        role="menuitem"
-        class="{contextItem}"
-        onclick={() => runContextAction('download')}
-      >
-        <Icon name="download" size={14} />
-        Download
-      </button>
+    {:else if menu.side === 'remote'}
+      {#if menu.entry}
+        <button
+          type="button"
+          role="menuitem"
+          class="{contextItem}"
+          onclick={() => runContextAction('download')}
+        >
+          <Icon name="download" size={14} />
+          Download
+        </button>
+      {/if}
       <button
         type="button"
         role="menuitem"
@@ -738,7 +837,7 @@
         <Icon name="plus" size={14} />
         New folder
       </button>
-      {#if menu.files.length === 1}
+      {#if menu.entry && menu.files.length === 1}
         <button
           type="button"
           role="menuitem"
@@ -749,15 +848,17 @@
           Rename
         </button>
       {/if}
-      <button
-        type="button"
-        role="menuitem"
-        class="{contextItem} text-status-crit hover:text-status-crit"
-        onclick={() => runContextAction('delete')}
-      >
-        <Icon name="trash" size={14} />
-        Delete
-      </button>
+      {#if menu.entry}
+        <button
+          type="button"
+          role="menuitem"
+          class="{contextItem} text-status-crit hover:text-status-crit"
+          onclick={() => runContextAction('delete')}
+        >
+          <Icon name="trash" size={14} />
+          Delete
+        </button>
+      {/if}
     {/if}
   </div>
 {/if}
@@ -767,8 +868,9 @@
 <div
   bind:this={root}
   class="absolute inset-0 flex flex-col bg-surface pt-[var(--titlebar-h)]
-    {compact && active ? 'left-auto right-0 w-[36%] border-l border-default' : ''}
+    {compact && active ? 'left-auto right-0 border-l border-default' : ''}
     {active ? '' : 'hidden'} {drag ? 'cursor-grabbing select-none' : ''}"
+  style:width={compact && active ? `${panelWidth}%` : undefined}
 >
   {#if openError}
     <div class="flex flex-1 flex-col items-center justify-center gap-2 p-10 text-center">
@@ -789,6 +891,7 @@
         dropActive={drag?.target?.side === 'local'}
         dropDir={drag?.target?.side === 'local' ? drag.target.row : undefined}
         onNavigate={guarded((e) => navigate('local', e))}
+        onPathSubmit={(path) => navigateToPath('local', path)}
         onToggleMark={(p) => toggleMark('local', p)}
         onPreview={guarded((e) => preview('local', e))}
         onDragStart={(entry, e) => startPress('local', entry, e)}
@@ -830,36 +933,23 @@
 
       <SftpPane
         title={compact ? '文件管理器' : session.hostName}
+        showTitle={!compact}
         side="remote"
         pane={view.remote}
+        {active}
         dropActive={drag?.target?.side === 'remote' || osDrop != null}
         dropDir={drag?.target?.side === 'remote' ? drag.target.row : osDrop?.row}
         dropZone
         onNavigate={guarded((e) => navigate('remote', e))}
+        onPathSubmit={(path) => navigateToPath('remote', path)}
+        onChooseUpload={guarded((directory: boolean) => void chooseUpload(directory))}
         onToggleMark={(p) => toggleMark('remote', p)}
         onPreview={guarded((e) => preview('remote', e))}
         onDragStart={(entry, e) => startPress('remote', entry, e)}
         onContextMenu={(entry, e) => openContextMenu('remote', entry, e)}
+        onBackgroundContextMenu={openDirectoryContextMenu}
       >
-        {#snippet toolbar()}
-          <button
-            type="button"
-            class={toolBtn}
-            title="Upload files"
-            aria-label="Upload files"
-            onclick={() => void chooseUpload()}
-          >
-            <Icon name="upload" size={13} />
-          </button>
-          <button
-            type="button"
-            class={toolBtn}
-            title="New folder"
-            aria-label="New folder"
-            onclick={() => openPrompt('mkdir')}
-          >
-            <Icon name="plus" size={13} />
-          </button>
+        {#snippet pathToolbar()}
           <button
             type="button"
             class={toolBtn}
@@ -869,6 +959,11 @@
           >
             <Icon name="refresh" size={13} />
           </button>
+        {/snippet}
+        {#snippet beforePath()}
+          {#if compact && active}
+            <HostResources hostName={session.hostName} />
+          {/if}
         {/snippet}
       </SftpPane>
     </div>

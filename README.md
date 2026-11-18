@@ -6,6 +6,8 @@
 
 <img src="assets/gui.webp" alt="MySSH GUI dashboard" width="900">
 
+<sub>Example hosts and data.</sub>
+
 [![Downloads](https://img.shields.io/github/downloads/wxg0818/MySSH/total?label=total%20installs&color=2ea44f)](https://github.com/wxg0818/MySSH/releases)
 [![Latest release](https://img.shields.io/github/v/release/wxg0818/MySSH?label=latest)](https://github.com/wxg0818/MySSH/releases/latest)
 [![Stars](https://img.shields.io/github/stars/wxg0818/MySSH?style=flat)](https://github.com/wxg0818/MySSH/stargazers)
@@ -13,7 +15,7 @@
 [![Build](https://img.shields.io/github/actions/workflow/status/wxg0818/MySSH/ci.yml?branch=main)](https://github.com/wxg0818/MySSH/actions)
 
 **[Install](#install)** •
-**[Features](#features)** •
+**[Features](#what-it-does)** •
 **[SSH keys](#ssh-key-setup)** •
 **[Comparison](#comparison)** •
 **[TUI version](#the-tui-version)** •
@@ -46,13 +48,15 @@ No account, no login screen, no telemetry. The app opens with an empty dashboard
 
 ## What it does
 
-You add a server once. After that it sits on the dashboard as a card with live CPU, RAM and disk, uptime, distro, the top processes eating your CPU, and a badge for what runs on it. One click on `sh` drops you into a real PTY terminal. One click on `files` opens a two panel SFTP browser. Ten servers fit on one screen and refresh on their own.
+Add a server once and see its connection status, address, uptime and system on the dashboard. Quick connect opens a PTY terminal with a resizable remote file browser and live CPU, memory and disk usage. The card menu also provides editing, cloning and file management.
 
 ### Live dashboard
-Cards for every host with CPU, RAM and disk bars, uptime, OS version, top processes, and a Docker badge showing how many containers are up. Bars turn yellow, then red, so a sick server is obvious from across the room. Group the grid by tag, sort it, and in the desktop app drag cards into your own order.
+Cards show each host's connection status, address, uptime and operating system. Group the grid by tag, sort it, or drag a server name to set your own order. CPU, memory and disk usage appear beside the terminal after connecting.
 
 ### Real terminals
 Full PTY sessions in tabs. Open as many servers as you need, switch between them from the sidebar, and keep them running while you work in the dashboard.
+
+<img src="assets/terminal.webp" alt="MySSH terminal with resource usage and remote file browser" width="900">
 
 ### Two panel SFTP
 Local on the left, remote on the right. Tick the files and folders you want and move them across, or just drag them from one side to the other, or straight from your file manager onto the server. Watch the progress bar, select many at once, see when each file was last changed. Nobody remembers `scp -r` syntax anyway.
@@ -70,7 +74,7 @@ Swaps every real IP on screen for a fake one. Record a demo or share your screen
 Both ship in the app. Switch from the sidebar.
 
 ### Small
-Around 130 MB of RAM with several sessions open, on a 20 MB download. Termius on the same machine, doing nothing, sat at 649 MB across nine processes. Full numbers in the [comparison](#comparison).
+An earlier M4 Mac comparison reported around 130 MB of RAM for MySSH and 649 MB for Termius. These figures have not been remeasured for the current version; see the [comparison](#comparison).
 
 ---
 
@@ -90,7 +94,7 @@ Keys with a passphrase work too. When a key is encrypted, MySSH asks for its pas
 
 ## Comparison
 
-Memory and CPU measured on an M4 Mac with both apps open and idle.
+The figures below are previously documented measurements on an M4 Mac with both apps open and idle. They have not been remeasured for the current version.
 
 | | MySSH | Termius | tmux + ssh |
 |---|---|---|---|
@@ -113,7 +117,7 @@ tmux stays in the table because it is what most of us actually use. It wins on w
 
 MySSH started in the terminal, and the TUI is still here, still maintained, still gets releases.
 
-![Demo](assets/demo.gif)
+![MySSH TUI dashboard with example hosts](assets/tui.webp)
 
 Same engine underneath: the repo is a cargo workspace where `crates/omnyssh-core` holds the logic and the frontends sit on top. Dashboard, SFTP, snippets, multi session tabs, fuzzy search, plus four themes (`default`, `dracula`, `nord`, `gruvbox`) and remappable keys in `config.toml`.
 
