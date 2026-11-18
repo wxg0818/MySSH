@@ -13,6 +13,7 @@
   import { theme } from '$lib/stores/theme';
   import { xtermTheme } from '$lib/theme/terminalTheme';
   import { sessions, type Session } from '$lib/stores/sessions';
+  import { hosts } from '$lib/stores/hosts';
   import { closeSession } from '$lib/stores/navigation';
   import { terminalDidExit } from '$lib/ipc/router';
   import { lastError } from '$lib/stores/notifications';
@@ -28,19 +29,36 @@
     terminalPaste
   } from '$lib/ipc/commands';
   import { shouldFadeTop } from './terminalFade';
+  import { DEFAULT_PANEL_WIDTH } from './sftpPanel';
   import { chunkBytes, closesEndedTab, isCopyShortcut, layoutFallback } from './terminalInput';
   import { isMac } from '$lib/platform';
   import type { TerminalBytes } from '$lib/bindings';
+  import {
+    applyCommandLineInput,
+    emptyCommandLine,
+    historyScope,
+    suggestHistory,
+    type CommandLineState,
+    type HistoryEntry
+  } from './terminalHistory';
+  import {
+    hydrateCommandHistory,
+    historyEntries,
+    recordCommand
+  } from './commandHistory';
 
   let {
     session,
     active,
-    sidePanelOpen = false
+    sidePanelOpen = false,
+    sidePanelWidth = DEFAULT_PANEL_WIDTH
   }: {
     session: Session;
     active: boolean;
     /** Reserve the right side for the paired SFTP directory panel. */
     sidePanelOpen?: boolean;
+    /** Width percentage reserved for the paired SFTP directory panel. */
+    sidePanelWidth?: number;
   } = $props();
 
   // The Nerd Font families come after the generic `monospace`, not merely after the
@@ -58,6 +76,167 @@
     '"FiraCode Nerd Font Mono", "FiraCode Nerd Font"';
   // One encoder for the keystroke hot path instead of one per input event.
   const ENCODER = new TextEncoder();
+
+  const PASSWORD_PROMPT =
+    /(?:password|passphrase|passcode|verification code|one[- ]time code|otp)[^\n]{0,80}[:：]\s*$/i;
+  const ANSI_CSI = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+  const ANSI_OSC = /\x1b\][^\x07]*(?:\x07|\x1b\\)/g;
+
+  let terminalFrame: HTMLDivElement;
+  let historyKey = '';
+  let lineState: CommandLineState = emptyCommandLine();
+  let shellPrompt = true;
+  let outputTail = '';
+  let outputDecoder = new TextDecoder();
+  let exactShellCommand: string | undefined;
+  let suggestionSuppressed = false;
+  let suggestionFrame = 0;
+  let suggestionDisposables: Array<{ dispose: () => void }> = [];
+  let suggestions = $state<HistoryEntry[]>([]);
+  let suggestionIndex = $state(0);
+  let suggestionPosition = $state({ left: 0, top: 0 });
+
+  function resetSuggestions(): void {
+    suggestions = [];
+    suggestionIndex = 0;
+  }
+
+  function sessionHistoryKey(): string {
+    const host = get(hosts).find((entry) => entry.name === session.hostName);
+    return historyScope({
+      name: session.hostName,
+      user: host?.user,
+      hostname: host?.hostname,
+      port: host?.port
+    });
+  }
+
+  function inAlternateScreen(): boolean {
+    return term?.buffer.active.type === 'alternate';
+  }
+
+  function refreshSuggestions(): void {
+    if (
+      !historyKey ||
+      !active ||
+      !ready ||
+      !keyboardFree() ||
+      !shellPrompt ||
+      lineState.sensitive ||
+      !lineState.known ||
+      inAlternateScreen() ||
+      !lineState.text.trim()
+    ) {
+      resetSuggestions();
+      return;
+    }
+    suggestions = suggestHistory(historyEntries(historyKey), lineState.text);
+    suggestionIndex = Math.min(suggestionIndex, Math.max(0, suggestions.length - 1));
+    scheduleSuggestionPosition();
+  }
+
+  function scheduleSuggestionPosition(): void {
+    if (suggestionFrame || suggestions.length === 0) return;
+    suggestionFrame = requestAnimationFrame(() => {
+      suggestionFrame = 0;
+      updateSuggestionPosition();
+    });
+  }
+
+  function updateSuggestionPosition(): void {
+    if (!terminalFrame || !term || suggestions.length === 0) return;
+    const frameRect = terminalFrame.getBoundingClientRect();
+    const screen = term.element?.querySelector<HTMLElement>('.xterm-screen');
+    const screenRect = screen?.getBoundingClientRect() ?? frameRect;
+    const cellWidth = screenRect.width / Math.max(1, term.cols);
+    const cellHeight = screenRect.height / Math.max(1, term.rows);
+    const left = screenRect.left - frameRect.left + term.buffer.active.cursorX * cellWidth;
+    const popupHeight = Math.min(260, 12 + suggestions.length * 32);
+    const below = screenRect.top - frameRect.top + (term.buffer.active.cursorY + 1) * cellHeight;
+    const top =
+      below + popupHeight <= frameRect.height
+        ? below
+        : Math.max(0, screenRect.top - frameRect.top + term.buffer.active.cursorY * cellHeight - popupHeight);
+    suggestionPosition = {
+      left: Math.max(0, Math.min(left, Math.max(0, frameRect.width - 320))),
+      top
+    };
+  }
+
+  function observeOutput(bytes: Uint8Array): void {
+    const text = outputDecoder.decode(bytes, { stream: true });
+    const plain = text.replace(ANSI_OSC, '').replace(ANSI_CSI, '').replace(/[\r\n]+/g, '\n');
+    outputTail = `${outputTail}${plain}`.slice(-512);
+    if (PASSWORD_PROMPT.test(outputTail)) {
+      lineState = { ...lineState, sensitive: true };
+      resetSuggestions();
+    }
+  }
+
+  function observeInput(data: string): void {
+    const result = applyCommandLineInput({ ...lineState, sensitive: lineState.sensitive }, data);
+    lineState = result.state;
+    if (historyKey) {
+      for (const command of result.submitted) recordCommand(historyKey, command);
+    }
+    if (result.submitted.length || result.cancelled) {
+      outputTail = '';
+      shellPrompt = true;
+    }
+    if (suggestionSuppressed) {
+      suggestionSuppressed = false;
+      resetSuggestions();
+      return;
+    }
+    refreshSuggestions();
+  }
+
+  function observeShellMarker(data: string): boolean {
+    const marker = data.split(';', 1)[0];
+    if (marker === 'E') {
+      const encoded = data.slice(2).split(';', 1)[0] ?? '';
+      exactShellCommand = encoded
+        .replace(/\\x([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+        .replace(/\\\\/g, '\\');
+      lineState = {
+        text: exactShellCommand,
+        cursor: exactShellCommand.length,
+        known: true,
+        sensitive: false
+      };
+      return true;
+    }
+    if (marker === 'C' && exactShellCommand) {
+      if (historyKey) recordCommand(historyKey, exactShellCommand);
+      exactShellCommand = undefined;
+    }
+    if (marker === 'A' || marker === 'B' || marker === 'D') {
+      shellPrompt = true;
+      exactShellCommand = undefined;
+      lineState = emptyCommandLine();
+      resetSuggestions();
+    } else if (marker === 'C') {
+      shellPrompt = false;
+      resetSuggestions();
+    }
+    return true;
+  }
+
+  function cycleSuggestion(step: number): void {
+    if (!suggestions.length) return;
+    suggestionIndex = (suggestionIndex + step + suggestions.length) % suggestions.length;
+    scheduleSuggestionPosition();
+  }
+
+  function acceptSuggestion(): void {
+    const candidate = suggestions[suggestionIndex]?.command;
+    if (!term || !candidate || lineState.cursor !== lineState.text.length) return;
+    suggestionSuppressed = true;
+    resetSuggestions();
+    // Ctrl+U is understood by the common readline shells. The guard above keeps
+    // us from leaving a suffix behind when the cursor is in the middle of a line.
+    term.input(`\x15${candidate}`);
+  }
 
   // A large paste arrives as one onData; sending it as a single number[] would freeze
   // the UI thread (§9). Split into bounded chunks and await each so paint yields between
@@ -133,6 +312,8 @@
   }
 
   onMount(() => {
+    historyKey = sessionHistoryKey();
+    void hydrateCommandHistory();
     void (async () => {
       const [{ Terminal }, { FitAddon }] = await Promise.all([
         import('@xterm/xterm'),
@@ -163,12 +344,16 @@
       const channel = new Channel<TerminalBytes>();
       channel.onmessage = (msg) => {
         if (!term) return;
+        observeOutput(new Uint8Array(msg as unknown as ArrayBuffer));
         if (!connected) {
           connected = true;
           // A large first chunk travels asynchronously and can land after the exit.
           if (!ended()) sessions.setStatus(session.id, 'connected');
         }
-        term.write(new Uint8Array(msg as unknown as ArrayBuffer), syncScrolled);
+        term.write(new Uint8Array(msg as unknown as ArrayBuffer), () => {
+          syncScrolled();
+          scheduleSuggestionPosition();
+        });
       };
 
       // Fit before opening so the remote PTY starts at the visible size.
@@ -218,6 +403,47 @@
           }
           return false;
         }
+        if (
+          e.type === 'keydown' &&
+          keyboardFree() &&
+          suggestions.length > 0 &&
+          lineState.known &&
+          !lineState.sensitive &&
+          !inAlternateScreen()
+        ) {
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            e.stopPropagation();
+            cycleSuggestion(-1);
+            return false;
+          }
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            e.stopPropagation();
+            cycleSuggestion(1);
+            return false;
+          }
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            resetSuggestions();
+            return false;
+          }
+          if (e.key === 'Tab' && lineState.cursor === lineState.text.length) {
+            e.preventDefault();
+            e.stopPropagation();
+            acceptSuggestion();
+            return false;
+          }
+          if (e.key === 'Enter' && lineState.cursor === lineState.text.length) {
+            e.preventDefault();
+            e.stopPropagation();
+            // Enter has the same completion behavior as Tab. A second Enter,
+            // after the line has been replaced, submits the selected command.
+            acceptSuggestion();
+            return false;
+          }
+        }
         // Under a non-Latin layout WebKitGTK names no key; the physical one stands in.
         const fallback = layoutFallback(e);
         if (!fallback) return true;
@@ -233,15 +459,23 @@
         }
         return false;
       });
+      suggestionDisposables.push(term.parser.registerOscHandler(133, observeShellMarker));
+      suggestionDisposables.push(term.parser.registerOscHandler(633, observeShellMarker));
+      suggestionDisposables.push(term.onCursorMove(scheduleSuggestionPosition));
+      suggestionDisposables.push(term.onRender(scheduleSuggestionPosition));
       // Text keystrokes/paste are UTF-8; onBinary carries raw 8-bit sequences
       // (e.g. legacy mouse reporting) that must go byte-for-byte, not re-encoded.
-      term.onData((data) => sendInput(ENCODER.encode(data)));
+      term.onData((data) => {
+        observeInput(data);
+        sendInput(ENCODER.encode(data));
+      });
       term.onBinary((data) => sendInput(Uint8Array.from(data, (ch) => ch.charCodeAt(0) & 0xff)));
 
       resizeObserver = new ResizeObserver(() => scheduleFit());
       resizeObserver.observe(container);
 
       ready = true;
+      refreshSuggestions();
       if (active && keyboardFree()) term.focus();
     })().catch((err) => {
       // `terminal_open` itself failed (e.g. the session could not be spawned): no
@@ -253,6 +487,9 @@
 
   onDestroy(() => {
     destroyed = true;
+    if (suggestionFrame) cancelAnimationFrame(suggestionFrame);
+    suggestionDisposables.forEach((disposable) => disposable.dispose());
+    suggestionDisposables = [];
     themeUnsub?.();
     resizeObserver?.disconnect();
     // Idempotent: a remote-exit teardown already dropped this id backend-side (§3.4).
@@ -274,6 +511,7 @@
         safeFit();
         if (keyboardFree()) term?.focus();
         syncScrolled();
+        refreshSuggestions();
       });
     }
   });
@@ -284,13 +522,37 @@
      by xterm's own selection (not CSS). -->
 <div
   class="absolute inset-y-0 left-0 overflow-hidden bg-surface
-    {sidePanelOpen && active ? 'right-[36%]' : 'right-0'} {active ? '' : 'hidden'}"
+    right-0 {active ? '' : 'hidden'}"
+  style:right={sidePanelOpen && active ? `${sidePanelWidth}%` : '0%'}
 >
   <!-- Inset via this wrapper, not the xterm host: padding on the element xterm mounts
        into makes FitAddon over-size, sliding the last row under the status bar. The top
        inset clears the macOS traffic-light strip; the bottom gap clears the footer. -->
   <div class="h-full w-full" style="padding: max(var(--titlebar-h), 0.75rem) 0.5rem 1rem;">
-    <div bind:this={container} class="h-full w-full" class:term-fade={scrolled}></div>
+    <div bind:this={terminalFrame} class="relative h-full w-full">
+      <div bind:this={container} class="h-full w-full" class:term-fade={scrolled}></div>
+      {#if active && suggestions.length > 0}
+        <div
+          role="listbox"
+          aria-label="历史命令提示"
+          class="pointer-events-none absolute z-20 w-80 max-w-[calc(100%-1rem)] overflow-hidden rounded-xl border border-default bg-surface-raised p-1.5 text-sm shadow-soft"
+          style:left="{suggestionPosition.left}px"
+          style:top="{suggestionPosition.top}px"
+        >
+          {#each suggestions as suggestion, index (suggestion.command)}
+            <div
+              role="option"
+              aria-selected={index === suggestionIndex}
+              class="truncate rounded-lg px-2.5 py-2 font-mono {index === suggestionIndex
+                ? 'bg-accent text-accent-fg'
+                : 'text-muted'}"
+            >
+              {suggestion.command}
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
   </div>
 </div>
 

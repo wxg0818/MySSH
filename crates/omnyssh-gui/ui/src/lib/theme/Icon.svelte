@@ -124,5 +124,35 @@
     <circle cx="15" cy="12" r="1" />
     <circle cx="9" cy="18" r="1" />
     <circle cx="15" cy="18" r="1" />
+  {:else if name === 'more'}
+    <circle cx="5" cy="12" r="1.25" fill="currentColor" />
+    <circle cx="12" cy="12" r="1.25" fill="currentColor" />
+    <circle cx="19" cy="12" r="1.25" fill="currentColor" />
+  {:else if name === 'copy'}
+    <rect x="8" y="8" width="12" height="12" rx="2" />
+    <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" />
+  {:else if name === 'warning'}
+    <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+    <line x1="12" y1="9" x2="12" y2="13" />
+    <line x1="12" y1="17" x2="12.01" y2="17" />
+  {:else if name === 'link'}
+    <path d="M10 13a5 5 0 0 0 7.07 0l3-3A5 5 0 0 0 13 2.93l-1.72 1.72" />
+    <path d="M14 11a5 5 0 0 0-7.07 0l-3 3A5 5 0 0 0 11 21.07l1.71-1.71" />
+  {:else if name === 'clock'}
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 7v5l3 2" />
+  {:else if name === 'monitor'}
+    <rect x="3" y="4" width="18" height="13" rx="2" />
+    <path d="M8 21h8M12 17v4" />
+  {:else if name === 'cpu'}
+    <rect x="5" y="5" width="14" height="14" rx="2" />
+    <rect x="9" y="9" width="6" height="6" rx="1" />
+    <path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3" />
+  {:else if name === 'memory'}
+    <rect x="3" y="6" width="18" height="12" rx="2" />
+    <path d="M6 10h2m2 0h2m2 0h2m2 0h.01M7 18v2m5-2v2m5-2v2" />
+  {:else if name === 'disk'}
+    <rect x="3" y="5" width="18" height="14" rx="2" />
+    <path d="M3 14h18M7 17h.01M10 17h.01" />
   {/if}
 </svg>

@@ -61,6 +61,34 @@ async deleteHost(name: string) : Promise<Result<null, CommandError>> {
 }
 },
 /**
+ * Clone a host into a new manual entry named `<name>-Copy`. The clone keeps the
+ * complete backend record, including credentials and connection options. A clone
+ * is independent of an SSH-config import, so it is persisted as a manual host and
+ * does not keep suppressing the original import.
+ */
+async cloneHost(name: string) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("clone_host", { name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Return one host's stored login password. The password is deliberately absent
+ * from `HostDto`; the frontend uses this narrow command either to hydrate the
+ * explicitly opened edit form or, after the copy-password confirmation, to write
+ * the value to the system clipboard.
+ */
+async hostPassword(name: string) : Promise<Result<string, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("host_password", { name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Test an unsaved host form by completing a real SSH authentication and then
  * closing the session. The host is kept local to this command: no config write,
  * poller entry, terminal, or SFTP session is created.

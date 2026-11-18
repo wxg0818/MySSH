@@ -5,10 +5,9 @@
 /* Semantic design tokens (tech-gui.md §5.1), extracted from voice-brandbook.html.
    One name set, two value maps: a theme switch swaps `data-theme` and every
    surface follows. Components reference these tokens via Tailwind utilities
-   (bg-surface, text-muted, …) — never a raw brand hex. Brand is monochrome, so
-   the accent is a contrast inversion (ink on light, paper on dark); the only
-   chromatic tokens are the server-state colours, each tuned to clear AA on both
-   --surface and --bg. */
+   (bg-surface, text-muted, …) — never a raw brand hex. The accent is a contrast
+   inversion (ink on light, paper on dark); server states use semantic colours.
+   Blue connect tokens distinguish the dashboard's primary action in both themes. */
 :root[data-theme='light'] {
   --bg: #eaeff5;
   --surface: #ffffff;
@@ -28,6 +27,13 @@
   --status-warn: #b7791f;
   --status-crit: #c0392b;
   --status-off: #6e7681;
+  --connect-text: #0967d2;
+  --connect-border: #bad2f5;
+  --connect-surface: #f0f6ff;
+  --connect-hover: #d1e4ff;
+  --resource-cpu: #087b86;
+  --resource-memory: #ad2d80;
+  --resource-disk: #a65b00;
   --shadow-soft: 0 10px 30px -12px rgba(33, 33, 33, 0.18);
 }
 
@@ -50,6 +56,13 @@
   --status-warn: #e8c15a;
   --status-crit: #f07777;
   --status-off: #7c8595;
+  --connect-text: #a8caff;
+  --connect-border: #4b77b3;
+  --connect-surface: #1b2d45;
+  --connect-hover: #274f80;
+  --resource-cpu: #57c9d1;
+  --resource-memory: #ed87cc;
+  --resource-disk: #f2ad52;
   --shadow-soft: 0 10px 30px -12px rgba(0, 0, 0, 0.5);
 }
 

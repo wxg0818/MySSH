@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { selectHostAction } from './helpers/dashboard';
 
 // Streamer mode (tech-gui.md §4.1, 2026-10-09 note). Tauri is stubbed at
 // `__TAURI_INTERNALS__` (§6.4); `__fire` plays a core event, so an error carrying a
@@ -37,6 +38,8 @@ async function boot(page: Page, streamer: boolean, hosts: unknown[] = HOSTS): Pr
           switch (cmd) {
             case 'list_hosts':
               return Promise.resolve(hosts);
+            case 'host_password':
+              return Promise.reject({ message: 'No saved password' });
             case 'save_host':
               win.__saved = args;
               return Promise.resolve(null);
@@ -147,7 +150,7 @@ test('Ctrl+Shift+S toggles streamer mode and re-masks what is already on screen'
 
 test('the host form shows disguised addresses until Reveal, and saves the real ones', async ({ page }) => {
   await boot(page, true);
-  await page.getByRole('button', { name: 'Edit db' }).click();
+  await selectHostAction(page, 'db', '编辑');
   let editor = page.getByRole('dialog', { name: 'Edit host' });
   let hostname = editor.getByLabel('Hostname / IP');
   const local = editor.getByLabel('Forward 1 local port');
@@ -173,7 +176,7 @@ test('the host form shows disguised addresses until Reveal, and saves the real o
 
   // A reveal lasts for this open form only; saving while disguised keeps the real values.
   await editor.getByRole('button', { name: 'Cancel' }).click();
-  await page.getByRole('button', { name: 'Edit db' }).click();
+  await selectHostAction(page, 'db', '编辑');
   editor = page.getByRole('dialog', { name: 'Edit host' });
   hostname = editor.getByLabel('Hostname / IP');
   await expect(hostname).toHaveAttribute('readonly', '');
@@ -213,7 +216,7 @@ test('a new host and new forwards stay editable in streamer mode, and save as ty
 
 test('only the forwards present at open are disguised', async ({ page }) => {
   await boot(page, true);
-  await page.getByRole('button', { name: 'Edit db' }).click();
+  await selectHostAction(page, 'db', '编辑');
   const editor = page.getByRole('dialog', { name: 'Edit host' });
 
   await editor.getByRole('button', { name: 'Add forward' }).click();
@@ -234,7 +237,7 @@ test('only the forwards present at open are disguised', async ({ page }) => {
 
 test('switching streamer mode on mid-edit never locks the field being typed in', async ({ page }) => {
   await boot(page, false);
-  await page.getByRole('button', { name: 'Edit db' }).click();
+  await selectHostAction(page, 'db', '编辑');
   const editor = page.getByRole('dialog', { name: 'Edit host' });
   const hostname = editor.getByLabel('Hostname / IP');
   const remote = editor.getByLabel('Forward 1 remote host');
@@ -253,7 +256,7 @@ test('switching streamer mode on mid-edit never locks the field being typed in',
 
 test('turning streamer mode off and on again hides a revealed form again', async ({ page }) => {
   await boot(page, true);
-  await page.getByRole('button', { name: 'Edit db' }).click();
+  await selectHostAction(page, 'db', '编辑');
   const editor = page.getByRole('dialog', { name: 'Edit host' });
   const hostname = editor.getByLabel('Hostname / IP');
   const remote = editor.getByLabel('Forward 1 remote host');
@@ -274,7 +277,7 @@ test('a field its disguise leaves as is stays editable without a Reveal', async 
   await boot(page, true, [
     { ...HOSTS[0], localForwards: [{ bindPort: 8080, remoteHost: 'localhost', remotePort: 80 }] }
   ]);
-  await page.getByRole('button', { name: 'Edit db' }).click();
+  await selectHostAction(page, 'db', '编辑');
   const editor = page.getByRole('dialog', { name: 'Edit host' });
   const local = editor.getByLabel('Forward 1 local port');
   const remote = editor.getByLabel('Forward 1 remote host');

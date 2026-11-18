@@ -31,4 +31,13 @@ export type IconName =
   | 'tunnel'
   | 'layers'
   | 'chevron'
-  | 'grip';
+  | 'grip'
+  | 'more'
+  | 'copy'
+  | 'warning'
+  | 'link'
+  | 'clock'
+  | 'monitor'
+  | 'cpu'
+  | 'memory'
+  | 'disk';

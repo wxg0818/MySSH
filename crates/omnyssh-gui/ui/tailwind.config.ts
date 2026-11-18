@@ -27,7 +27,11 @@ export default {
       'status-ok': 'var(--status-ok)',
       'status-warn': 'var(--status-warn)',
       'status-crit': 'var(--status-crit)',
-      'status-off': 'var(--status-off)'
+      'status-off': 'var(--status-off)',
+      connect: 'var(--connect-text)',
+      'connect-border': 'var(--connect-border)',
+      'connect-surface': 'var(--connect-surface)',
+      'connect-hover': 'var(--connect-hover)'
     },
     extend: {
       fontFamily: {

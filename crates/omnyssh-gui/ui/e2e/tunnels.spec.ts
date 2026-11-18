@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openHostActions } from './helpers/dashboard';
 
 // Port forwarding (issue #104). Tauri is stubbed at `__TAURI_INTERNALS__` (§6.4): the
 // stub keeps a host list, records every command it gets, and answers `tunnel_start`/
@@ -55,6 +56,8 @@ async function boot(page: Page, options: { rejectStart?: string } = {}): Promise
           switch (cmd) {
             case 'list_hosts':
               return Promise.resolve([...state.hosts]);
+            case 'host_password':
+              return Promise.reject({ message: 'No saved password' });
             case 'reload_hosts':
               setTimeout(() => fire('hosts-loaded', [...state.hosts]), 0);
               return Promise.resolve(null);
@@ -105,17 +108,21 @@ const calls = (page: Page): Promise<Call[]> => page.evaluate(() => (window as un
 test('starts and stops a tunnel from its card', async ({ page }) => {
   await boot(page);
 
-  // Both forwards are listed; a host without forwards has no tunnel block at all.
-  await expect(page.getByText('localhost:9443')).toBeVisible();
-  await expect(page.getByText('db.internal:5432')).toBeVisible();
-  await expect(page.getByRole('button', { name: /tunnel to web-1/ })).toHaveCount(0);
-
-  const toggle = page.getByRole('button', { name: 'Start the tunnel to nas' });
+  // A host without forwards offers no tunnel action. The nas menu keeps its
+  // status and forward details on the action's tooltip.
+  const web = await openHostActions(page, 'web-1');
+  await expect(web.getByRole('menuitem', { name: /隧道/ })).toHaveCount(0);
+  await web.getByRole('button', { name: '主机操作' }).click();
+  const nas = await openHostActions(page, 'nas');
+  const toggle = nas.getByRole('menuitem', { name: '启动 nas 的隧道' });
+  await expect(toggle).toHaveAttribute('title', /localhost:9443/);
+  await expect(toggle).toHaveAttribute('title', /db\.internal:5432/);
   await toggle.click();
-  await expect(page.getByText('Active', { exact: true })).toBeVisible();
   expect((await calls(page)).filter((c) => c.cmd === 'tunnel_start')).toEqual([
     { cmd: 'tunnel_start', args: { hostName: 'nas' } }
   ]);
+  await openHostActions(page, 'nas');
+  await expect(nas.getByRole('menuitem', { name: '停止 nas 的隧道' })).toContainText('Active');
 
   // A drop shows why, while the tunnel keeps trying on its own.
   await page.evaluate(() =>
@@ -124,24 +131,27 @@ test('starts and stops a tunnel from its card', async ({ page }) => {
       status: { kind: 'retrying', message: 'connection lost' }
     })
   );
-  await expect(page.getByText('Reconnecting…')).toBeVisible();
-  await expect(page.getByText('connection lost')).toBeVisible();
+  const stop = nas.getByRole('menuitem', { name: '停止 nas 的隧道' });
+  await expect(stop).toContainText('Reconnecting…');
+  await expect(stop).toHaveAttribute('title', /connection lost/);
 
-  await page.getByRole('button', { name: 'Stop the tunnel to nas' }).click();
-  await expect(page.getByText('Off', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Start the tunnel to nas' })).toBeVisible();
+  await stop.click();
+  await openHostActions(page, 'nas');
+  await expect(nas.getByRole('menuitem', { name: '启动 nas 的隧道' })).toContainText('Off');
 });
 
 test('a start the backend refuses surfaces its reason', async ({ page }) => {
   await boot(page, { rejectStart: "'nas' has no port forwards" });
-  await page.getByRole('button', { name: 'Start the tunnel to nas' }).click();
+  const nas = await openHostActions(page, 'nas');
+  await nas.getByRole('menuitem', { name: '启动 nas 的隧道' }).click();
   await expect(page.getByText("'nas' has no port forwards")).toBeVisible();
 });
 
 test('adds a forward in the editor and the card picks it up', async ({ page }) => {
   await boot(page);
 
-  await page.getByRole('button', { name: 'Edit web-1' }).click();
+  const card = await openHostActions(page, 'web-1');
+  await card.getByRole('menuitem', { name: '编辑' }).click();
   const editor = page.getByRole('dialog', { name: 'Edit host' });
   await editor.getByRole('button', { name: 'Add forward' }).click();
   await editor.getByLabel('Forward 1 local port').fill('8080');
@@ -155,15 +165,17 @@ test('adds a forward in the editor and the card picks it up', async ({ page }) =
   expect(saved.localForwards).toEqual([{ bindPort: 8080, remoteHost: '127.0.0.1', remotePort: 80 }]);
   expect(saved.tunnelAutostart).toBe(true);
 
-  await expect(page.getByText('localhost:8080')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Start the tunnel to web-1' })).toBeVisible();
-  await expect(page.getByTitle('Starts when MySSH opens')).toBeVisible();
+  await openHostActions(page, 'web-1');
+  const tunnel = card.getByRole('menuitem', { name: '启动 web-1 的隧道' });
+  await expect(tunnel).toHaveAttribute('title', /localhost:8080/);
+  await expect(tunnel).toHaveAttribute('title', /Starts when MySSH opens/);
 });
 
 test('a half-filled forward keeps the editor open with the reason', async ({ page }) => {
   await boot(page);
 
-  await page.getByRole('button', { name: 'Edit web-1' }).click();
+  const card = await openHostActions(page, 'web-1');
+  await card.getByRole('menuitem', { name: '编辑' }).click();
   const editor = page.getByRole('dialog', { name: 'Edit host' });
   await editor.getByRole('button', { name: 'Add forward' }).click();
   await editor.getByLabel('Forward 1 local port').fill('8080');

@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { openHostFiles } from './helpers/dashboard';
 
 // SFTP dual-pane vertical (tech-gui.md §3.2). e2e runs against the static SPA with
 // Tauri absent, so we stub `__TAURI_INTERNALS__` at the boundary (§6.4). The stub owns
@@ -79,10 +80,14 @@ async function boot(
       // test to read back.
       const downloads: string[] = [];
       const uploads: string[] = [];
+      const uploadSources: string[] = [];
+      const remoteListings: string[] = [];
       const cancels: number[] = [];
       const closes: number[] = [];
       (win as { __downloads?: string[] }).__downloads = downloads;
       (win as { __uploads?: string[] }).__uploads = uploads;
+      (win as { __uploadSources?: string[] }).__uploadSources = uploadSources;
+      (win as { __remoteListings?: string[] }).__remoteListings = remoteListings;
       (win as { __cancels?: number[] }).__cancels = cancels;
       (win as { __closes?: number[] }).__closes = closes;
       (win as { __fireEvent?: unknown }).__fireEvent = (event: string, payload: unknown) =>
@@ -152,6 +157,8 @@ async function boot(
               return Promise.resolve(hosts);
             case 'reload_hosts':
               return Promise.resolve(null);
+            case 'plugin:dialog|open':
+              return Promise.resolve((args.options as { defaultPath?: string }).defaultPath ?? home);
             case 'list_local_roots':
               return Promise.resolve(roots);
             case 'list_local_dir': {
@@ -171,17 +178,24 @@ async function boot(
             }
             case 'sftp_list': {
               const { sessionId, path } = args as { sessionId: number; path: string };
-              const list = () =>
-                setTimeout(
-                  () => fireEvent('sftp-dir-listed', { sessionId, path, entries: withParent(path, remote[path] ?? []) }),
-                  0
-                );
+              remoteListings.push(path);
+              const list = () => setTimeout(() => {
+                if (path === '/omnyssh-missing-directory') {
+                  fireEvent('sftp-disconnected', {
+                    sessionId,
+                    reason: `ListDir failed: read remote dir '${path}': No such file`
+                  });
+                } else {
+                  fireEvent('sftp-dir-listed', { sessionId, path, entries: withParent(path, remote[path] ?? []) });
+                }
+              }, 0);
               if (busy(sessionId)) waiting.push({ sessionId, list });
               else list();
               return Promise.resolve(null);
             }
             case 'sftp_upload': {
-              const { sessionId, remote: dest } = args as { sessionId: number; remote: string };
+              const { sessionId, local: source, remote: dest } = args as { sessionId: number; local: string; remote: string };
+              uploadSources.push(source);
               uploads.push(dest);
               const tid = ++nextTransfer;
               if (!holdProgress) setTimeout(() => tick(4, 8), 0);
@@ -193,6 +207,15 @@ async function boot(
                   fireEvent('sftp-op-done', { sessionId, ok: true });
                 }
               });
+              return Promise.resolve(null);
+            }
+            case 'sftp_mkdir': {
+              const { sessionId, path } = args as { sessionId: number; path: string };
+              const dir = parentOf(path);
+              const name = baseName(path);
+              (remote[dir] ||= []).push({ name, path, size: 0, isDir: true });
+              remote[path] = [];
+              setTimeout(() => fireEvent('sftp-op-done', { sessionId, ok: true }), 0);
               return Promise.resolve(null);
             }
             case 'sftp_download': {
@@ -260,6 +283,10 @@ async function complete(page: Page): Promise<void> {
   await page.evaluate(() => (window as unknown as { __completeTransfer: () => void }).__completeTransfer());
 }
 
+function downloads(page: Page): Promise<string[]> {
+  return page.evaluate(() => (window as unknown as { __downloads: string[] }).__downloads);
+}
+
 async function contextAction(page: Page, pane: Locator, title: string, action: string): Promise<void> {
   await pane.getByTitle(title, { exact: true }).click({ button: 'right' });
   await page.getByRole('menuitem', { name: action, exact: true }).click();
@@ -276,7 +303,7 @@ test('host-first: a card’s files opens SFTP and browses both sides', async ({ 
   await boot(page);
 
   // Host-first spawn — a Dashboard card's `files`, no picker (tech-gui.md §2, §3.2).
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
 
   await expect(page.getByRole('button', { name: 'web-1 · sftp', exact: true })).toBeVisible();
   const localPane = page.getByRole('region', { name: 'Local' });
@@ -285,26 +312,87 @@ test('host-first: a card’s files opens SFTP and browses both sides', async ({ 
   // Both panes list their own filesystem, from distinct commands (local direct, remote event).
   await expect(localPane.getByText('notes.txt')).toBeVisible();
   await expect(remotePane.getByText('config.yml')).toBeVisible();
-  await expect(remotePane.getByRole('button', { name: 'Upload files' })).toHaveAttribute(
-    'title',
-    'Upload files'
-  );
-  await expect(remotePane.getByRole('button', { name: 'New folder' })).toHaveAttribute(
-    'title',
-    'New folder'
-  );
-  await expect(remotePane.getByRole('button', { name: 'Refresh remote' })).toHaveAttribute(
-    'title',
-    'Refresh'
-  );
-  await expect(remotePane.getByLabel('Drop files here to upload')).toBeVisible();
+  await expect(remotePane.getByRole('button', { name: 'Upload files' })).toHaveCount(0);
+  await expect(remotePane.getByRole('button', { name: 'New folder' })).toHaveCount(0);
+  const pathRow = remotePane.getByRole('button', { name: '编辑目录路径' }).locator('..');
+  const refresh = pathRow.getByRole('button', { name: 'Refresh remote' });
+  await expect(refresh).toBeVisible();
+  const before = await page.evaluate(() => (window as unknown as { __remoteListings: string[] }).__remoteListings.length);
+  await refresh.click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __remoteListings: string[] }).__remoteListings.length)).toBe(before + 1);
+  expect(await page.evaluate(() => (window as unknown as { __remoteListings: string[] }).__remoteListings.at(-1))).toBe('/');
+  await expect(remotePane.getByRole('button', { name: '上传文件或文件夹' })).toBeVisible();
 });
 
-test('the remote upload icon opens a multi-file chooser and queues the selected paths', async ({
+test('an invalid directory is reported beside the path and a successful retry clears it', async ({ page }) => {
+  await boot(page);
+  await openHostFiles(page, 'web-1');
+  const remote = page.getByRole('region', { name: 'web-1' });
+  await expect(remote.getByText('config.yml')).toBeVisible();
+
+  await remote.getByRole('button', { name: '编辑目录路径' }).click();
+  await remote.getByRole('textbox', { name: '当前目录' }).fill('/omnyssh-missing-directory');
+  await remote.getByRole('textbox', { name: '当前目录' }).press('Enter');
+
+  await expect(remote.locator('header').getByRole('alert')).toHaveText('目录不存在');
+  await expect(remote.getByRole('button', { name: '编辑目录路径' })).toHaveText('/');
+  await expect(remote.getByText('config.yml')).toBeVisible();
+  await expect(page.getByText('目录不存在')).toHaveCount(1);
+
+  await remote.getByRole('button', { name: '编辑目录路径' }).click();
+  await remote.getByRole('textbox', { name: '当前目录' }).fill('/var');
+  await remote.getByRole('textbox', { name: '当前目录' }).press('Enter');
+  await expect(remote.getByRole('button', { name: '编辑目录路径' })).toHaveText('/var');
+  await expect(remote.getByText('ok.log')).toBeVisible();
+  await expect(remote.getByRole('alert')).toHaveCount(0);
+});
+
+test('the path follows folder and parent navigation after editing is opened', async ({ page }) => {
+  await boot(page);
+  await openHostFiles(page, 'web-1');
+  const remote = page.getByRole('region', { name: 'web-1' });
+  const path = remote.getByRole('button', { name: '编辑目录路径' });
+  const input = remote.getByRole('textbox', { name: '当前目录' });
+  await expect(path).toHaveText('/');
+
+  await path.click();
+  await input.fill('/unsubmitted');
+  await remote.getByTitle('var', { exact: true }).click();
+  await expect(remote.getByText('ok.log')).toBeVisible();
+  await expect(path).toHaveText('/var');
+  await expect(input).toHaveCount(0);
+
+  await path.click();
+  await expect(input).toHaveValue('/var');
+  await remote.getByTitle('..', { exact: true }).click();
+  await expect(remote.getByText('config.yml')).toBeVisible();
+  await expect(path).toHaveText('/');
+});
+
+test('a directory listing arriving while the path is focused updates the displayed path', async ({ page }) => {
+  await boot(page);
+  await openHostFiles(page, 'web-1');
+  const remote = page.getByRole('region', { name: 'web-1' });
+  const path = remote.getByRole('button', { name: '编辑目录路径' });
+  await path.click();
+  const input = remote.getByRole('textbox', { name: '当前目录' });
+  await input.fill('/unsubmitted');
+  await expect(input).toBeFocused();
+
+  await page.evaluate(() => {
+    const fire = (window as unknown as { __fireEvent: (event: string, payload: unknown) => void }).__fireEvent;
+    fire('sftp-dir-listed', { sessionId: 1, path: '/var', entries: [] });
+  });
+  await expect(path).toHaveText('/var');
+  await path.click();
+  await expect(input).toHaveValue('/var');
+});
+
+test('the upload area chooses files or folders and queues the selected paths', async ({
   page
 }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(remotePane.getByText('config.yml')).toBeVisible();
 
@@ -313,24 +401,242 @@ test('the remote upload icon opens a multi-file chooser and queues the selected 
       __TAURI_INTERNALS__: { invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown> };
     }).__TAURI_INTERNALS__;
     const invoke = internals.invoke;
-    internals.invoke = (cmd, args) =>
-      cmd === 'plugin:dialog|open'
-        ? Promise.resolve(['/home/user/notes.txt'])
-        : invoke(cmd, args);
+    const win = window as unknown as { __dialogOptions: unknown[] };
+    win.__dialogOptions = [];
+    internals.invoke = (cmd, args) => {
+      if (cmd !== 'plugin:dialog|open') return invoke(cmd, args);
+      const options = args.options as { directory: boolean };
+      win.__dialogOptions.push(options);
+      return Promise.resolve(options.directory ? ['/home/user/work'] : ['/home/user/notes.txt']);
+    };
   });
 
-  await remotePane.getByRole('button', { name: 'Upload files' }).click();
+  const uploadArea = remotePane.getByRole('button', { name: '上传文件或文件夹' });
+  await uploadArea.click();
+  const menu = remotePane.getByRole('menu', { name: '选择上传内容' });
+  await expect(menu.getByRole('menuitem', { name: '选择文件', exact: true })).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(menu.getByRole('menuitem', { name: '选择文件夹', exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(menu).toHaveCount(0);
+  await expect(uploadArea).toBeFocused();
+  await uploadArea.click();
+  await menu.getByRole('menuitem', { name: '选择文件', exact: true }).click();
   await expect(page.getByLabel('transfer progress')).toBeVisible();
   expect(await uploads(page)).toEqual(['/notes.txt']);
   await complete(page);
   await expect(remotePane.getByText('notes.txt')).toBeVisible();
+
+  await uploadArea.click();
+  await menu.getByRole('menuitem', { name: '选择文件夹', exact: true }).click();
+  await expect(page.getByLabel('transfer progress')).toBeVisible();
+  expect(await uploads(page)).toEqual(['/notes.txt', '/work']);
+  expect(await page.evaluate(() => (window as unknown as { __uploadSources: string[] }).__uploadSources)).toEqual([
+    '/home/user/notes.txt', '/home/user/work'
+  ]);
+  expect(await page.evaluate(() => (window as unknown as { __dialogOptions: unknown[] }).__dialogOptions)).toEqual([
+    expect.objectContaining({ multiple: true, directory: false }),
+    expect.objectContaining({ multiple: true, directory: true, recursive: true })
+  ]);
+  await complete(page);
+  await expect(page.getByLabel('transfer progress')).toHaveCount(0);
+
+  await page.evaluate(() => {
+    const internals = (window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown> };
+    }).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = (cmd, args) => cmd === 'plugin:dialog|open' ? Promise.resolve(null) : invoke(cmd, args);
+  });
+  await uploadArea.click();
+  await menu.getByRole('menuitem', { name: '选择文件夹', exact: true }).click();
+  await expect(menu).toHaveCount(0);
+  await expect(page.getByLabel('transfer progress')).toHaveCount(0);
+  expect(await uploads(page)).toEqual(['/notes.txt', '/work']);
+});
+
+test('dropping onto the upload area uploads without opening the chooser', async ({ page }) => {
+  await boot(page);
+  await openHostFiles(page, 'web-1');
+  const local = page.getByRole('region', { name: 'Local' });
+  const remote = page.getByRole('region', { name: 'web-1' });
+  const uploadArea = remote.getByRole('button', { name: '上传文件或文件夹' });
+  await expect(local.getByText('notes.txt')).toBeVisible();
+  await expect(uploadArea).toBeVisible();
+
+  await dragOnto(page, local.getByTitle('notes.txt', { exact: true }), uploadArea);
+  await expect(page.getByLabel('transfer progress')).toBeVisible();
+  await expect(remote.getByRole('menu', { name: '选择上传内容' })).toHaveCount(0);
+  expect(await uploads(page)).toEqual(['/notes.txt']);
+  await complete(page);
+  await expect(page.getByLabel('transfer progress')).toHaveCount(0);
+
+  await osDrop(page, ['/tmp/album'], await centre(uploadArea));
+  await expect(page.getByLabel('transfer progress')).toBeVisible();
+  await expect(remote.getByRole('menu', { name: '选择上传内容' })).toHaveCount(0);
+  expect(await uploads(page)).toEqual(['/notes.txt', '/album']);
+  await complete(page);
+});
+
+test('an empty remote directory can still create a folder from its context menu', async ({ page }) => {
+  await boot(page);
+  await openHostFiles(page, 'web-1');
+  const remote = page.getByRole('region', { name: 'web-1' });
+  await remote.getByRole('button', { name: '编辑目录路径' }).click();
+  await remote.getByRole('textbox', { name: '当前目录' }).fill('/empty');
+  await remote.getByRole('textbox', { name: '当前目录' }).press('Enter');
+  await expect(remote.getByRole('button', { name: '编辑目录路径' })).toHaveText('/empty');
+
+  const list = remote.getByRole('region', { name: '远程文件列表' });
+  await list.focus();
+  await list.press('Shift+F10');
+  const menu = page.getByRole('menu', { name: 'File actions' });
+  await expect(menu.getByRole('menuitem', { name: 'New folder' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(list).toBeFocused();
+
+  await list.click({ button: 'right', position: { x: 10, y: 80 } });
+  await menu.getByRole('menuitem', { name: 'New folder' }).click();
+  const dialog = page.getByRole('dialog', { name: 'New folder' });
+  await dialog.getByRole('textbox', { name: 'Folder name' }).fill('logs');
+  await dialog.getByRole('button', { name: 'Create' }).click();
+  await expect(remote.getByTitle('logs', { exact: true })).toBeVisible();
+});
+
+test('Download chooses a local folder for selected files and folders', async ({ page }) => {
+  await boot(page);
+  await openHostFiles(page, 'web-1');
+  const local = page.getByRole('region', { name: 'Local' });
+  const remote = page.getByRole('region', { name: 'web-1' });
+  await expect(local.getByText('notes.txt')).toBeVisible();
+  await expect(remote.getByText('config.yml')).toBeVisible();
+
+  await page.evaluate(() => {
+    const win = window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown> };
+      __downloadDialogOptions: unknown[];
+    };
+    const invoke = win.__TAURI_INTERNALS__.invoke;
+    win.__downloadDialogOptions = [];
+    win.__TAURI_INTERNALS__.invoke = (cmd, args) => {
+      if (cmd !== 'plugin:dialog|open') return invoke(cmd, args);
+      win.__downloadDialogOptions.push(args.options);
+      return Promise.resolve('/home/user/work');
+    };
+  });
+
+  await remote.getByRole('checkbox', { name: 'Mark config.yml' }).click();
+  await remote.getByRole('checkbox', { name: 'Mark var' }).click();
+  await contextMarkedAction(page, remote, 'Download');
+  await expect.poll(() => downloads(page)).toEqual(['/home/user/work/config.yml']);
+  await complete(page);
+  await expect.poll(() => downloads(page)).toEqual(['/home/user/work/config.yml', '/home/user/work/var']);
+  await complete(page);
+  await expect(page.getByLabel('transfer progress')).toHaveCount(0);
+  await expect(local.getByRole('button', { name: '编辑目录路径' })).toHaveText('/home/user');
+  expect(await page.evaluate(() => (window as unknown as { __downloadDialogOptions: unknown[] }).__downloadDialogOptions))
+    .toEqual([expect.objectContaining({
+      title: '选择下载目录', directory: true, multiple: false, recursive: true, defaultPath: '/home/user'
+    })]);
+});
+
+test('a chosen folder with a matching local item asks before replacing it', async ({ page }) => {
+  await boot(page);
+  await openHostFiles(page, 'web-1');
+  const remote = page.getByRole('region', { name: 'web-1' });
+  await expect(remote.getByText('config.yml')).toBeVisible();
+  await page.evaluate(() => {
+    const internals = (window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown> };
+    }).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = (cmd, args) => {
+      if (cmd === 'plugin:dialog|open') return Promise.resolve('/tmp/chosen');
+      if (cmd === 'list_local_dir' && args.path === '/tmp/chosen') {
+        return Promise.resolve([{ name: 'config.yml', path: '/tmp/chosen/config.yml', size: 12, isDir: false }]);
+      }
+      return invoke(cmd, args);
+    };
+  });
+
+  await contextAction(page, remote, 'config.yml', 'Download');
+  const confirm = page.getByRole('dialog', { name: 'Replace existing items' });
+  await expect(confirm).toContainText('1 item(s) already exist in /tmp/chosen');
+  await confirm.getByRole('button', { name: 'Cancel' }).click();
+  expect(await downloads(page)).toEqual([]);
+
+  await contextAction(page, remote, 'config.yml', 'Download');
+  await confirm.getByRole('button', { name: 'Replace' }).click();
+  await expect.poll(() => downloads(page)).toEqual(['/tmp/chosen/config.yml']);
+  await complete(page);
+});
+
+test('cancelling the folder chooser or failing to inspect it starts no download', async ({ page }) => {
+  await boot(page);
+  await openHostFiles(page, 'web-1');
+  const remote = page.getByRole('region', { name: 'web-1' });
+  await expect(remote.getByText('config.yml')).toBeVisible();
+  await page.evaluate(() => {
+    const win = window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown> };
+      __downloadSelection: string | null;
+    };
+    const invoke = win.__TAURI_INTERNALS__.invoke;
+    win.__downloadSelection = null;
+    win.__TAURI_INTERNALS__.invoke = (cmd, args) => {
+      if (cmd === 'plugin:dialog|open') return Promise.resolve(win.__downloadSelection);
+      if (cmd === 'list_local_dir' && args.path === '/blocked') return Promise.reject({ message: 'Permission denied' });
+      return invoke(cmd, args);
+    };
+  });
+
+  await contextAction(page, remote, 'config.yml', 'Download');
+  await expect(page.getByLabel('transfer progress')).toHaveCount(0);
+  expect(await downloads(page)).toEqual([]);
+  await page.evaluate(() => { (window as unknown as { __downloadSelection: string }).__downloadSelection = '/blocked'; });
+  await contextAction(page, remote, 'config.yml', 'Download');
+  await expect(page.getByText('Permission denied')).toBeVisible();
+  await expect(page.getByLabel('transfer progress')).toHaveCount(0);
+  expect(await downloads(page)).toEqual([]);
+});
+
+test('a folder choice is discarded if its SFTP tab was hidden while the chooser was open', async ({ page }) => {
+  await boot(page);
+  await openHostFiles(page, 'web-1');
+  const remote = page.getByRole('region', { name: 'web-1' });
+  await expect(remote.getByText('config.yml')).toBeVisible();
+  await page.evaluate(() => {
+    const win = window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown> };
+      __finishDownloadChoice?: () => void;
+    };
+    const invoke = win.__TAURI_INTERNALS__.invoke;
+    win.__TAURI_INTERNALS__.invoke = (cmd, args) => {
+      if (cmd !== 'plugin:dialog|open') return invoke(cmd, args);
+      return new Promise((resolve) => { win.__finishDownloadChoice = () => resolve('/tmp/chosen'); });
+    };
+  });
+
+  await contextAction(page, remote, 'config.yml', 'Download');
+  await expect.poll(() => page.evaluate(() =>
+    typeof (window as unknown as { __finishDownloadChoice?: unknown }).__finishDownloadChoice
+  )).toBe('function');
+  await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
+  await expect(remote).toBeHidden();
+  await page.getByRole('button', { name: 'web-1 · sftp', exact: true }).click();
+  await page.evaluate(async () => {
+    (window as unknown as { __finishDownloadChoice: () => void }).__finishDownloadChoice();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await expect(page.getByLabel('transfer progress')).toHaveCount(0);
+  expect(await downloads(page)).toEqual([]);
 });
 
 test('round-trip: upload a local file to the remote, then download a remote file', async ({
   page
 }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
 
   const localPane = page.getByRole('region', { name: 'Local' });
   const remotePane = page.getByRole('region', { name: 'web-1' });
@@ -357,7 +663,7 @@ test('round-trip: upload a local file to the remote, then download a remote file
 
 test('Cancel stops the running transfer and drops the queued ones', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(localPane.getByText('notes.txt')).toBeVisible();
@@ -384,7 +690,7 @@ test('closing the tab mid-transfer closes its session, which stops the transfer'
   page
 }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   await expect(localPane.getByText('notes.txt')).toBeVisible();
   await localPane.getByRole('checkbox', { name: 'Mark notes.txt' }).click();
@@ -402,7 +708,7 @@ test('a transfer shows as preparing until its first tick, a folder of empty file
   page
 }) => {
   await boot(page, { holdProgress: true });
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(localPane.getByText('work')).toBeVisible();
@@ -428,7 +734,7 @@ test('a transfer shows as preparing until its first tick, a folder of empty file
 
 test('a remote folder opened during a transfer shows loading, then opens', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(localPane.getByText('notes.txt')).toBeVisible();
@@ -446,15 +752,15 @@ test('a remote folder opened during a transfer shows loading, then opens', async
   // Once it is done the pane opens the folder asked for, not the one it was on.
   await complete(page);
   await expect(remotePane).toHaveAttribute('aria-busy', 'false');
-  await expect(remotePane.getByTitle('/var', { exact: true })).toBeVisible();
+  await expect(remotePane.getByRole('button', { name: '编辑目录路径' })).toHaveText('/var');
   await expect(remotePane.getByText('config.yml')).toHaveCount(0);
   await page.waitForTimeout(100);
-  await expect(remotePane.getByTitle('/var', { exact: true })).toBeVisible();
+  await expect(remotePane.getByRole('button', { name: '编辑目录路径' })).toHaveText('/var');
 });
 
 test('a transfer that would replace items asks first, once for the batch', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(localPane.getByText('notes.txt')).toBeVisible();
@@ -486,10 +792,10 @@ test('a transfer that would replace items asks first, once for the batch', async
 
 test('a Replace prompt left for another tab is dropped, not brought back', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   await expect(page.getByRole('region', { name: 'web-1' }).getByText('config.yml')).toBeVisible();
   await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
-  await page.getByTitle('files on db-1').click();
+  await openHostFiles(page, 'db-1');
   await expect(page.getByRole('region', { name: 'db-1' }).getByText('config.yml')).toBeVisible();
   await page.getByRole('button', { name: 'web-1 · sftp', exact: true }).click();
 
@@ -520,7 +826,7 @@ test('a listed name that is not one plain name is refused, the rest downloads', 
   page
 }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await remotePane.getByTitle('var', { exact: true }).click();
   await expect(remotePane.getByText('ok.log')).toBeVisible();
@@ -537,7 +843,7 @@ test('a listed name that is not one plain name is refused, the rest downloads', 
 
 test('a drop on a folder row does not ask: that folder is not on show', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(localPane.getByText('notes.txt')).toBeVisible();
@@ -560,7 +866,7 @@ test('a drop on a folder row does not ask: that folder is not on show', async ({
 
 test('the panes show modification times', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(localPane.getByText('notes.txt')).toBeVisible();
@@ -573,7 +879,7 @@ test('the panes show modification times', async ({ page }) => {
 
 test('a date stays on one line, and the column gives way in a narrow window', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const remotePane = page.getByRole('region', { name: 'web-1' });
   const date = remotePane.getByTitle(/^Modified /);
   await expect(date).toBeVisible();
@@ -619,7 +925,7 @@ async function dragOnto(
 
 test('drag and drop: a local file dropped on the remote pane uploads there', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(remotePane.getByText('config.yml')).toBeVisible();
@@ -637,7 +943,7 @@ test('drag and drop: a local file dropped on the remote pane uploads there', asy
 
 test('drag and drop: a remote file dropped on a local folder downloads into it', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(localPane.getByText('work')).toBeVisible();
@@ -650,7 +956,7 @@ test('drag and drop: a remote file dropped on a local folder downloads into it',
 
 test('drag and drop: dropping back on the same pane transfers nothing', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   await expect(localPane.getByText('work')).toBeVisible();
 
@@ -664,7 +970,7 @@ test('drag and drop: Escape drops the drag, and the release after it clicks noth
   page
 }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const remotePane = page.getByRole('region', { name: 'web-1' });
   const folder = remotePane.getByTitle('var', { exact: true });
   await expect(folder).toBeVisible();
@@ -687,10 +993,10 @@ test('drag and drop: Escape drops the drag, and the release after it clicks noth
 
 test('drag and drop: `..` dragged away and back does not go up, like any row', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   await localPane.getByTitle('work', { exact: true }).click();
-  await expect(localPane.getByTitle('/home/user/work', { exact: true })).toBeVisible();
+  await expect(localPane.getByRole('button', { name: '编辑目录路径' })).toHaveText('/home/user/work');
 
   const parent = localPane.getByTitle('..', { exact: true });
   const at = await centre(parent);
@@ -700,12 +1006,12 @@ test('drag and drop: `..` dragged away and back does not go up, like any row', a
   await page.mouse.move(at.x, at.y, { steps: 6 });
   await page.mouse.up();
   await page.waitForTimeout(100);
-  await expect(localPane.getByTitle('/home/user/work', { exact: true })).toBeVisible();
+  await expect(localPane.getByRole('button', { name: '编辑目录路径' })).toHaveText('/home/user/work');
 });
 
 test('drag and drop: a drop on the transfer strip goes to the pane above it', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(localPane.getByText('notes.txt')).toBeVisible();
@@ -729,7 +1035,7 @@ test('drag and drop: a drop on the transfer strip goes to the pane above it', as
 
 test('drag and drop: a remote folder dropped on the local pane downloads it whole', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(localPane.getByText('notes.txt')).toBeVisible();
@@ -792,7 +1098,7 @@ for (const platform of PLATFORMS) {
 
     test('files and folders dropped from the OS onto the remote pane upload', async ({ page }) => {
       await boot(page);
-      await page.getByTitle('files on web-1').click();
+      await openHostFiles(page, 'web-1');
       const remotePane = page.getByRole('region', { name: 'web-1' });
       await expect(remotePane.getByText('config.yml')).toBeVisible();
 
@@ -816,7 +1122,7 @@ test.describe('on Linux with the page at 1x in a 2x window', () => {
 
   test('a file dropped from the OS onto the remote pane uploads', async ({ page }) => {
     await boot(page, { windowScale: 2 });
-    await page.getByTitle('files on web-1').click();
+    await openHostFiles(page, 'web-1');
     const remotePane = page.getByRole('region', { name: 'web-1' });
     await expect(remotePane.getByText('config.yml')).toBeVisible();
 
@@ -831,7 +1137,7 @@ test('drag and drop: a drive or volume dropped from the OS is refused, the rest 
   page
 }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(remotePane.getByText('config.yml')).toBeVisible();
 
@@ -846,7 +1152,7 @@ test('two dropped items of one name are refused, not uploaded over each other', 
   page
 }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(remotePane.getByText('config.yml')).toBeVisible();
 
@@ -859,10 +1165,10 @@ test('two dropped items of one name are refused, not uploaded over each other', 
 
 test('an OS drop reaches only the tab on show (§2 exactly-one-active)', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   await expect(page.getByRole('region', { name: 'web-1' }).getByText('config.yml')).toBeVisible();
   await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
-  await page.getByTitle('files on db-1').click();
+  await openHostFiles(page, 'db-1');
   const dbRemote = page.getByRole('region', { name: 'db-1' });
   await expect(dbRemote.getByText('config.yml')).toBeVisible();
 
@@ -879,16 +1185,16 @@ test('an inactive tab’s modal never overlays another entity (§2 exactly-one-a
   page
 }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   await expect(page.getByRole('region', { name: 'web-1' })).toBeVisible();
   // Return to the Dashboard (a session hides it) to open a second SFTP session.
   await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
-  await page.getByTitle('files on db-1').click();
+  await openHostFiles(page, 'db-1');
   await expect(page.getByRole('region', { name: 'db-1' })).toBeVisible();
 
   // Open db-1's New-folder modal. The modal scrim traps the sidebar, so the ⌘K
   // navigator is the reachable way to switch entity while a modal is open.
-  await page.getByRole('button', { name: 'New folder' }).click();
+  await contextAction(page, page.getByRole('region', { name: 'db-1' }), 'config.yml', 'New folder');
   await expect(page.getByRole('dialog', { name: 'New folder' })).toBeVisible();
   await page.keyboard.press('Control+k');
   const palette = page.getByRole('dialog', { name: 'Command palette' });
@@ -902,10 +1208,10 @@ test('an inactive tab’s modal never overlays another entity (§2 exactly-one-a
 
 test('a drag lets go when its tab is hidden (§2 exactly-one-active)', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   await expect(page.getByRole('region', { name: 'web-1' }).getByText('config.yml')).toBeVisible();
   await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
-  await page.getByTitle('files on db-1').click();
+  await openHostFiles(page, 'db-1');
   const dbRemote = page.getByRole('region', { name: 'db-1' });
   await expect(dbRemote.getByText('config.yml')).toBeVisible();
   await page.getByRole('button', { name: 'web-1 · sftp', exact: true }).click();
@@ -947,7 +1253,7 @@ test('Windows: the local pane switches drives, and downloads land on the chosen 
   page
 }) => {
   await boot(page, { windows: true });
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
 
   const localPane = page.getByRole('region', { name: 'Local' });
   const remotePane = page.getByRole('region', { name: 'web-1' });
@@ -966,11 +1272,29 @@ test('Windows: the local pane switches drives, and downloads land on the chosen 
   expect(downloads).toEqual(['D:\\config.yml']);
 });
 
+test('Windows: the chosen download folder receives the remote file', async ({ page }) => {
+  await boot(page, { windows: true });
+  await openHostFiles(page, 'web-1');
+  const remote = page.getByRole('region', { name: 'web-1' });
+  await expect(remote.getByText('config.yml')).toBeVisible();
+  await page.evaluate(() => {
+    const internals = (window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown> };
+    }).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = (cmd, args) =>
+      cmd === 'plugin:dialog|open' ? Promise.resolve('D:\\Media') : invoke(cmd, args);
+  });
+  await contextAction(page, remote, 'config.yml', 'Download');
+  await expect.poll(() => downloads(page)).toEqual(['D:\\Media\\config.yml']);
+  await complete(page);
+});
+
 test('Windows: a drive that fails to list says why, and the selector stays on the pane’s drive', async ({
   page
 }) => {
   await boot(page, { windows: true });
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   const drive = localPane.getByRole('combobox', { name: 'Local drive' });
   await expect(drive).toHaveValue('C:\\');
@@ -986,7 +1310,7 @@ test('Windows: a drive that fails to list says why, and the selector stays on th
 
 test('a single-root system shows no drive switch', async ({ page }) => {
   await boot(page);
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   await expect(localPane.getByText('notes.txt')).toBeVisible();
   await expect(localPane.getByRole('combobox', { name: 'Local drive' })).toHaveCount(0);
@@ -996,7 +1320,7 @@ test('Windows: a slow drive opened during a download stays open once it is done'
   page
 }) => {
   await boot(page, { windows: true });
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   const remotePane = page.getByRole('region', { name: 'web-1' });
   await expect(localPane.getByText('notes.txt')).toBeVisible();
@@ -1013,7 +1337,7 @@ test('Windows: a slow drive opened during a download stays open once it is done'
 
 test('Windows: a slow drive left for another does not take the pane back', async ({ page }) => {
   await boot(page, { windows: true });
-  await page.getByTitle('files on web-1').click();
+  await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
   const drive = localPane.getByRole('combobox', { name: 'Local drive' });
   await expect(localPane.getByText('notes.txt')).toBeVisible();

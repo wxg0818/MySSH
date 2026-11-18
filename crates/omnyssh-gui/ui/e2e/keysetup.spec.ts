@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openHostActions, selectHostAction } from './helpers/dashboard';
 
 // Auto SSH-key setup (tech-gui.md §4.2). e2e runs against the static SPA with Tauri
 // absent, so we stub `__TAURI_INTERNALS__` at the boundary (§6.4). `start_key_setup` is
@@ -114,14 +115,14 @@ const startCalls = (page: Page) => page.evaluate(() => (window as unknown as { _
 
 /** Open the confirm dialog from the card and accept it. */
 async function confirmSetup(page: Page): Promise<void> {
-  await page.getByRole('button', { name: 'Set up an SSH key for pw-host' }).click();
+  await selectHostAction(page, 'pw-host', '密钥');
   await page.getByRole('dialog', { name: 'Set up key login' }).getByRole('button', { name: 'Set up key login' }).click();
 }
 
 test('asks before key setup, with Cancel focused, and Cancel starts nothing', async ({ page }) => {
   await boot(page);
 
-  await page.getByRole('button', { name: 'Set up an SSH key for pw-host' }).click();
+  await selectHostAction(page, 'pw-host', '密钥');
   const confirm = page.getByRole('dialog', { name: 'Set up key login' });
   await expect(confirm.getByText('Set up key login for pw-host?')).toBeVisible();
   // Desktop Chrome's user agent says Windows, so the path is the Windows one.
@@ -135,14 +136,14 @@ test('asks before key setup, with Cancel focused, and Cancel starts nothing', as
   expect(await startCalls(page)).toBe(0);
 
   // Escape cancels too.
-  await page.getByRole('button', { name: 'Set up an SSH key for pw-host' }).click();
+  await selectHostAction(page, 'pw-host', '密钥');
   await expect(confirm).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);
   expect(await startCalls(page)).toBe(0);
 });
 
-test('a full success says password login is off and the card shows the shield', async ({ page }) => {
+test('a full success says password login is off and removes the key setup action', async ({ page }) => {
   await boot(page, 'success');
   await confirmSetup(page);
 
@@ -156,10 +157,9 @@ test('a full success says password login is off and the card shows the shield', 
   await dialog.getByRole('button', { name: 'Done' }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
 
-  // The reload flipped hasKey/passwordAuthDisabled: the card shows the shield and no
-  // longer offers key setup.
-  await expect(page.getByRole('img', { name: 'Key login only' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Set up an SSH key for pw-host' })).toHaveCount(0);
+  // The reload flipped hasKey/passwordAuthDisabled, so the menu no longer offers setup.
+  const card = await openHostActions(page, 'pw-host');
+  await expect(card.getByRole('menuitem', { name: '密钥' })).toHaveCount(0);
 });
 
 test('a partial run says password login is still on and offers to turn it off', async ({ page }) => {
@@ -172,11 +172,8 @@ test('a partial run says password login is still on and offers to turn it off', 
   await expect(dialog.getByText(/password login is off/)).toHaveCount(0);
   await dialog.getByRole('button', { name: 'Done' }).click();
 
-  const badge = page.getByRole('button', { name: 'Password on' });
-  await expect(badge).toBeVisible();
-  await expect(page.getByRole('img', { name: 'Key login only' })).toHaveCount(0);
-
-  await badge.click();
+  const card = await openHostActions(page, 'pw-host');
+  await card.getByRole('menuitem', { name: '密钥' }).click();
   const rerun = page.getByRole('dialog', { name: 'Turn off password login' });
   await expect(rerun.getByText('Turn off password login on pw-host?')).toBeVisible();
   await expect(rerun.getByText(/Reuse the login key MySSH made before/)).toBeVisible();
@@ -201,9 +198,10 @@ test('a failure that may leave password login off says so', async ({ page }) => 
   await expect(dialog.getByRole('button', { name: 'Open terminal' })).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Close' })).toBeVisible();
 
-  // The reload picked up the saved key, so the card stops offering key setup.
-  await expect(page.getByTitle('Key authentication configured')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Set up an SSH key for pw-host' })).toHaveCount(0);
+  // The reload picked up the saved key, so the card menu stops offering key setup.
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  const card = await openHostActions(page, 'pw-host');
+  await expect(card.getByRole('menuitem', { name: '密钥' })).toHaveCount(0);
 });
 
 test('a rollback says password login was turned back on', async ({ page }) => {
