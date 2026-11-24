@@ -3000,6 +3000,83 @@ dependencies = [
 ]
 
 [[package]]
+name = "myssh-core"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "chrono",
+ "dirs 5.0.1",
+ "flate2",
+ "futures-util",
+ "glob",
+ "reqwest 0.12.28",
+ "russh",
+ "russh-sftp",
+ "self-replace",
+ "semver",
+ "serde",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "vt100-omnyssh",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "myssh-gui"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "gtk",
+ "libc",
+ "myssh-core",
+ "proptest",
+ "serde",
+ "serde_json",
+ "specta",
+ "specta-typescript",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
+ "tauri-plugin-store",
+ "tauri-plugin-updater",
+ "tauri-plugin-window-state",
+ "tauri-specta",
+ "tokio",
+ "webkit2gtk",
+ "x11-dl",
+ "zbus",
+]
+
+[[package]]
+name = "myssh-tui"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "clap_mangen",
+ "crossterm",
+ "dirs 5.0.1",
+ "myssh-core",
+ "ratatui",
+ "tokio",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "unicode-width 0.2.0",
+ "vt100-omnyssh",
+]
+
+[[package]]
 name = "ndk"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3324,81 +3401,6 @@ dependencies = [
  "objc2-app-kit",
  "objc2-core-foundation",
  "objc2-foundation",
-]
-
-[[package]]
-name = "omnyssh"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "clap_mangen",
- "crossterm",
- "dirs 5.0.1",
- "omnyssh-core",
- "ratatui",
- "tokio",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "unicode-width 0.2.0",
- "vt100-omnyssh",
-]
-
-[[package]]
-name = "omnyssh-core"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "chrono",
- "dirs 5.0.1",
- "flate2",
- "glob",
- "reqwest 0.12.28",
- "russh",
- "russh-sftp",
- "self-replace",
- "semver",
- "serde",
- "sha2 0.10.9",
- "tar",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
- "toml 0.8.23",
- "tracing",
- "vt100-omnyssh",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "omnyssh-gui"
-version = "0.2.0"
-dependencies = [
- "chrono",
- "gtk",
- "libc",
- "omnyssh-core",
- "proptest",
- "serde",
- "serde_json",
- "specta",
- "specta-typescript",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-opener",
- "tauri-plugin-single-instance",
- "tauri-plugin-store",
- "tauri-plugin-updater",
- "tauri-plugin-window-state",
- "tauri-specta",
- "tokio",
- "webkit2gtk",
- "x11-dl",
- "zbus",
 ]
 
 [[package]]

@@ -1,13 +1,13 @@
 // Capture the real desktop UI with isolated, fictional backend data.
 // Run `npm run build && npm run preview -- --host 127.0.0.1 --port 4175`
-// in crates/omnyssh-gui/ui, then `node scripts/capture-readme.mjs`.
+// in crates/myssh-gui/ui, then `node scripts/capture-readme.mjs`.
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFile } from 'node:fs/promises';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const ui = resolve(root, 'crates/omnyssh-gui/ui');
+const ui = resolve(root, 'crates/myssh-gui/ui');
 const require = createRequire(resolve(ui, 'package.json'));
 const { chromium } = require('@playwright/test');
 const url = process.env.MYSSH_SCREENSHOT_URL ?? 'http://127.0.0.1:4175/';
@@ -47,7 +47,7 @@ try {
   });
   const page = await context.newPage();
   await page.addInitScript((examples) => {
-    localStorage.setItem('omnyssh-theme', 'light');
+    localStorage.setItem('myssh-theme', 'light');
     let callbackId = 0;
     let nextSftp = 0;
     let nextTerminal = 0;

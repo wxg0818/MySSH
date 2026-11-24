@@ -1,6 +1,6 @@
 #!/bin/sh
 # MySSH installation script
-# Usage: curl -fsSL https://raw.githubusercontent.com/wxg0818/MySSH/main/install.sh | sh
+# Run from a MySSH checkout. Private release downloads require GitHub CLI access.
 
 set -e
 
@@ -13,7 +13,9 @@ NC='\033[0m' # No Color
 
 # GitHub repository
 REPO="wxg0818/MySSH"
-BINARY_NAME="omny"
+BINARY_NAME="myssh-tui"
+LEGACY_BINARY_NAME="omny"
+APPIMAGE_NAME="myssh"
 
 # Print colored messages
 print_info() {
@@ -37,6 +39,7 @@ detect_platform() {
     OS="$(uname -s)"
     ARCH="$(uname -m)"
     IS_TERMUX=0
+    EXT=""
 
     # Termux reports OS=Linux from uname but uses Bionic libc and a
     # non-standard prefix. Detect it first so we pick a static musl build
@@ -98,24 +101,26 @@ detect_platform() {
 get_latest_release() {
     print_info "Fetching latest release version..."
 
-    # Try using curl first, then wget.
-    # GitHub may return compact (single-line) JSON, so the regex must anchor
-    # on the "tag_name" field — otherwise a greedy match captures the last
-    # quoted string on the line (e.g. inside the release body).
-    TAG_RE='s/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/'
-    if command -v curl >/dev/null 2>&1; then
-        VERSION=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | \
-                  tr ',' '\n' | grep '"tag_name":' | sed -E "$TAG_RE")
+    _api_url="https://api.github.com/repos/$REPO/releases/latest"
+    USE_GH=0
+    if command -v gh >/dev/null 2>&1 && \
+       RELEASE_JSON=$(GH_PROMPT_DISABLED=1 gh api "repos/$REPO/releases/latest" 2>/dev/null); then
+        USE_GH=1
+    elif command -v curl >/dev/null 2>&1; then
+        RELEASE_JSON=$(curl -fsSL "$_api_url") || RELEASE_JSON=""
     elif command -v wget >/dev/null 2>&1; then
-        VERSION=$(wget -qO- "https://api.github.com/repos/$REPO/releases/latest" | \
-                  tr ',' '\n' | grep '"tag_name":' | sed -E "$TAG_RE")
+        RELEASE_JSON=$(wget -qO- "$_api_url") || RELEASE_JSON=""
     else
         print_error "Neither curl nor wget found. Please install one of them."
         exit 1
     fi
 
+    # Match the field value in both pretty-printed and compact responses.
+    VERSION=$(printf '%s\n' "$RELEASE_JSON" | tr ',' '\n' | \
+              sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p')
     if [ -z "$VERSION" ]; then
         print_error "Failed to fetch latest release version"
+        print_info "For a private release, run 'gh auth login' with a GitHub account that has repository access."
         exit 1
     fi
 
@@ -124,55 +129,28 @@ get_latest_release() {
 
 # Download and extract binary
 download_and_install() {
-    ARCHIVE_NAME="${BINARY_NAME}-${TARGET}"
-
     if [ "$PLATFORM" = "pc-windows-msvc" ]; then
         ARCHIVE_EXT="zip"
     else
         ARCHIVE_EXT="tar.gz"
     fi
 
-    DOWNLOAD_URL="https://github.com/$REPO/releases/download/$VERSION/${ARCHIVE_NAME}.${ARCHIVE_EXT}"
-
-    print_info "Downloading from: $DOWNLOAD_URL"
-
-    ARCHIVE_FILE="$TMP_DIR/${ARCHIVE_NAME}.${ARCHIVE_EXT}"
-
-    # Download the archive
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$DOWNLOAD_URL" -o "$ARCHIVE_FILE"
-    else
-        wget -qO "$ARCHIVE_FILE" "$DOWNLOAD_URL"
-    fi
-
-    if [ ! -f "$ARCHIVE_FILE" ]; then
-        print_error "Failed to download archive"
+    ARCHIVE_NAME=""
+    # v0.2.0 used My-* for archives containing the original omny binary.
+    for _prefix in "$BINARY_NAME" My "$LEGACY_BINARY_NAME"; do
+        _candidate="${_prefix}-${TARGET}.${ARCHIVE_EXT}"
+        if [ -n "$(release_asset_digest "$_candidate")" ]; then
+            ARCHIVE_NAME="$_candidate"
+            break
+        fi
+    done
+    if [ -z "$ARCHIVE_NAME" ]; then
+        print_error "This release does not include a MySSH terminal build for $TARGET."
+        print_info "See the README for MySSH terminal builds with Cargo or Nix."
         exit 1
     fi
-
-    # Verify download integrity
-    SHA_URL="https://github.com/$REPO/releases/download/$VERSION/SHA256SUMS"
-    echo "Verifying checksum..."
-    # Pick whichever checksum tool is present: sha256sum on Linux, shasum on macOS.
-    if command -v sha256sum >/dev/null 2>&1; then
-        SHA_CHECK="sha256sum -c -"
-    elif command -v shasum >/dev/null 2>&1; then
-        SHA_CHECK="shasum -a 256 -c -"
-    else
-        SHA_CHECK=""
-    fi
-    if [ -z "$SHA_CHECK" ]; then
-        echo "WARNING: no sha256 tool found — skipping verification"
-    elif curl -fsSL "$SHA_URL" -o "$TMP_DIR/SHA256SUMS" 2>/dev/null; then
-        (cd "$TMP_DIR" && grep "${ARCHIVE_NAME}.${ARCHIVE_EXT}" SHA256SUMS | $SHA_CHECK) || {
-            echo "ERROR: Checksum verification failed!"
-            rm -rf "$TMP_DIR"
-            exit 1
-        }
-        echo "Checksum verified ✓"
-    else
-        echo "WARNING: Could not download SHA256SUMS — skipping verification"
-    fi
+    download_release_asset "$ARCHIVE_NAME" || exit 1
+    ARCHIVE_FILE="$ASSET_PATH"
 
     print_info "Extracting archive..."
 
@@ -185,6 +163,9 @@ download_and_install() {
 
     # Find the binary
     BINARY_PATH="$(find "$TMP_DIR" -name "${BINARY_NAME}${EXT}" -type f | head -n 1)"
+    if [ -z "$BINARY_PATH" ]; then
+        BINARY_PATH="$(find "$TMP_DIR" -name "${LEGACY_BINARY_NAME}${EXT}" -type f | head -n 1)"
+    fi
 
     if [ ! -f "$BINARY_PATH" ]; then
         print_error "Binary not found in archive"
@@ -201,8 +182,7 @@ download_and_install() {
     print_info "Installing to $INSTALL_DIR..."
 
     if [ -w "$INSTALL_DIR" ]; then
-        mv "$BINARY_PATH" "$INSTALL_DIR/$BINARY_NAME${EXT}"
-        chmod +x "$INSTALL_DIR/$BINARY_NAME${EXT}"
+        install_tui_binaries
     elif [ "$IS_TERMUX" = "1" ]; then
         # Termux has no sudo; $PREFIX/bin should already be writable.
         print_error "Install directory $INSTALL_DIR is not writable"
@@ -210,11 +190,20 @@ download_and_install() {
     else
         # Need sudo for system directories
         print_warning "Installing to system directory requires sudo privileges"
-        sudo mv "$BINARY_PATH" "$INSTALL_DIR/$BINARY_NAME${EXT}"
-        sudo chmod +x "$INSTALL_DIR/$BINARY_NAME${EXT}"
+        install_tui_binaries sudo
     fi
 
     print_success "Binary installed to: $INSTALL_DIR/$BINARY_NAME${EXT}"
+}
+
+# An optional sudo prefix gives both commands the same installation owner.
+install_tui_binaries() {
+    "$@" install -m 755 "$BINARY_PATH" "$INSTALL_DIR/$BINARY_NAME${EXT}"
+    if [ "$PLATFORM" = "pc-windows-msvc" ]; then
+        "$@" install -m 755 "$BINARY_PATH" "$INSTALL_DIR/$LEGACY_BINARY_NAME${EXT}"
+    else
+        "$@" ln -sfn "$BINARY_NAME" "$INSTALL_DIR/$LEGACY_BINARY_NAME"
+    fi
 }
 
 # Check if installation was successful
@@ -262,66 +251,147 @@ install_man_page() {
 
     print_info "Installing man page..."
 
-    MAN_URL="https://raw.githubusercontent.com/$REPO/$VERSION/doc/omny.1"
     if [ "$IS_TERMUX" = "1" ]; then
         MAN_DIR="$PREFIX/share/man/man1"
     else
         MAN_DIR="/usr/local/share/man/man1"
     fi
 
-    if ! command -v curl >/dev/null 2>&1; then
-        print_info "Man page installation skipped (curl not found)"
-        return
-    fi
-
     # Download to a temp file first — needs no privileges. Placing it into a
     # system man directory may require sudo, mirroring the binary install above.
-    MAN_TMP="$TMP_DIR/omny.1"
-    if ! curl -fsSL "$MAN_URL" -o "$MAN_TMP" 2>/dev/null; then
+    MAN_TMP="$TMP_DIR/$BINARY_NAME.1"
+    if ! download_repository_file "doc/$BINARY_NAME.1" "$MAN_TMP" &&
+       ! download_repository_file "doc/$LEGACY_BINARY_NAME.1" "$MAN_TMP"; then
         print_info "Man page installation skipped (download failed)"
         return
     fi
 
-    if mkdir -p "$MAN_DIR" 2>/dev/null && cp "$MAN_TMP" "$MAN_DIR/omny.1" 2>/dev/null; then
-        print_success "Man page installed. Run 'man omny' for documentation"
-    elif [ "$IS_TERMUX" != "1" ] && sudo mkdir -p "$MAN_DIR" 2>/dev/null && sudo cp "$MAN_TMP" "$MAN_DIR/omny.1" 2>/dev/null; then
-        print_success "Man page installed. Run 'man omny' for documentation"
+    if install_tui_man_pages 2>/dev/null ||
+       { [ "$IS_TERMUX" != "1" ] && install_tui_man_pages sudo 2>/dev/null; }; then
+        print_success "Man page installed. Run 'man $BINARY_NAME' for documentation"
     else
         print_info "Man page installation skipped (optional)"
     fi
 }
 
-# Download a release asset into $TMP_DIR and verify it against SHA256SUMS.
+install_tui_man_pages() {
+    "$@" mkdir -p "$MAN_DIR" &&
+        "$@" install -m 644 "$MAN_TMP" "$MAN_DIR/$BINARY_NAME.1" &&
+        "$@" ln -sfn "$BINARY_NAME.1" "$MAN_DIR/$LEGACY_BINARY_NAME.1"
+}
+
+# Read the named asset's digest from GitHub's release response. An empty result
+# means the asset is absent. Older assets without a digest return "missing".
+release_asset_digest() {
+    printf '%s\n' "$RELEASE_JSON" | LC_ALL=C awk -v wanted="$1" '
+        {
+            rest = $0
+            # Consume quoted strings intact, including escapes in the release notes.
+            while (match(rest, /"([^"\\]|\\.)*"|[][{}:,]/)) {
+                token = substr(rest, RSTART, RLENGTH)
+                rest = substr(rest, RSTART + RLENGTH)
+                if (token == "{") {
+                    depth++
+                } else if (token == "}") {
+                    if (in_assets && depth == 2) {
+                        if (name == wanted) {
+                            print (digest == "" ? "missing" : digest)
+                            exit
+                        }
+                        name = digest = ""
+                    }
+                    depth--
+                } else if (depth == 1 && token == "[" && field == "\"assets\"" && previous == ":") {
+                    in_assets = 1
+                } else if (depth == 1 && token == "]") {
+                    in_assets = 0
+                } else if (in_assets && depth == 2 && previous == ":" && token ~ /^"/) {
+                    if (field == "\"name\"") name = substr(token, 2, length(token) - 2)
+                    if (field == "\"digest\"") digest = substr(token, 2, length(token) - 2)
+                }
+                if (token == ":") field = previous
+                previous = token
+            }
+        }'
+}
+
+download_file() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$1" -o "$2"
+    else
+        wget -qO "$2" "$1"
+    fi
+}
+
+download_release_file() {
+    if [ "$USE_GH" = "1" ]; then
+        GH_PROMPT_DISABLED=1 gh release download "$VERSION" --repo "$REPO" \
+            --pattern "$1" --output "$2" --clobber 2>/dev/null
+    else
+        download_file "https://github.com/$REPO/releases/download/$VERSION/$1" "$2"
+    fi
+}
+
+download_repository_file() {
+    if [ "$USE_GH" = "1" ]; then
+        _content=$(GH_PROMPT_DISABLED=1 gh api "repos/$REPO/contents/$1?ref=$VERSION" \
+            --jq '.content' 2>/dev/null) || return 1
+        [ -n "$_content" ] && printf '%s' "$_content" | base64 -d > "$2"
+    else
+        download_file "https://raw.githubusercontent.com/$REPO/$VERSION/$1" "$2" 2>/dev/null
+    fi
+}
+
+# Verify the GitHub asset digest before installing. Older releases may provide
+# the checksum in a SHA256SUMS asset instead.
 # Args: <asset-name>. On success sets $ASSET_PATH to the file; returns 1 on failure.
 download_release_asset() {
     _name="$1"
-    _url="https://github.com/$REPO/releases/download/$VERSION/$_name"
+    _digest=$(release_asset_digest "$_name")
+    if [ -z "$_digest" ]; then
+        print_error "This release does not include $_name."
+        return 1
+    fi
+
     ASSET_PATH="$TMP_DIR/$_name"
     print_info "Downloading $_name..."
-    if command -v curl >/dev/null 2>&1; then
-        curl -fL "$_url" -o "$ASSET_PATH" || { print_error "Download failed: $_name"; return 1; }
-    else
-        wget -qO "$ASSET_PATH" "$_url" || { print_error "Download failed: $_name"; return 1; }
-    fi
+    download_release_file "$_name" "$ASSET_PATH" || { print_error "Download failed: $_name"; return 1; }
 
     if command -v sha256sum >/dev/null 2>&1; then
         _sha_check="sha256sum -c -"
     elif command -v shasum >/dev/null 2>&1; then
         _sha_check="shasum -a 256 -c -"
     else
-        _sha_check=""
-    fi
-    if [ -z "$_sha_check" ]; then
         print_warning "no sha256 tool found — skipping verification"
-    elif curl -fsSL "https://github.com/$REPO/releases/download/$VERSION/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS" 2>/dev/null; then
-        (cd "$TMP_DIR" && grep " ${_name}\$" SHA256SUMS | $_sha_check) || {
-            print_error "Checksum verification failed for $_name"
-            return 1
-        }
-        print_success "Checksum verified"
-    else
-        print_warning "Could not download SHA256SUMS — skipping verification"
+        return 0
     fi
+
+    case "$_digest" in
+        sha256:*)
+            _checksum="${_digest#sha256:}  $_name"
+            ;;
+        missing)
+            if ! download_release_file "SHA256SUMS" "$TMP_DIR/SHA256SUMS"; then
+                print_error "No checksum available for $_name."
+                return 1
+            fi
+            _checksum=$(awk -v name="$_name" '$2 == name' "$TMP_DIR/SHA256SUMS")
+            if [ -z "$_checksum" ] && [ "${_name#My-}" != "$_name" ]; then
+                _checksum=$(awk -v old="omny-${_name#My-}" -v new="$_name" \
+                    '$2 == old {print $1 "  " new; exit}' "$TMP_DIR/SHA256SUMS")
+            fi
+            ;;
+        *)
+            print_error "Unsupported checksum for $_name."
+            return 1
+            ;;
+    esac
+
+    if ! (cd "$TMP_DIR" && printf '%s\n' "$_checksum" | $_sha_check); then
+        print_error "Checksum verification failed for $_name."
+        return 1
+    fi
+    print_success "Checksum verified"
 }
 
 # Install the GUI desktop app. Returns non-zero when unavailable for the platform.
@@ -400,17 +470,23 @@ install_gui_macos() {
     print_success "$APP_NAME installed. Launch it from Applications or Launchpad."
 }
 
-# Removes an AppImage install this script left behind. A native package brings its
-# own binary and menu entry under different names, so an earlier AppImage survives as
-# a second, older launcher — and $INSTALL_DIR precedes /usr/bin on the default PATH,
-# so `omnyssh` on the command line keeps running it.
+# Only retire an AppImage installed by MySSH. The legacy name is also used by
+# the upstream project, which may be installed separately.
 drop_appimage_install() {
-    sudo rm -f "$INSTALL_DIR/omnyssh" 2>/dev/null || true
-    rm -f "$HOME/.local/share/applications/omnyssh.desktop" 2>/dev/null || true
-    rm -f "$HOME/.local/share/icons/omnyssh.png" 2>/dev/null || true
+    _launcher="$APPS_DIR/$1.desktop"
+    if [ -f "$_launcher" ] &&
+       grep -Fxq 'Name=MySSH' "$_launcher" &&
+       grep -Fxq "Exec=$INSTALL_DIR/$1" "$_launcher"; then
+        if rm -f "$INSTALL_DIR/$1" 2>/dev/null || sudo rm -f "$INSTALL_DIR/$1" 2>/dev/null; then
+            rm -f "$_launcher" "$ICON_DIR/$1.png" 2>/dev/null || true
+        fi
+    fi
 }
 
 install_gui_linux() {
+    APPS_DIR="$HOME/.local/share/applications"
+    ICON_DIR="$HOME/.local/share/icons"
+
     # Prefer a native package where one exists — it integrates into the app menu,
     # needs no FUSE, and links the distro's own WebKit instead of the runtime the
     # AppImage ships (which black-screens on some Wayland setups). Fall back to
@@ -421,7 +497,8 @@ install_gui_linux() {
         if download_release_asset "MySSH-${ARCH}.rpm"; then
             print_info "Installing the .rpm package..."
             if sudo dnf install -y "$ASSET_PATH"; then
-                drop_appimage_install
+                drop_appimage_install "$APPIMAGE_NAME"
+                drop_appimage_install omnyssh
                 print_success "MySSH installed. Launch it from your application menu."
                 return 0
             fi
@@ -449,7 +526,8 @@ install_gui_linux() {
             _installed=$(dpkg-query -W -f='${db:Status-Status} ${Version}' \
                          "$_pkg" 2>/dev/null || true)
             if [ -n "$_pkg" ] && [ "$_installed" = "installed $_pkg_version" ]; then
-                drop_appimage_install
+                drop_appimage_install "$APPIMAGE_NAME"
+                drop_appimage_install omnyssh
                 print_success "MySSH installed. Launch it from your application menu."
                 return 0
             fi
@@ -461,7 +539,7 @@ install_gui_linux() {
 
     download_release_asset "$GUI_ASSET" || return 1
     APPIMAGE="$ASSET_PATH"
-    TARGET_BIN="$INSTALL_DIR/omnyssh"
+    TARGET_BIN="$INSTALL_DIR/$APPIMAGE_NAME"
     print_info "Installing the AppImage to $TARGET_BIN..."
     # Guarded rather than left to `set -e`: the caller runs this inside an `if`, which
     # suspends errexit, and an AppImage that is not executable installs to silence.
@@ -473,21 +551,22 @@ install_gui_linux() {
         sudo chmod +x "$TARGET_BIN"
     fi
     # Best-effort menu integration (no root needed).
-    APPS_DIR="$HOME/.local/share/applications"
-    ICON_DIR="$HOME/.local/share/icons"
-    mkdir -p "$APPS_DIR" "$ICON_DIR"
-    curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/crates/omnyssh-gui/icons/128x128.png" \
-        -o "$ICON_DIR/omnyssh.png" 2>/dev/null || true
-    cat > "$APPS_DIR/omnyssh.desktop" <<EOF
+    mkdir -p "$APPS_DIR" "$ICON_DIR" || return 1
+    if download_repository_file "crates/myssh-gui/icons/128x128.png" "$TMP_DIR/AppImage-icon.png" ||
+       download_repository_file "crates/omnyssh-gui/icons/128x128.png" "$TMP_DIR/AppImage-icon.png"; then
+        cp "$TMP_DIR/AppImage-icon.png" "$ICON_DIR/$APPIMAGE_NAME.png"
+    fi
+    cat > "$APPS_DIR/$APPIMAGE_NAME.desktop" <<EOF || return 1
 [Desktop Entry]
 Name=MySSH
 Comment=SSH dashboard, terminal, and SFTP file manager
 Exec=$TARGET_BIN
-Icon=omnyssh
+Icon=$APPIMAGE_NAME
 Type=Application
 Categories=Utility;Network;
 Terminal=false
 EOF
+    drop_appimage_install omnyssh
     print_success "MySSH installed to $TARGET_BIN and added to your app menu."
     print_info "AppImages need FUSE; if it won't start, install 'libfuse2' or run with --appimage-extract-and-run."
 }
@@ -511,19 +590,17 @@ MySSH installer
 Usage: install.sh [--gui | --tui | --both]
 
   --gui    Install the desktop GUI app (default)
-  --tui    Install the terminal app 'omny'
-  --both   Install both
+  --tui    Install '$BINARY_NAME' when the release includes a TUI archive
+  --both   Install both when the release includes a TUI archive
 
-Environment: OMNYSSH_INSTALL=gui|tui|both has the same effect.
-Piped runs (curl | sh) default to --gui; pick another with:
-  curl -fsSL .../install.sh | sh -s -- --tui
+Set MYSSH_INSTALL=gui|tui|both to choose a component.
+Piped runs (curl | sh) default to --gui.
 EOF
 }
 
-# Decide what to install: CLI flag > OMNYSSH_INSTALL env > interactive prompt >
-# 'gui' default (the flagship app; the TUI has its own cargo/brew/nix channels).
+# Prefer a CLI flag, then the environment, then the interactive choice.
 select_components() {
-    COMPONENTS="${OMNYSSH_INSTALL:-}"
+    COMPONENTS="${MYSSH_INSTALL:-${OMNYSSH_INSTALL:-}}"
     while [ $# -gt 0 ]; do
         case "$1" in
             --tui) COMPONENTS="tui" ;;
@@ -537,7 +614,7 @@ select_components() {
 
     if [ -z "$COMPONENTS" ]; then
         if [ -t 0 ]; then
-            printf "Install which component? [1] GUI (desktop)  [2] TUI (omny)  [3] Both  (default 1): "
+            printf "Install which component? [1] GUI (desktop)  [2] TUI (%s)  [3] Both  (default 1): " "$BINARY_NAME"
             read -r _choice
             case "$_choice" in
                 2) COMPONENTS="tui" ;;
@@ -572,13 +649,10 @@ main() {
 
     case "$COMPONENTS" in
         gui)
-            # aarch64 Linux and Termux run the TUI but have no desktop build, and a
-            # piped run defaults to the GUI — so the command the README prints would
-            # otherwise install nothing at all there. A GUI that exists and fails
-            # still fails: only the unsupported platform falls back.
+            # Older releases may include a TUI build for platforms without a GUI.
             if ! install_gui; then
                 [ "$GUI_UNAVAILABLE" = "1" ] || exit 1
-                print_info "Installing the terminal app instead."
+                print_info "Checking for a terminal build for $TARGET..."
                 COMPONENTS="tui"
                 download_and_install
                 install_man_page
@@ -601,17 +675,10 @@ main() {
     echo ""
     print_success "Installation complete!"
     echo ""
-    case "$PLATFORM" in
-        apple-darwin)    CONFIG_DIR="~/Library/Application Support/omnyssh/" ;;
-        pc-windows-msvc) CONFIG_DIR="%APPDATA%\\omnyssh\\" ;;
-        *)               CONFIG_DIR="~/.config/omnyssh/" ;;
-    esac
-
     print_info "Next steps:"
     if [ "$COMPONENTS" != "gui" ]; then
-        print_info "  1. Run 'omny' to start the terminal app"
-        print_info "  2. Configure your servers in $CONFIG_DIR"
-        print_info "  3. Check 'man omny' for documentation (Linux/macOS)"
+        print_info "  1. Run '$BINARY_NAME' to start the terminal app"
+        print_info "  2. See the README for config locations and 'man $BINARY_NAME' for CLI options."
     fi
     if [ "$COMPONENTS" = "gui" ] || [ "$COMPONENTS" = "both" ]; then
         print_info "  • Launch the MySSH desktop app from your applications menu"

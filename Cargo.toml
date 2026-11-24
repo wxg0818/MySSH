@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/omnyssh-core", "crates/omnyssh", "crates/omnyssh-gui"]
+members = ["crates/myssh-core", "crates/myssh-tui", "crates/myssh-gui"]
 # GUI excluded from bare cargo builds: `cargo build`/`test`/`install` at the root
 # build core + TUI only, with no Tauri/npm toolchain (tech-gui.md §3.1).
-default-members = ["crates/omnyssh-core", "crates/omnyssh"]
+default-members = ["crates/myssh-core", "crates/myssh-tui"]
 
 [workspace.package]
 version = "0.2.0"
