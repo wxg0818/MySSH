@@ -32,7 +32,7 @@ development workflow, coding conventions, and review process.
 
 ```bash
 git clone https://github.com/wxg0818/MySSH.git
-cd omnyssh
+cd MySSH
 cargo build
 ```
 
@@ -43,14 +43,14 @@ minutes.  Subsequent builds are incremental.
 
 | Crate | Path | Contents |
 |-------|------|----------|
-| `omnyssh-core` | `crates/omnyssh-core` | SSH engine, configs, metrics, domain events, updater — no UI dependencies |
-| `omnyssh` | `crates/omnyssh` | The TUI application (binary `omny`), depends on `omnyssh-core` |
-| `omnyssh-gui` | `crates/omnyssh-gui` | The desktop GUI (Tauri 2 + SvelteKit): Rust IPC in `src/`, the web frontend in `ui/` |
+| `myssh-core` | `crates/myssh-core` | SSH engine, configs, metrics, domain events, updater — no UI dependencies |
+| `myssh-tui` | `crates/myssh-tui` | The TUI application (binary `myssh-tui`), depends on `myssh-core` |
+| `myssh-gui` | `crates/myssh-gui` | The desktop GUI (Tauri 2 + SvelteKit): Rust IPC in `src/`, the web frontend in `ui/` |
 
 Bare `cargo build` / `test` / `install` at the root build **core + TUI only**
 (the GUI is excluded via `default-members`), so contributors without the
 Node/Tauri toolchain are unaffected.  All `cargo` commands below work from the
-repository root; use `-p omnyssh-core` / `-p omnyssh` / `-p omnyssh-gui` to
+repository root; use `-p myssh-core` / `-p myssh-tui` / `-p myssh-gui` to
 target one crate.
 
 **Recommended tools:**
@@ -76,7 +76,7 @@ cargo run -- --verbose
 
 # Release build
 cargo build --release
-./target/release/omny
+./target/release/myssh-tui
 ```
 
 During development you can use `cargo watch` to rebuild on every save:
@@ -88,10 +88,10 @@ cargo watch -x run
 ### The desktop GUI
 
 The GUI needs the Node/Tauri toolchain (see prerequisites).  From
-`crates/omnyssh-gui`:
+`crates/myssh-gui`:
 
 ```bash
-cd crates/omnyssh-gui/ui && npm ci && cd ..
+cd crates/myssh-gui/ui && npm ci && cd ..
 
 # Dev: hot-reloads the frontend and rebuilds the Rust side on change
 cargo tauri dev
@@ -109,12 +109,12 @@ cargo tauri build
 cargo test
 
 # Only unit tests of one crate (no integration tests)
-cargo test -p omnyssh-core --lib
-cargo test -p omnyssh --lib
+cargo test -p myssh-core --lib
+cargo test -p myssh-tui --lib
 
-# Only integration tests in crates/omnyssh-core/tests/
-cargo test -p omnyssh-core --test metrics_parser
-cargo test -p omnyssh-core --test ssh_config_parser
+# Only integration tests in crates/myssh-core/tests/
+cargo test -p myssh-core --test metrics_parser
+cargo test -p myssh-core --test ssh_config_parser
 
 # With output (useful when debugging a failing test)
 cargo test -- --nocapture
@@ -126,8 +126,8 @@ The GUI has its own Rust and frontend suites (not part of the bare workspace
 build):
 
 ```bash
-cargo test -p omnyssh-gui                       # Rust IPC / DTO tests
-cd crates/omnyssh-gui/ui
+cargo test -p myssh-gui                       # Rust IPC / DTO tests
+cd crates/myssh-gui/ui
 npm run check                                   # svelte-check + tsc
 npm test                                        # vitest unit tests
 ```
@@ -149,9 +149,9 @@ These conventions are enforced in code review and by CI.
 
 ### Architecture
 
-- **The engine stays UI-free.**  Code in `crates/omnyssh-core` must not depend
+- **The engine stays UI-free.**  Code in `crates/myssh-core` must not depend
   on terminal-rendering, input, or CLI crates; frontend-specific types and
-  logic belong in `crates/omnyssh`.
+  logic belong in `crates/myssh-tui`.
 - **Never block the UI thread with SSH operations.**  All network I/O runs in
   background `tokio::spawn` tasks and communicates via `mpsc` channels.
 - **Use `Arc<RwLock<T>>` for shared state**, not `Arc<Mutex<T>>`.  The UI
@@ -258,11 +258,11 @@ chore: bump ratatui to 0.29
 
 Please open a GitHub Issue with:
 
-- MySSH version (`omny --version`, or Settings in the desktop app)
+- MySSH version (`myssh-tui --version` or Settings in the desktop app)
 - OS and terminal emulator
 - Steps to reproduce
 - Expected behaviour vs. actual behaviour
-- Relevant log output (run with `--verbose 2>omnyssh.log` and attach the log)
+- Relevant log output from `myssh.log` in the app config directory
 
 For security issues, please **do not** open a public issue.  Email the
 maintainers directly.

@@ -1,18 +1,18 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH omny 1  "omny 0.2.0"
+.TH omny 1  "omny 0.3.0"
 .SH NAME
-omny \- TUI SSH dashboard & server manager
+omny \- MySSH terminal dashboard and server manager
 .SH SYNOPSIS
 \fBomny\fR [\fB\-c\fR|\fB\-\-config\fR] [\fB\-t\fR|\fB\-\-theme\fR] [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR]
 .SH DESCRIPTION
-TUI SSH dashboard & server manager
+MySSH terminal dashboard and server manager
 .SH OPTIONS
 .TP
 \fB\-c\fR, \fB\-\-config\fR \fI<FILE>\fR
 Path to a custom config file.
 
-Defaults to ~/.config/omnyssh/config.toml (Linux), ~/Library/Application Support/omnyssh/config.toml (macOS), or %APPDATA%\\\\omnyssh\\\\config.toml (Windows).
+Defaults to config.toml in the shared MySSH configuration directory. An existing legacy configuration directory is also supported.
 .TP
 \fB\-t\fR, \fB\-\-theme\fR \fI<THEME>\fR
 Override the color theme (default | dracula | nord | gruvbox).
@@ -28,4 +28,4 @@ Print help (see a summary with \*(Aq\-h\*(Aq)
 \fB\-V\fR, \fB\-\-version\fR
 Print version
 .SH VERSION
-v0.2.0
+v0.3.0
