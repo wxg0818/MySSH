@@ -12,8 +12,8 @@
   import { Button, Icon } from '$lib/theme';
   import Modal from '$lib/components/Modal.svelte';
   import Select from '$lib/components/Select.svelte';
-  import SftpPane from './SftpPane.svelte';
   import HostResources from './HostResources.svelte';
+  import SftpPane from './SftpPane.svelte';
   import { DEFAULT_PANEL_WIDTH } from './sftpPanel';
   import type { FileEntryDto } from '$lib/bindings';
   import { sessions, type Session } from '$lib/stores/sessions';
@@ -54,7 +54,8 @@
     session,
     active,
     compact = false,
-    panelWidth = DEFAULT_PANEL_WIDTH
+    panelWidth = DEFAULT_PANEL_WIDTH,
+    liftToTop = false
   }: {
     session: Session;
     active: boolean;
@@ -62,6 +63,8 @@
     compact?: boolean;
     /** Width percentage of the right-hand directory panel. */
     panelWidth?: number;
+    /** Extend the compact panel over the connection bar so it starts at the window top. */
+    liftToTop?: boolean;
   } = $props();
 
   let backendId = $state<number | undefined>(undefined);
@@ -864,14 +867,18 @@
   </div>
 {/if}
 
-<!-- bg-surface fills behind the macOS traffic lights (no seam); the pt insets the
-     panes below them. The select-none while dragging keeps the drag from selecting text. -->
+<!-- bg-surface fills the panel from the top edge. The select-none while dragging
+     keeps the drag from selecting text. -->
 <div
   bind:this={root}
-  class="absolute inset-0 flex flex-col bg-surface pt-[var(--titlebar-h)]
+  class="absolute inset-0 flex flex-col bg-surface
     {compact && active ? 'left-auto right-0 border-l border-default' : ''}
+    {compact && active && liftToTop ? 'z-40' : ''}
     {active ? '' : 'hidden'} {drag ? 'cursor-grabbing select-none' : ''}"
   style:width={compact && active ? `${panelWidth}%` : undefined}
+  style:top={compact && active && liftToTop ? 'calc(-1 * var(--sessionbar-h))' : undefined}
+  style:bottom={compact && active && liftToTop ? 'auto' : undefined}
+  style:height={compact && active && liftToTop ? 'calc(100% + var(--sessionbar-h))' : undefined}
 >
   {#if openError}
     <div class="flex flex-1 flex-col items-center justify-center gap-2 p-10 text-center">
@@ -883,6 +890,11 @@
       <p class="text-sm text-muted">Connecting to {session.hostName}…</p>
     </div>
   {:else}
+    {#if compact && active}
+      <div class="shrink-0 border-b border-default px-3 pb-2 pt-2">
+        <HostResources hostName={session.hostName} />
+      </div>
+    {/if}
     <div class="grid min-h-0 flex-1 {compact ? 'grid-cols-1' : 'grid-cols-2'} divide-x divide-default">
       {#if !compact}
         <SftpPane
@@ -960,11 +972,6 @@
           >
             <Icon name="refresh" size={13} />
           </button>
-        {/snippet}
-        {#snippet beforePath()}
-          {#if compact && active}
-            <HostResources hostName={session.hostName} />
-          {/if}
         {/snippet}
       </SftpPane>
     </div>

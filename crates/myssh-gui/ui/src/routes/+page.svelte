@@ -153,7 +153,11 @@
   }
 </script>
 
-<AppShell summaryHosts={dashboardActive ? dashboardHosts : visibleHosts}>
+<AppShell
+  summaryHosts={dashboardActive ? dashboardHosts : visibleHosts}
+  sidePanelOpen={activeTerminal != null && sidePanelOpen}
+  sidePanelWidth={sidePanelPercent}
+>
   <div bind:this={workspace} class="relative h-full {dividerDragging ? 'select-none' : ''}">
     {#each $sessions as s (s.id)}
       {#if s.kind === 'terminal'}
@@ -172,6 +176,7 @@
           }
           compact={activeTerminal != null && pairedSftpId === s.id}
           panelWidth={sidePanelPercent}
+          liftToTop={activeTerminal != null && sidePanelOpen && pairedSftpId === s.id}
         />
       {/if}
     {/each}
@@ -180,8 +185,11 @@
       {#if sidePanelOpen}
         <div
           data-sftp-divider
-          class="group absolute inset-y-0 z-50 w-4 translate-x-1/2"
+          class="group absolute z-50 w-4 translate-x-1/2"
           style:right={`${sidePanelPercent}%`}
+          style:top={sidePanelOpen ? 'calc(-1 * var(--sessionbar-h))' : '0'}
+          style:bottom={sidePanelOpen ? 'auto' : '0'}
+          style:height={sidePanelOpen ? 'calc(100% + var(--sessionbar-h))' : undefined}
         >
           <button
             type="button"
@@ -227,8 +235,8 @@
     {/if}
 
     {#if selectorActive}
-      <!-- Start both Dashboard columns below the macOS title bar. Each scrolls on its own. -->
-      <div class="absolute inset-0 pt-[var(--titlebar-h)]">
+      <!-- Start both Dashboard columns below the content header. Each scrolls on its own. -->
+      <div class="absolute inset-0">
         {#if dashboardActive}
           <div class="grid h-full grid-cols-[clamp(8rem,26%,14rem)_minmax(0,1fr)]">
             <HostGroupNav

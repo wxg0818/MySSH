@@ -35,7 +35,7 @@ cask "myssh" do
   arch arm: "aarch64", intel: "x86_64"
 
   # Bump the version and both DMG checksums together for each release.
-  version "0.2.0"
+  version "0.3.0"
   sha256 arm:   "e3edd65935b76fc160c1b6ac88f106c4d2788cb7f7504e8acc5e90ed971f0fd3",
          intel: "565d880fd847c8c2f243fcc6ae3723bd5bb46eb763037f5d32dd3f78f3c98ae7"
 

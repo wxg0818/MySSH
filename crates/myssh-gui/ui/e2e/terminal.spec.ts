@@ -218,6 +218,33 @@ test('host-first: spawn a terminal from a card, run a command, see output, then 
   await expect(page.getByRole('region', { name: '文件管理器' })).toHaveCount(0);
 });
 
+test('shows open connection details above the terminal', async ({ page }) => {
+  await boot(page);
+  await page.getByRole('button', { name: '快速连接 web-1' }).click();
+  await expect(page.locator('.xterm-rows')).toContainText('myssh-ready');
+
+  const connections = page.getByRole('navigation', { name: 'Connections' });
+  await expect(connections).toBeVisible();
+  const connection = connections.getByRole('button', { name: 'web-1 · terminal', exact: true });
+  await expect(connection).toBeVisible();
+  await expect(connections.getByText('deploy@web-1.example.com:22', { exact: true })).toHaveCount(0);
+  await expect(connections.getByText('web-1', { exact: true })).toHaveCount(0);
+  await connection.hover();
+  const tooltip = page.getByRole('tooltip');
+  await expect(tooltip).toBeVisible();
+  await expect(tooltip).toContainText('web-1 · terminal');
+  await expect(tooltip).toContainText('deploy@web-1.example.com:22');
+  await expect(page.locator('aside').getByRole('button', { name: 'web-1 · terminal', exact: true })).toHaveCount(0);
+
+  const connectionBar = connections.locator('..');
+  await expect(connectionBar).toHaveCSS('border-bottom-width', '1px');
+  const connectionBox = await connections.boundingBox();
+  const terminalBox = await page.locator('.xterm').boundingBox();
+  expect(connectionBox).not.toBeNull();
+  expect(terminalBox).not.toBeNull();
+  expect(connectionBox!.y + connectionBox!.height).toBeLessThanOrEqual(terminalBox!.y);
+});
+
 test('history suggestions require an arrow before Enter completes a command', async ({ page }) => {
   await page.addInitScript(() => {
     const scope = JSON.stringify(['web-1', 'deploy', 'web-1.example.com', 22]);
@@ -300,6 +327,7 @@ test('the paired file browser starts at 22% and its divider clamps drags to 18�
   const panel = page.getByRole('region', { name: '文件管理器' });
   await expect(panel).toBeVisible();
   await expect(divider).toHaveAttribute('style', /right:\s*22%/);
+  await expect(divider).toHaveAttribute('style', /top:/);
 
   const workspace = divider.locator('..');
   const rect = await workspace.boundingBox();
@@ -331,7 +359,7 @@ test('resource cards share the width and the selectable path follows the disk ca
   await page.getByRole('button', { name: '快速连接 web-1' }).click();
 
   const fileManager = page.getByRole('region', { name: '文件管理器' });
-  const panel = fileManager.getByRole('region', { name: '服务器资源' });
+  const panel = page.getByRole('region', { name: '服务器资源' });
   const cpu = panel.getByRole('region', { name: 'CPU利用率' });
   const memory = panel.getByRole('region', { name: '内存利用率' });
   const disk = panel.getByRole('region', { name: '磁盘利用率' });
@@ -367,8 +395,8 @@ test('resource cards share the width and the selectable path follows the disk ca
     for (const [card, box] of [[cpu, cpuBox], [memory, memoryBox]] as const) {
       const value = await card.getByText('100%', { exact: true }).boundingBox();
       if (!value) throw new Error('resource percentage is not visible');
-      expect(value.x).toBeGreaterThanOrEqual(box.x);
-      expect(value.x + value.width).toBeLessThanOrEqual(box.x + box.width + 1);
+      expect(value.y).toBeGreaterThanOrEqual(box.y);
+      expect(value.y + value.height).toBeLessThanOrEqual(box.y + box.height + 1);
     }
     return cpuBox.width;
   }
@@ -490,7 +518,7 @@ test('the file manager always shows live resource cards for its connected host',
   await page.getByRole('button', { name: '调整文件浏览器宽度' }).press('End');
   await expect(page.locator('[data-sftp-divider]')).toHaveAttribute('style', /right:\s*18%/);
   const fileManager = page.getByRole('region', { name: '文件管理器' });
-  const panel = fileManager.getByRole('region', { name: '服务器资源' });
+  const panel = page.getByRole('region', { name: '服务器资源' });
   await expect(panel).toBeVisible();
   await expect(fileManager.getByRole('button', { name: '服务器资源', exact: true })).toHaveCount(0);
   await expect(panel.getByText('暂无资源数据')).toBeVisible();
@@ -553,9 +581,7 @@ test('the file manager always shows live resource cards for its connected host',
   const folderRect = await folder.boundingBox();
   const folderNameRect = await folder.getByText('logs', { exact: true }).boundingBox();
   if (!panelRect || !fileManagerRect || !folderRect || !folderNameRect) throw new Error('file manager content is not visible');
-  expect(panelRect.x).toBeGreaterThanOrEqual(fileManagerRect.x);
-  expect(panelRect.x + panelRect.width).toBeLessThanOrEqual(fileManagerRect.x + fileManagerRect.width + 1);
-  expect(panelRect.y + panelRect.height).toBeLessThanOrEqual(folderRect.y);
+  expect(panelRect.y + panelRect.height).toBeLessThanOrEqual(fileManagerRect.y);
   expect(folderNameRect.width).toBeGreaterThan(10);
   const mark = fileManager.getByRole('checkbox', { name: 'Mark logs' });
   await mark.click();

@@ -551,7 +551,7 @@
   <!-- Inset via this wrapper, not the xterm host: padding on the element xterm mounts
        into makes FitAddon over-size, sliding the last row under the status bar. The top
        inset clears the macOS traffic-light strip; the bottom gap clears the footer. -->
-  <div class="h-full w-full" style="padding: max(var(--titlebar-h), 0.75rem) 0.5rem 1rem;">
+  <div class="h-full w-full" style="padding: 0.75rem 0.5rem 1rem;">
     <div bind:this={terminalFrame} class="relative h-full w-full">
       <div bind:this={container} class="h-full w-full" class:term-fade={scrolled}></div>
       {#if active && suggestions.length > 0}

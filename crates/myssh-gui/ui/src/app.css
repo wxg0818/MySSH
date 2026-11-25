@@ -72,6 +72,7 @@
    app.html pre-paint script so there is no layout shift. */
 :root {
   --titlebar-h: 0px;
+  --sessionbar-h: 2rem;
   /* Give each collapsed session room for its icon and close button. macOS needs
      extra clearance for the window controls, which are anchored to the window. */
   --rail-w: 4.5rem;

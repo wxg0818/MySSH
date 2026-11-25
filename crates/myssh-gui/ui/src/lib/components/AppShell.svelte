@@ -6,6 +6,7 @@
   import type { Snippet } from 'svelte';
   import type { HostDto } from '$lib/bindings';
   import Sidebar from './Sidebar.svelte';
+  import SessionBar from './SessionBar.svelte';
   import StatusBar from './StatusBar.svelte';
   import CommandPalette from './CommandPalette.svelte';
   import SupportModal from './SupportModal.svelte';
@@ -25,8 +26,15 @@
 
   let {
     children,
-    summaryHosts
-  }: { children: Snippet; summaryHosts: readonly HostDto[] } = $props();
+    summaryHosts,
+    sidePanelOpen = false,
+    sidePanelWidth = 22
+  }: {
+    children: Snippet;
+    summaryHosts: readonly HostDto[];
+    sidePanelOpen?: boolean;
+    sidePanelWidth?: number;
+  } = $props();
 
   function onKeydown(e: KeyboardEvent): void {
     if (isCollapseChord(e)) {
@@ -57,8 +65,11 @@
        (--titlebar-h, app.css). Sits below the z-40/z-50 overlays so they stay usable. -->
   <div data-tauri-drag-region class="absolute inset-x-0 top-0 z-20 h-[var(--titlebar-h)]"></div>
   <Sidebar />
-  <main class="col-start-2 row-start-1 min-h-0 min-w-0 overflow-hidden">
-    {@render children()}
+  <main class="col-start-2 row-start-1 flex min-h-0 min-w-0 flex-col overflow-hidden">
+    <SessionBar {sidePanelOpen} {sidePanelWidth} />
+    <div class="min-h-0 flex-1 overflow-visible">
+      {@render children()}
+    </div>
   </main>
   <StatusBar {summaryHosts} />
   <CommandPalette />
