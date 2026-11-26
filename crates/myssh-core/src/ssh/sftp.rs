@@ -169,7 +169,12 @@ impl SftpManager {
                 .context("create SFTP session")
         })
         .await
-        .map_err(|_| anyhow::anyhow!("SFTP did not start within {}s", OPEN_TIMEOUT.as_secs()))??;
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "SFTP subsystem did not respond within {}s; this device may provide SSH shell access without SFTP",
+                OPEN_TIMEOUT.as_secs()
+            )
+        })??;
 
         Ok(Self::start(
             Some(session),

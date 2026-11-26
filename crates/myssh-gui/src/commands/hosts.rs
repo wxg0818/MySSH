@@ -84,11 +84,35 @@ pub async fn test_host_connection(
 }
 
 async fn run_connection_test(host: Host, engine_tx: mpsc::Sender<CoreEvent>) -> Result<(), String> {
-    let mut prompter = Prompter::new(engine_tx, host.name.clone());
-    let session = SshSession::connect_interactive(&host, &mut prompter)
-        .await
-        .map_err(|e| e.to_string())?;
+    tracing::info!(
+        host = %host.name,
+        endpoint = %format!("{}:{}", host.hostname, host.port),
+        user = %host.user,
+        has_saved_password = host.password.is_some(),
+        "starting manual SSH connection test"
+    );
+    let result = if host.password.is_some() {
+        // The form already supplied a password. Reuse the same non-interactive
+        // path as the dashboard poller so a test does not ask for it again.
+        SshSession::connect(&host).await
+    } else {
+        let mut prompter = Prompter::new(engine_tx, host.name.clone());
+        SshSession::connect_interactive(&host, &mut prompter).await
+    };
+    let session = match result {
+        Ok(session) => session,
+        Err(e) => {
+            tracing::warn!(
+                host = %host.name,
+                endpoint = %format!("{}:{}", host.hostname, host.port),
+                error = %e,
+                "manual SSH connection test failed"
+            );
+            return Err(e.to_string());
+        }
+    };
     session.disconnect().await;
+    tracing::info!(host = %host.name, "manual SSH connection test succeeded");
     Ok(())
 }
 

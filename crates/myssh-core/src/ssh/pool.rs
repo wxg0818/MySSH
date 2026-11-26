@@ -204,6 +204,14 @@ async fn run_tcp_poller(
             Err(_) => ConnectionStatus::Failed(format!("no answer from {addr}")),
         };
         let reachable = matches!(status, ConnectionStatus::Connected);
+        if let ConnectionStatus::Failed(message) = &status {
+            tracing::warn!(
+                host = %host.name,
+                endpoint = %addr,
+                error = %message,
+                "TCP reachability check failed"
+            );
+        }
 
         // Only on a change: re-announcing every cycle flickers the card between
         // reachable and checking and re-buckets the host in the status bar.
@@ -258,7 +266,7 @@ async fn run_ssh_poller(
                     // whether the port was closed, the name did not resolve or the
                     // host key changed.
                     let reason = format!("{e:#}");
-                    tracing::debug!(host = %host.name, error = %reason, "connection failed");
+                    tracing::warn!(host = %host.name, error = %reason, "SSH connection failed");
                     send_status(&tx, &host.name, ConnectionStatus::Failed(reason)).await;
                     let delay = backoff.next_delay();
                     let Some(login) = waiting_login(&e).map(str::to_owned) else {
@@ -341,7 +349,7 @@ async fn run_ssh_poller(
                 }
             }
             Err(e) => {
-                tracing::debug!(host = %host.name, error = %e, "metric collection failed");
+                tracing::warn!(host = %host.name, error = %e, "SSH metric collection failed");
                 // Session is broken — drop it and reconnect next iteration.
                 session.take();
                 send_status(&tx, &host.name, ConnectionStatus::Failed(e.to_string())).await;

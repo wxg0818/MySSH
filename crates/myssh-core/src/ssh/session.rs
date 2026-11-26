@@ -2,9 +2,12 @@
 //!
 //! Provides [`SshSession`] — a thin wrapper around a russh client handle that
 //! supports connecting, executing commands, and graceful disconnect.
-//! Authentication order: SSH agent → identity file → default keys → password
-//! (by the password method or keyboard-interactive) → asking the user, when the
-//! caller lets it.
+//! Authentication starts with a `none` request to learn the methods the server
+//! currently offers. The methods that are available then determine the order:
+//! the configured identity file, matching SSH-agent keys, other allowed
+//! SSH-agent keys, default keys, remembered passwords, saved host passwords,
+//! and finally an interactive password prompt. Keyboard-interactive is used
+//! only when the server advertises it.
 //!
 //! Hosts with a `ProxyJump` are reached through their bastions: each hop is
 //! connected and authenticated in turn, and the next hop rides a
@@ -525,6 +528,29 @@ pub(crate) enum Passwords<'a> {
     Ask(&'a mut dyn AskPassword),
 }
 
+/// Authentication methods the server advertised in response to the initial
+/// `none` request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AuthMethods {
+    publickey: bool,
+    password: bool,
+    keyboard_interactive: bool,
+}
+
+impl AuthMethods {
+    fn from_server(methods: &russh::MethodSet) -> Self {
+        Self {
+            publickey: methods.contains(&russh::MethodKind::PublicKey),
+            password: methods.contains(&russh::MethodKind::Password),
+            keyboard_interactive: methods.contains(&russh::MethodKind::KeyboardInteractive),
+        }
+    }
+
+    fn any_supported(self) -> bool {
+        self.publickey || self.password || self.keyboard_interactive
+    }
+}
+
 /// How many passwords the user may type for one login before it fails.
 const PASSWORD_PROMPTS: usize = 3;
 
@@ -583,12 +609,20 @@ pub struct SshSession {
 impl SshSession {
     /// Connect and authenticate to `host`.
     ///
-    /// Authentication is attempted in order:
-    /// 1. SSH agent (unix only, via `SSH_AUTH_SOCK`).
-    /// 2. Identity file specified in the host config (`identity_file`).
+    /// The server's advertised methods are queried first. If public-key
+    /// authentication is available, authentication is attempted in this order:
+    /// 1. The identity file specified in the host config (`identity_file`).
+    /// 2. Matching SSH-agent keys (unix only, via `SSH_AUTH_SOCK`), followed by
+    ///    other agent keys unless `identities_only` is set.
     /// 3. Default key files (`~/.ssh/id_ed25519`, `id_rsa`, etc.).
-    /// 4. Password: one typed for this login earlier in the session, then the
-    ///    one in the host config.
+    /// 4. A password remembered for this login in the current session.
+    /// 5. The password saved in the host config.
+    /// 6. An interactive password prompt when the caller allows it.
+    ///
+    /// Password and keyboard-interactive authentication are attempted only
+    /// when the server advertises those methods. A keyboard-interactive
+    /// password is used according to the server's advertised methods and the
+    /// method learned for this login.
     ///
     /// A host with a `ProxyJump` is reached through its bastion chain; each hop
     /// authenticates the same way.
@@ -1054,6 +1088,57 @@ fn known_hosts_handler(host: &Host, lends_agent: bool) -> (KnownHostsHandler, Li
     (handler, link)
 }
 
+/// Result of the initial `none` authentication request.
+enum AuthProbe {
+    /// The server accepted the username without credentials.
+    Accepted,
+    /// The server rejected `none` and listed the methods it still accepts.
+    Methods(AuthMethods),
+}
+
+/// Asks the server which authentication methods are currently available.
+///
+/// SSH servers normally reject `none` and return their remaining methods in
+/// that response. The request does not offer a credential, so it lets the
+/// client avoid trying keys or keyboard-interactive on methods the server has
+/// already ruled out.
+async fn probe_auth_methods(
+    handle: &mut Handle<KnownHostsHandler>,
+    host: &Host,
+    no_method: &AtomicBool,
+) -> anyhow::Result<AuthProbe> {
+    let result = time::timeout(AUTH_TIMEOUT, handle.authenticate_none(&host.user))
+        .await
+        .map_err(|_| anyhow!("SSH authentication method probe timed out"))?
+        .context("probe SSH authentication methods")?;
+
+    match result {
+        russh::client::AuthResult::Success => {
+            tracing::debug!(host = %host.name, "server accepted none authentication");
+            Ok(AuthProbe::Accepted)
+        }
+        russh::client::AuthResult::Failure {
+            remaining_methods,
+            partial_success,
+        } => {
+            let methods = AuthMethods::from_server(&remaining_methods);
+            tracing::debug!(
+                host = %host.name,
+                methods = ?remaining_methods,
+                partial_success,
+                supported_publickey = methods.publickey,
+                supported_password = methods.password,
+                supported_keyboard_interactive = methods.keyboard_interactive,
+                "server authentication methods discovered"
+            );
+            if !methods.any_supported() {
+                no_method.store(true, Ordering::SeqCst);
+            }
+            Ok(AuthProbe::Methods(methods))
+        }
+    }
+}
+
 /// Authenticates the `first` connection as `host` (remembered passwords under
 /// `key`), converting a refusal into an error. `dial` opens another connection
 /// to the same hop, for keyboard-interactive.
@@ -1070,11 +1155,31 @@ where
 {
     let Dialed { handle, link, .. } = first;
     let asking = matches!(passwords, Passwords::Ask(_));
+    let mut handle = handle;
+    let auth_methods = match probe_auth_methods(&mut handle, host, &link.no_method).await? {
+        AuthProbe::Accepted => return Ok(handle),
+        AuthProbe::Methods(methods) => methods,
+    };
+    if !auth_methods.any_supported() {
+        return Err(Refused(format!(
+            "SSH authentication failed for {}: the server offers no login method MySSH supports",
+            host.name
+        ))
+        .into());
+    }
     let rsa_sigs = *link
         .rsa_sigs
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (handle, keys) = authenticate(handle, host, asking, rsa_sigs, &link.no_method).await?;
+    let (handle, keys) = authenticate(
+        handle,
+        host,
+        asking,
+        rsa_sigs,
+        &link.no_method,
+        auth_methods,
+    )
+    .await?;
     let encrypted_key = match keys {
         KeyAuth::Accepted => return Ok(handle),
         KeyAuth::Rejected { encrypted_key } => encrypted_key,
@@ -1111,21 +1216,33 @@ where
     let known = typed.is_some() || saved.is_some();
     let mut refused = Vec::new();
     let mut spare = None;
-    for (password, was_typed) in typed
-        .map(|p| (p, true))
-        .into_iter()
-        .chain(saved.map(|p| (p, false)))
-    {
-        match offer(&mut first, &mut spare, &dial, host, key, &password).await {
-            Offer::Here => return Ok(password_login(host, first.handle)),
-            Offer::There(handle) => return Ok(password_login(host, handle)),
-            Offer::Rejected => {
-                if was_typed {
-                    password::forget(key, &password);
+    if auth_methods.password || auth_methods.keyboard_interactive {
+        for (password, was_typed) in typed
+            .map(|p| (p, true))
+            .into_iter()
+            .chain(saved.map(|p| (p, false)))
+        {
+            match offer(
+                &mut first,
+                &mut spare,
+                &dial,
+                host,
+                key,
+                &password,
+                auth_methods,
+            )
+            .await
+            {
+                Offer::Here => return Ok(password_login(host, first.handle)),
+                Offer::There(handle) => return Ok(password_login(host, handle)),
+                Offer::Rejected => {
+                    if was_typed {
+                        password::forget(key, &password);
+                    }
+                    refused.push(password);
                 }
-                refused.push(password);
+                Offer::Unavailable(e) => return Err(e),
             }
-            Offer::Unavailable(e) => return Err(e),
         }
     }
 
@@ -1138,41 +1255,47 @@ where
         None => None,
     };
 
-    if let Passwords::Ask(ask) = passwords {
-        let asked = ask_password(
-            &mut **ask,
-            &mut first,
-            &mut spare,
-            &dial,
-            host,
-            key,
-            &refused,
-            new_key.as_deref(),
-        )
-        .await?;
-        let refusal = match asked {
-            Asked::In(Offer::There(handle)) => return Ok(password_login(host, handle)),
-            Asked::In(_) => return Ok(password_login(host, first.handle)),
-            Asked::Unanswered(NoAnswer::Cancelled) => {
-                format!("SSH login cancelled for {}", host.name)
-            }
-            Asked::Unanswered(NoAnswer::TimedOut) => format!(
-                "SSH login to {} gave up waiting for the password",
-                host.name
-            ),
-            Asked::Refused => format!("SSH authentication failed for {}", host.name),
-        };
-        // No password got in: the key it skipped still may (#97).
-        return Err(match locked {
-            Some(path) => PassphraseRequired::new(path, key).into(),
-            None => Refused(refusal).into(),
-        });
+    if auth_methods.password || auth_methods.keyboard_interactive {
+        if let Passwords::Ask(ask) = passwords {
+            let asked = ask_password(
+                &mut **ask,
+                &mut first,
+                &mut spare,
+                &dial,
+                host,
+                key,
+                &refused,
+                new_key.as_deref(),
+                auth_methods,
+            )
+            .await?;
+            let refusal = match asked {
+                Asked::In(Offer::There(handle)) => return Ok(password_login(host, handle)),
+                Asked::In(_) => return Ok(password_login(host, first.handle)),
+                Asked::Unanswered(NoAnswer::Cancelled) => {
+                    format!("SSH password prompt cancelled for {}", host.name)
+                }
+                Asked::Unanswered(NoAnswer::TimedOut) => format!(
+                    "SSH login to {} gave up waiting for the password",
+                    host.name
+                ),
+                Asked::Refused => format!("SSH authentication failed for {}", host.name),
+            };
+            // No password got in: the key it skipped still may (#97).
+            return Err(match locked {
+                Some(path) => PassphraseRequired::new(path, key).into(),
+                None => Refused(refusal).into(),
+            });
+        }
     }
 
     if let Some(path) = locked {
         return Err(PassphraseRequired::new(path, key).into());
     }
-    if !known && !matches!(passwords, Passwords::KeysOnly) {
+    if !known
+        && (auth_methods.password || auth_methods.keyboard_interactive)
+        && !matches!(passwords, Passwords::KeysOnly)
+    {
         return Err(NoPassword::new(key, &host.name).into());
     }
 
@@ -1206,6 +1329,7 @@ async fn ask_password<F, Fut>(
     key: &str,
     refused: &[String],
     new_key: Option<&str>,
+    auth_methods: AuthMethods,
 ) -> anyhow::Result<Asked>
 where
     F: Fn() -> Fut,
@@ -1232,7 +1356,7 @@ where
         // Only a hang-up this answer caused ends the asking; one from the key
         // attempts before it just moves the answers to fresh connections.
         let first_open = first.usable().await;
-        match offer(first, spare, dial, host, key, &password).await {
+        match offer(first, spare, dial, host, key, &password, auth_methods).await {
             Offer::Rejected => refused.push(password),
             Offer::Unavailable(e) => return Err(e),
             accepted => {
@@ -1281,6 +1405,7 @@ async fn offer<F, Fut>(
     host: &Host,
     key: &str,
     password: &str,
+    auth_methods: AuthMethods,
 ) -> Offer
 where
     F: Fn() -> Fut,
@@ -1288,13 +1413,30 @@ where
 {
     let method = password::method(key);
     let mut tried_password = false;
-    if method != Some(Method::KeyboardInteractive) && first.usable().await {
-        match password_auth(&mut first.handle, &host.user, password).await {
-            Some(true) => {
+    let mut retry_password_on_fresh = false;
+    if auth_methods.password && method != Some(Method::KeyboardInteractive) && first.usable().await
+    {
+        let password_result = password_auth(&mut first.handle, &host.user, password).await;
+        tracing::debug!(
+            host = %host.name,
+            result = ?password_result,
+            cached_method = ?method,
+            "password authentication attempt"
+        );
+        match password_result {
+            Some(russh::client::AuthResult::Success) => {
                 password::learn(key, Method::Password);
                 return Offer::Here;
             }
-            Some(false) => tried_password = true,
+            Some(russh::client::AuthResult::Failure {
+                remaining_methods, ..
+            }) => {
+                tried_password = true;
+                retry_password_on_fresh = method.is_none()
+                    && auth_methods.password
+                    && remaining_methods.len() == 1
+                    && remaining_methods.contains(&russh::MethodKind::Password);
+            }
             // A server that refuses and hangs up (too many failures) gave its
             // verdict; any other silence is none, and the connection is done.
             None if first.closed().await && first.link.hung_up.load(Ordering::SeqCst) => {
@@ -1327,7 +1469,19 @@ where
             );
         }
     }
-    let mut fresh = if method == Some(Method::Password) {
+    let use_keyboard_interactive = auth_methods.keyboard_interactive
+        && (!auth_methods.password || method != Some(Method::Password))
+        && !retry_password_on_fresh;
+    let mut fresh = if !use_keyboard_interactive {
+        if !auth_methods.password {
+            return Offer::Unavailable(
+                Refused(format!(
+                    "SSH login to {} offers no password authentication method",
+                    host.name
+                ))
+                .into(),
+            );
+        }
         fresh
     } else {
         match kbd_login(fresh, &host.user, password).await {
@@ -1352,22 +1506,39 @@ where
                     .into(),
                 )
             }
-            (Some(conn), Kbd::NotOffered) => {
+            (Some(conn), Kbd::NotOffered) if auth_methods.password => {
                 password::learn(key, Method::Password);
                 conn
+            }
+            (Some(_), Kbd::NotOffered) => {
+                return Offer::Unavailable(
+                    Refused(format!(
+                        "SSH login to {} did not accept the advertised keyboard-interactive method",
+                        host.name
+                    ))
+                    .into(),
+                )
             }
             _ => return Offer::Unavailable(anyhow!("SSH login to {} broke off", host.name)),
         }
     };
-    if tried_password {
+    if tried_password && !retry_password_on_fresh {
         return Offer::Rejected;
     }
-    match password_auth(&mut fresh.handle, &host.user, password).await {
-        Some(true) => {
+    let password_result = password_auth(&mut fresh.handle, &host.user, password).await;
+    tracing::debug!(
+        host = %host.name,
+        result = ?password_result,
+        cached_method = ?method,
+        retried_on_fresh = retry_password_on_fresh,
+        "fresh password authentication attempt"
+    );
+    match password_result {
+        Some(result) if result.success() => {
             password::learn(key, Method::Password);
             Offer::There(fresh.handle)
         }
-        Some(false) => Offer::Rejected,
+        Some(_) => Offer::Rejected,
         None => Offer::Unavailable(anyhow!("SSH login to {} broke off", host.name)),
     }
 }
@@ -1388,56 +1559,80 @@ enum KeyAuth {
     },
 }
 
-/// Tries the agent, the identity file and the default keys, in that order.
-/// Agent keys matching the host's identity go first, as ssh(1) orders them; with
-/// `IdentitiesOnly` the agent offers nothing else, and the default keys stay out
-/// next to an identity file. `user_started`: a login the user is watching also
-/// retries agent keys the user turned down before.
+/// Tries public keys in the order selected by the server's initial method
+/// probe. The configured identity file comes first, matching agent keys come
+/// next, and default key files follow. `IdentitiesOnly` keeps the agent and
+/// default-key behavior aligned with the host configuration. `user_started`:
+/// a login the user is watching also retries agent keys the user turned down
+/// before.
 async fn authenticate(
     handle: Handle<KnownHostsHandler>,
     host: &Host,
     user_started: bool,
     rsa_sigs: RsaSigs,
     no_method: &Arc<AtomicBool>,
+    auth_methods: AuthMethods,
 ) -> anyhow::Result<(Handle<KnownHostsHandler>, KeyAuth)> {
-    let rsa = RsaHash::new(rsa_sigs);
+    let mut rsa = RsaHash::new(rsa_sigs);
     let user = host.user.clone();
     let mut encrypted_key: Option<(String, bool)> = None;
+    let publickey_allowed = Arc::new(AtomicBool::new(auth_methods.publickey));
 
-    // 1. Try SSH agent first — it handles passphrase-protected keys and is the
-    //    most common auth method for non-interactive clients.
+    // 1. Try the configured identity file before any agent key.
+    let mut handle = handle;
+    let mut turned_down = Vec::new();
+    let mut refused_file_keys = Vec::new();
+
+    if auth_methods.publickey && publickey_allowed.load(Ordering::SeqCst) {
+        if let Some(key_path) = &host.identity_file {
+            if !refused_before(key_path, &turned_down).await {
+                match try_key_auth(
+                    &mut handle,
+                    &user,
+                    key_path,
+                    &mut rsa,
+                    no_method,
+                    &publickey_allowed,
+                    &mut refused_file_keys,
+                )
+                .await
+                {
+                    Ok(true) => return Ok((handle, KeyAuth::Accepted)),
+                    Ok(false) => {}
+                    Err(e) => note_encrypted(&mut encrypted_key, e, true)?,
+                }
+            }
+        }
+    }
+
+    // 2. Try matching SSH-agent keys after the configured identity file.
     #[cfg(unix)]
-    let (handle, turned_down, mut rsa) = {
+    if auth_methods.publickey && publickey_allowed.load(Ordering::SeqCst) {
         let identities = Identities {
             keys: host_identities(host).await,
             only: host.identities_only,
         };
-        let (handle, accepted, turned_down, rsa) =
-            agent_login(handle, &user, user_started, identities, rsa, no_method).await?;
+        let (new_handle, accepted, agent_turned_down, agent_rsa) = agent_login(
+            handle,
+            &user,
+            user_started,
+            identities,
+            rsa,
+            no_method,
+            Arc::clone(&publickey_allowed),
+            &refused_file_keys,
+        )
+        .await?;
+        handle = new_handle;
+        turned_down = agent_turned_down;
+        rsa = agent_rsa;
         if accepted {
             return Ok((handle, KeyAuth::Accepted));
         }
-        (handle, turned_down, rsa)
-    };
-    #[cfg(not(unix))]
-    let (turned_down, mut rsa): (Vec<PublicKey>, RsaHash) = {
-        let _ = user_started;
-        (Vec::new(), rsa)
-    };
-    let mut handle = handle;
-
-    // 2. Try explicit identity_file from host config. Here and below a key the
-    //    server already turned down through the agent is not offered again: every
-    //    refusal counts towards its MaxAuthTries.
-    if let Some(key_path) = &host.identity_file {
-        if !refused_before(key_path, &turned_down).await {
-            match try_key_auth(&mut handle, &user, key_path, &mut rsa, no_method).await {
-                Ok(true) => return Ok((handle, KeyAuth::Accepted)),
-                Ok(false) => {}
-                Err(e) => note_encrypted(&mut encrypted_key, e, true)?,
-            }
-        }
     }
+
+    #[cfg(not(unix))]
+    let _ = user_started;
 
     // 3. Try default key files — mirrors what the `ssh` binary does when no
     //    -i flag is given. Skips files that don't exist. A locked one is worth a
@@ -1445,27 +1640,48 @@ async fn authenticate(
     if host.identities_only && host.identity_file.is_some() {
         return Ok((handle, KeyAuth::Rejected { encrypted_key }));
     }
-    for key_path in default_key_paths() {
-        if key_path.exists() {
-            let path_str = key_path.to_string_lossy().into_owned();
-            if refused_before(&path_str, &turned_down).await {
-                continue;
-            }
-            match try_key_auth(&mut handle, &user, &path_str, &mut rsa, no_method).await {
-                Ok(true) => return Ok((handle, KeyAuth::Accepted)),
-                Ok(false) => {}
-                Err(e) if host.identity_file.is_none() => {
-                    note_encrypted(&mut encrypted_key, e, false)?
+    if auth_methods.publickey && publickey_allowed.load(Ordering::SeqCst) {
+        for key_path in default_key_paths() {
+            if key_path.exists() {
+                let path_str = key_path.to_string_lossy().into_owned();
+                if refused_before(&path_str, &turned_down).await
+                    || refused_before(&path_str, &refused_file_keys).await
+                {
+                    continue;
                 }
-                Err(e) => stalled(e)?,
+                match try_key_auth(
+                    &mut handle,
+                    &user,
+                    &path_str,
+                    &mut rsa,
+                    no_method,
+                    &publickey_allowed,
+                    &mut refused_file_keys,
+                )
+                .await
+                {
+                    Ok(true) => return Ok((handle, KeyAuth::Accepted)),
+                    Ok(false) => {}
+                    Err(e) if host.identity_file.is_none() => {
+                        note_encrypted(&mut encrypted_key, e, false)?
+                    }
+                    Err(e) => stalled(e)?,
+                }
             }
         }
+    }
+
+    if !publickey_allowed.load(Ordering::SeqCst) {
+        tracing::debug!(
+            user = %user,
+            "server no longer offers public-key authentication; skipping remaining keys"
+        );
     }
 
     Ok((handle, KeyAuth::Rejected { encrypted_key }))
 }
 
-/// Whether the key at `path` is one the server turned down through the agent.
+/// Whether the key at `path` is among keys the server already turned down.
 /// Never an RSA key: some agents sign with SHA-1 whatever hash is asked for, and
 /// the file key then signs as [`RsaHash`] says.
 async fn refused_before(path: &str, turned_down: &[PublicKey]) -> bool {
@@ -1477,7 +1693,12 @@ async fn refused_before(path: &str, turned_down: &[PublicKey]) -> bool {
         .await
         .ok()
         .flatten()
-        .is_some_and(|key| !key.algorithm().is_rsa() && turned_down.contains(&key))
+        .is_some_and(|key| {
+            !key.algorithm().is_rsa()
+                && turned_down
+                    .iter()
+                    .any(|refused| fingerprint(refused) == fingerprint(&key))
+        })
 }
 
 /// The hash an RSA key signs with on one connection: the best the server lists
@@ -1656,13 +1877,16 @@ async fn try_key_auth(
     key_path: &str,
     rsa: &mut RsaHash,
     no_method: &AtomicBool,
+    publickey_allowed: &AtomicBool,
+    refused_keys: &mut Vec<PublicKey>,
 ) -> anyhow::Result<bool> {
     // load_secret_key is synchronous (file I/O) — offload to blocking pool.
     let path = key_path.to_string();
     let key_pair = tokio::task::spawn_blocking(move || identity::load_key_pair(&path))
         .await
         .context("spawn_blocking panicked")??;
-    let hash = rsa.for_key(handle, key_pair.public_key()).await;
+    let public_key = key_pair.public_key().clone();
+    let hash = rsa.for_key(handle, &public_key).await;
 
     // russh signs file keys itself, so giving up on the wait leaves it free.
     let result = time::timeout(
@@ -1672,13 +1896,25 @@ async fn try_key_auth(
     .await
     .map_err(|_| Stalled)?
     .context("authenticate_publickey")?;
-    note_methods(&result, no_method);
+    note_methods(&result, no_method, publickey_allowed);
+    if !result.success()
+        && !public_key.algorithm().is_rsa()
+        && !refused_keys
+            .iter()
+            .any(|refused| fingerprint(refused) == fingerprint(&public_key))
+    {
+        refused_keys.push(public_key);
+    }
     Ok(result.success())
 }
 
 /// Notes a login the server turned down while naming only methods MySSH does
 /// not have (such as gssapi-with-mic): no password or key can get in then.
-fn note_methods(result: &client::AuthResult, no_method: &AtomicBool) {
+fn note_methods(
+    result: &client::AuthResult,
+    no_method: &AtomicBool,
+    publickey_allowed: &AtomicBool,
+) {
     use russh::MethodKind::{KeyboardInteractive, Password, PublicKey};
     if let client::AuthResult::Failure {
         remaining_methods, ..
@@ -1686,6 +1922,9 @@ fn note_methods(result: &client::AuthResult, no_method: &AtomicBool) {
     {
         let usable =
             |m: &russh::MethodKind| matches!(m, PublicKey | Password | KeyboardInteractive);
+        if !remaining_methods.is_empty() && !remaining_methods.contains(&PublicKey) {
+            publickey_allowed.store(false, Ordering::SeqCst);
+        }
         if !remaining_methods.is_empty() && !remaining_methods.iter().any(usable) {
             no_method.store(true, Ordering::SeqCst);
         }
@@ -1744,9 +1983,12 @@ async fn agent_login(
     identities: Identities,
     mut rsa: RsaHash,
     no_method: &Arc<AtomicBool>,
+    publickey_allowed: Arc<AtomicBool>,
+    already_refused: &[PublicKey],
 ) -> anyhow::Result<(Handle<KnownHostsHandler>, bool, Vec<PublicKey>, RsaHash)> {
     let user = user.to_string();
     let no_method = Arc::clone(no_method);
+    let already_refused = already_refused.to_vec();
     tokio::spawn(async move {
         let mut handle = handle;
         let mut turned_down = Vec::new();
@@ -1758,6 +2000,8 @@ async fn agent_login(
             &mut turned_down,
             &mut rsa,
             &no_method,
+            &publickey_allowed,
+            &already_refused,
         )
         .await
         .unwrap_or(false);
@@ -1776,6 +2020,8 @@ async fn try_agent_auth(
     turned_down: &mut Vec<PublicKey>,
     rsa: &mut RsaHash,
     no_method: &AtomicBool,
+    publickey_allowed: &AtomicBool,
+    already_refused: &[PublicKey],
 ) -> anyhow::Result<bool> {
     use russh::keys::agent::AgentIdentity;
 
@@ -1806,6 +2052,16 @@ async fn try_agent_auth(
         stalled: Arc::clone(&stalled),
     };
     for pubkey in identities.order(listed) {
+        if !publickey_allowed.load(Ordering::SeqCst) {
+            break;
+        }
+        if !pubkey.algorithm().is_rsa()
+            && already_refused
+                .iter()
+                .any(|key| fingerprint(key) == fingerprint(&pubkey))
+        {
+            continue;
+        }
         let hash = rsa.for_key(handle, &pubkey).await;
         if !user_started && refused_agent_keys().contains(&refusal_entry(&pubkey, hash)) {
             continue;
@@ -1834,7 +2090,7 @@ async fn try_agent_auth(
             Some(Ok(client::AuthResult::Success)) => return Ok(true),
             // The agent would not sign: the server never turned this key down.
             Some(Ok(result @ client::AuthResult::Failure { .. })) if !signer.refused => {
-                note_methods(&result, no_method);
+                note_methods(&result, no_method, publickey_allowed);
                 turned_down.push(pubkey)
             }
             Some(Ok(client::AuthResult::Failure { .. })) => {}
@@ -1919,11 +2175,11 @@ async fn password_auth(
     handle: &mut Handle<KnownHostsHandler>,
     user: &str,
     password: &str,
-) -> Option<bool> {
+) -> Option<russh::client::AuthResult> {
     // No reply for us to owe here, so giving up on the wait is safe.
     match time::timeout(AUTH_TIMEOUT, handle.authenticate_password(user, password)).await {
-        Ok(Ok(result)) if result.success() => Some(true),
-        Ok(Ok(_)) if !handle.is_closed() => Some(false),
+        Ok(Ok(result)) if result.success() => Some(result),
+        Ok(Ok(result)) if !handle.is_closed() => Some(result),
         _ => None,
     }
 }
