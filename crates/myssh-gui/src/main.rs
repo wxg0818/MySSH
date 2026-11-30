@@ -40,6 +40,8 @@ use tauri::webview::PageLoadEvent;
 use tauri::Manager;
 use tauri_plugin_window_state::StateFlags;
 use tauri_specta::{collect_commands, collect_events, Builder};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 // Absolute at build time, so the export target is independent of the run CWD.
 const BINDINGS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/ui/src/lib/bindings.ts");
@@ -246,6 +248,7 @@ fn exec_software_render_retry() -> std::io::Error {
 }
 
 fn main() {
+    let _log_guard = init_logging();
     let builder = specta_builder();
 
     #[cfg(debug_assertions)]
@@ -384,6 +387,49 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to launch MySSH Desktop")
         .run(tray::on_run_event);
+}
+
+/// Initialize the desktop log before Tauri starts the engine and its pollers.
+///
+/// The guard is returned to `main` and kept alive for the whole application run so
+/// the non-blocking appender can flush its queue. The filter follows the TUI's
+/// policy, including the russh packet exclusions that keep credentials out of
+/// debug logs.
+fn init_logging() -> tracing_appender::non_blocking::WorkerGuard {
+    let log_dir =
+        myssh_core::utils::platform::app_log_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    if let Err(e) = std::fs::create_dir_all(&log_dir) {
+        eprintln!("Warning: Failed to create log directory: {e}");
+    }
+
+    let pruned_logs = myssh_core::utils::platform::cleanup_old_logs(
+        &log_dir,
+        myssh_core::utils::platform::LOG_RETENTION_DAYS,
+    );
+    let file_appender =
+        tracing_appender::rolling::daily(&log_dir, myssh_core::utils::platform::LOG_FILE_PREFIX);
+    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+
+    let no_secrets = tracing_subscriber::filter::filter_fn(|meta| {
+        let (target, level) = (meta.target(), *meta.level());
+        !(target.starts_with("russh::client::encrypted") && level > tracing::Level::INFO
+            || target.starts_with("russh::session") && level > tracing::Level::DEBUG)
+    });
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(non_blocking)
+        .finish()
+        .with(no_secrets)
+        .init();
+
+    if pruned_logs > 0 {
+        tracing::debug!("Pruned {pruned_logs} stale log file(s)");
+    }
+    guard
 }
 
 #[cfg(test)]

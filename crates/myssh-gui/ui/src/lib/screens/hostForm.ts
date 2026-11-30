@@ -1,7 +1,7 @@
 // Pure host form + validation logic (tech-gui.md §4.1, Stage 4.1), kept free of
 // Svelte components so it is unit-testable; `HostEditor.svelte` renders it. The
-// validation mirrors the TUI's `HostForm::to_host` (crates/myssh-tui/src/app/host.rs)
-// so both frontends produce the same `hosts.toml` shape and error messages.
+// validation keeps the shared `hosts.toml` shape and default values used by the TUI
+// (`crates/myssh-tui/src/app/host.rs`).
 
 import type { HostDto, HostInputDto, LocalForwardDto, MonitorModeDto } from '$lib/bindings';
 
@@ -150,17 +150,16 @@ function splitCsv(raw: string): string[] {
 
 export type HostFormResult = { ok: true; input: HostInputDto } | { ok: false; error: string };
 
-/** Validate + build a `HostInputDto`, or return an error message. Mirrors the TUI's
- *  `to_host`: name and hostname are required; user defaults to `root` and port to `22`
+/** Validate + build a `HostInputDto`, or return an error message. The hostname is
+ *  required; a blank name falls back to that hostname so the form can use the
+ *  address as its default display name. User defaults to `root` and port to `22`
  *  when blank; port must be a 1–65535 integer; identity/password/notes are trimmed and
  *  dropped to `undefined` when empty (so the wire form stays sparse, §4.1). `proxyJump`
- *  is not surfaced by the form (parity with the TUI, which sets it `None`) — `save_host`
- *  preserves any existing value across an edit. */
+ *  is not surfaced by the form (the backend preserves it across an edit). */
 export function formToInput(f: HostFormFields): HostFormResult {
-  const name = f.name.trim();
-  if (!name) return { ok: false, error: 'Name cannot be empty' };
   const hostname = f.hostname.trim();
   if (!hostname) return { ok: false, error: 'Hostname / IP cannot be empty' };
+  const name = f.name.trim() || hostname;
   const user = f.user.trim() || 'root';
 
   const portRaw = f.port.trim();
@@ -191,7 +190,10 @@ export function formToInput(f: HostFormFields): HostFormResult {
   if (typeof localForwards === 'string') return { ok: false, error: localForwards };
 
   const identityFile = f.identityFile.trim();
-  const password = f.password.trim();
+  // A login password can intentionally begin or end with spaces. Use trimming
+  // only to decide whether the field is blank, while preserving the submitted
+  // password bytes for the SSH engine.
+  const password = f.password.trim() ? f.password : '';
   const notes = f.notes.trim();
   const tags = splitCsv(f.tags);
   return {

@@ -27,6 +27,11 @@ pub async fn unlock_identity(key_path: String, passphrase: String) -> Result<(),
 #[tauri::command]
 #[specta::specta]
 pub fn answer_password(request_id: u64, password: Option<String>) -> Result<(), CommandError> {
+    tracing::debug!(
+        request_id,
+        provided = password.is_some(),
+        "frontend answered login password prompt"
+    );
     myssh_core::ssh::password::answer(request_id, password).map_err(|e| CommandError {
         message: e.to_string(),
     })

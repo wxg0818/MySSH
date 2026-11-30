@@ -7,6 +7,11 @@ pub const LOG_RETENTION_DAYS: u64 = 7;
 pub const LOG_FILE_PREFIX: &str = "myssh.log";
 const LEGACY_LOG_FILE_PREFIX: &str = "omnyssh.log";
 
+#[cfg(target_os = "macos")]
+const LOG_DIR_NAME: &str = "MySSH";
+#[cfg(not(target_os = "macos"))]
+const LOG_DIR_NAME: &str = "myssh";
+
 /// Returns the path to the user's SSH config file.
 ///
 /// - Linux / macOS: `~/.ssh/config`
@@ -23,14 +28,28 @@ pub fn app_config_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|base| app_config_dir_in(&base))
 }
 
+/// Returns the directory for application logs.
+///
+/// The log path uses the current brand regardless of where config is stored.
+pub fn app_log_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|base| base.join(LOG_DIR_NAME))
+}
+
 fn app_config_dir_in(base: &Path) -> PathBuf {
     let current = base.join("myssh");
     let legacy = base.join("omnyssh");
-    if current.exists() || !legacy.is_dir() {
+    // Logging can create the current directory before any config is saved.
+    if has_config_file(&current) || !legacy.is_dir() {
         current
     } else {
         legacy
     }
+}
+
+fn has_config_file(dir: &Path) -> bool {
+    ["hosts.toml", "config.toml", "snippets.toml"]
+        .into_iter()
+        .any(|name| dir.join(name).is_file())
 }
 
 /// Returns the path to the main application config file.
@@ -117,10 +136,39 @@ mod tests {
         assert_eq!(app_config_dir_in(base), current);
 
         std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("hosts.toml"), "hosts = []\n").unwrap();
         assert_eq!(app_config_dir_in(base), legacy);
 
         std::fs::create_dir(&current).unwrap();
+        std::fs::write(current.join("hosts.toml"), "hosts = []\n").unwrap();
         assert_eq!(app_config_dir_in(base), current);
         assert!(legacy.is_dir());
+    }
+
+    #[test]
+    fn log_directory_uses_the_current_brand_name() {
+        let base = tempfile::tempdir().unwrap();
+        let expected = if cfg!(target_os = "macos") {
+            base.path().join("MySSH")
+        } else {
+            base.path().join("myssh")
+        };
+        assert_eq!(base.path().join(LOG_DIR_NAME), expected);
+    }
+
+    #[test]
+    fn config_directory_ignores_a_log_only_current_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let current = base.path().join("myssh");
+        let legacy = base.path().join("omnyssh");
+        std::fs::create_dir(&current).unwrap();
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("hosts.toml"), "hosts = []\n").unwrap();
+        std::fs::write(current.join(LOG_FILE_PREFIX), "").unwrap();
+
+        assert_eq!(app_config_dir_in(base.path()), legacy);
+
+        std::fs::write(current.join("hosts.toml"), "hosts = []\n").unwrap();
+        assert_eq!(app_config_dir_in(base.path()), current);
     }
 }

@@ -48,6 +48,7 @@
   import KeySetupConfirm from './KeySetupConfirm.svelte';
   import PasswordCopyConfirm from './PasswordCopyConfirm.svelte';
   import Modal from '$lib/components/Modal.svelte';
+  import HostGroupGlyph from './HostGroupGlyph.svelte';
 
   let {
     hostGroups,
@@ -698,6 +699,7 @@
 {#snippet serverCard(card: ServerCard, run: ServerCard[], i: number, grid: string | null)}
   {@const lift = lifted && lifted.grid === grid && lifted.index === i ? lifted : null}
   {@const connection = $statuses.get(card.host.name)}
+  {@const hostGroup = hostGroups.find((group) => group.id === card.host.groupId)}
   <div
     data-card
     class="relative {lift ? 'z-20 opacity-90' : ''}"
@@ -743,6 +745,16 @@
               {card.host.user}@{displayHostname(card.host.hostname, $streamerMode)}:{card.host
                 .port}
             </div>
+            {#if hostGroup}
+              <span
+                class="mt-1 inline-flex max-w-full items-center gap-1.5 rounded-full bg-surface-inset px-2 py-0.5 text-[11px] font-medium text-muted"
+                title="分组：{hostGroup.name}"
+                aria-label="分组 {hostGroup.name}"
+              >
+                <HostGroupGlyph icon={hostGroup.icon} color={hostGroup.color} />
+                <span class="truncate">{hostGroup.name}</span>
+              </span>
+            {/if}
           </div>
           <div class="relative ml-auto flex shrink-0 items-start gap-1">
             <div data-action-menu class="relative">

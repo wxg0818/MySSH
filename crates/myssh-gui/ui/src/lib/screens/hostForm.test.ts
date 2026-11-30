@@ -23,12 +23,10 @@ function host(partial: Partial<HostDto>): HostDto {
   };
 }
 
-describe('formToInput — mirrors the TUI to_host', () => {
-  it('rejects an empty name', () => {
-    expect(formToInput(fields({ name: '  ', hostname: 'h' }))).toEqual({
-      ok: false,
-      error: 'Name cannot be empty'
-    });
+describe('formToInput — shared host defaults', () => {
+  it('uses the hostname when the name is empty', () => {
+    const result = formToInput(fields({ name: '  ', hostname: '10.0.0.1' }));
+    expect(result.ok && result.input.name).toBe('10.0.0.1');
   });
 
   it('rejects an empty hostname', () => {
@@ -95,6 +93,11 @@ describe('formToInput — mirrors the TUI to_host', () => {
     expect(r.ok && r.input.identityFile).toBe('~/.ssh/id');
     expect(r.ok && r.input.password).toBe('s3cret');
     expect(r.ok && r.input.notes).toBe('prod box');
+  });
+
+  it('preserves leading and trailing spaces in a non-empty password', () => {
+    const r = formToInput(fields({ name: 'n', hostname: 'h', password: ' secret ' }));
+    expect(r.ok && r.input.password).toBe(' secret ');
   });
 
   it('always emits a tags array (empty, not undefined)', () => {

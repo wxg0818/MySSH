@@ -56,10 +56,10 @@
     : ''}"
   style:width={sidePanelOpen ? `calc(100% - ${sidePanelWidth}%)` : undefined}
 >
-  {#if $sessions.length > 0}
+  {#if $sessions.length > 0 && $activeEntity.kind === 'session'}
     <nav
       aria-label="Connections"
-      class="pointer-events-auto flex h-[var(--sessionbar-h)] min-h-6 items-center gap-2 overflow-x-auto px-3 py-0"
+      class="pointer-events-none flex h-[var(--sessionbar-h)] min-h-6 items-center gap-2 overflow-x-auto px-3 py-0"
     >
       {#each $sessions.filter((s) => !(s.kind === 'sftp' && s.pairedTo != null)) as s (s.id)}
         {@const active = $activeEntity.kind === 'session' && $activeEntity.id === s.id}
@@ -67,15 +67,15 @@
         <div
           role="group"
           aria-label={sessionTitle(s)}
-          class="relative flex h-[calc(var(--sessionbar-h)-0.5rem)] min-w-0 shrink-0 items-center rounded-xl border transition {active
-            ? 'border-accent bg-accent text-accent-fg'
+          class="pointer-events-auto relative flex h-9 w-[calc(var(--rail-w)-0.5rem)] min-w-[calc(var(--rail-w)-0.5rem)] max-w-[calc(var(--rail-w)-0.5rem)] shrink-0 items-center rounded-lg border transition {active
+            ? 'border-transparent bg-accent text-accent-fg'
             : 'border-default bg-surface-inset text-muted hover:border-strong hover:text-fg'}"
           onmouseenter={(event) => scheduleTooltip(s.id, event)}
           onmouseleave={hideTooltip}
         >
           <button
             type="button"
-            class="flex h-full min-w-0 items-center gap-2 rounded-l-xl px-3 py-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+            class="flex h-full min-w-0 flex-1 items-center gap-2 rounded-l-lg px-2 py-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
             aria-label={sessionTitle(s)}
             aria-current={active ? 'true' : undefined}
             onclick={() => activeEntity.activateSession(s.id)}
@@ -85,7 +85,7 @@
           </button>
           <button
             type="button"
-            class="grid h-full w-6 shrink-0 place-items-center rounded-r-xl opacity-70 transition hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+            class="grid h-full w-7 shrink-0 place-items-center rounded-r-lg opacity-70 transition hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
             title="Close {sessionTitle(s)}"
             aria-label="Close {sessionTitle(s)}"
             onclick={() => closeSession(s.id)}

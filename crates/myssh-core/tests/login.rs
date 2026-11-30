@@ -77,6 +77,9 @@ fn refusing_agent(home: &std::path::Path) {
 #[derive(Clone, Default)]
 struct Server {
     password_method: bool,
+    /// Reject the password until the given connection number, then accept it.
+    /// This models devices that require a fresh connection after a key attempt.
+    password_accept_after_connection: Option<usize>,
     /// Keyboard-interactive, with this prompt; `None` for not offered.
     kbd_prompt: Option<&'static str>,
     connections: Arc<AtomicUsize>,
@@ -91,11 +94,16 @@ impl server::Handler for Server {
 
     async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
         self.password_tries.fetch_add(1, Ordering::SeqCst);
-        Ok(if self.password_method && password == PASSWORD {
-            Auth::Accept
-        } else {
-            Auth::reject()
-        })
+        let connection_ready = self
+            .password_accept_after_connection
+            .is_none_or(|connection| self.connections.load(Ordering::SeqCst) >= connection);
+        Ok(
+            if self.password_method && password == PASSWORD && connection_ready {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            },
+        )
     }
 
     async fn auth_keyboard_interactive<'a>(
@@ -161,12 +169,21 @@ fn host_key() -> PrivateKey {
 
 /// Serves `server` on a loopback port.
 async fn serve(server: Server) -> SocketAddr {
-    let config = Arc::new(server::Config {
+    serve_with_methods(server, None).await
+}
+
+/// Serves `server` with an optional explicit authentication-method list.
+async fn serve_with_methods(server: Server, methods: Option<russh::MethodSet>) -> SocketAddr {
+    let mut config = server::Config {
         keys: vec![host_key()],
         auth_rejection_time: Duration::ZERO,
         auth_rejection_time_initial: Some(Duration::ZERO),
         ..Default::default()
-    });
+    };
+    if let Some(methods) = methods {
+        config.methods = methods;
+    }
+    let config = Arc::new(config);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
@@ -221,6 +238,43 @@ async fn a_saved_password_gets_in_by_keyboard_interactive() {
         1,
         "the method that works is remembered"
     );
+
+    let mut remembered = udm.clone();
+    remembered.password = None;
+    SshSession::connect(&remembered)
+        .await
+        .expect("the accepted host password is remembered in memory");
+    assert_eq!(
+        server.password_tries.load(Ordering::SeqCst),
+        1,
+        "the remembered password avoids another password-method request"
+    );
+}
+
+/// Some network devices report only `password` after a public-key attempt but
+/// reject that password request on the current connection. The next connection
+/// must send the password directly, without probing keyboard-interactive.
+#[tokio::test]
+async fn a_password_only_device_can_require_a_fresh_connection() {
+    isolate_home();
+    let server = Server {
+        password_method: true,
+        password_accept_after_connection: Some(2),
+        ..Server::default()
+    };
+    let addr = serve_with_methods(
+        server.clone(),
+        Some(russh::MethodSet::from(&[russh::MethodKind::Password][..])),
+    )
+    .await;
+    let device = host("comware", addr, Some(PASSWORD));
+
+    SshSession::connect(&device)
+        .await
+        .expect("password-only device should accept on a fresh connection")
+        .disconnect()
+        .await;
+    assert_eq!(server.password_tries.load(Ordering::SeqCst), 2);
 }
 
 /// A refused saved password is sent once per login. Finding out that the

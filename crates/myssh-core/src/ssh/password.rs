@@ -120,6 +120,11 @@ pub enum PasswordError {
 /// # Errors
 /// [`PasswordError::NotRequested`] when no connection waits on that request.
 pub fn answer(request_id: u64, password: Option<String>) -> Result<(), PasswordError> {
+    tracing::debug!(
+        request_id,
+        provided = password.is_some(),
+        "answering login password prompt"
+    );
     let reply = state()
         .pending
         .remove(&request_id)
@@ -186,6 +191,14 @@ impl AskPassword for Prompter {
             id
         };
         let _pending = Pending(request_id);
+        tracing::debug!(
+            request_id,
+            host = %self.host_name,
+            login = %prompt.login,
+            retry = prompt.retry,
+            new_host_key = prompt.new_host_key.is_some(),
+            "login password prompt sent"
+        );
         let asked = self
             .tx
             .send(CoreEvent::PasswordRequired {
@@ -197,14 +210,28 @@ impl AskPassword for Prompter {
             })
             .await;
         if asked.is_err() {
+            tracing::warn!(
+                request_id,
+                host = %self.host_name,
+                "login password prompt could not be delivered"
+            );
             return Err(NoAnswer::Cancelled);
         }
         // Answering an expired prompt later fails with NotRequested, which
         // frontends report and close it on.
         match tokio::time::timeout(PROMPT_TIMEOUT, answer).await {
-            Ok(Ok(Some(password))) => Ok(password),
-            Ok(_) => Err(NoAnswer::Cancelled),
-            Err(_) => Err(NoAnswer::TimedOut),
+            Ok(Ok(Some(password))) => {
+                tracing::debug!(request_id, "login password prompt answered");
+                Ok(password)
+            }
+            Ok(_) => {
+                tracing::warn!(request_id, "login password prompt cancelled");
+                Err(NoAnswer::Cancelled)
+            }
+            Err(_) => {
+                tracing::warn!(request_id, "login password prompt timed out");
+                Err(NoAnswer::TimedOut)
+            }
         }
     }
 }

@@ -16,7 +16,7 @@ pub async fn run(command_name: &'static str) -> anyhow::Result<()> {
     let log_level = if cli.verbose { "debug" } else { "warn" };
 
     // Create log directory if it doesn't exist
-    let log_dir = platform::app_config_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    let log_dir = platform::app_log_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
 
     if let Err(e) = std::fs::create_dir_all(&log_dir) {
         eprintln!("Warning: Failed to create log directory: {}", e);

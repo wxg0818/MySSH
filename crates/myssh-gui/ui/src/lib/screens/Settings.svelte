@@ -7,6 +7,7 @@
   import type { UpdateConfigDto } from '$lib/bindings';
   import { Surface, Icon } from '$lib/theme';
   import { theme } from '$lib/stores/theme';
+  import { language } from '$lib/stores/language';
   import { streamerMode } from '$lib/stores/streamer';
   import { refreshInterval, REFRESH_OPTIONS } from '$lib/stores/settings';
   import { traySupport, trayBehavior } from '$lib/stores/tray';
@@ -79,19 +80,104 @@
     'rounded-lg px-3 py-1.5 text-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
   const segState = (active: boolean): string =>
     active ? 'bg-accent text-accent-fg' : 'text-muted hover:bg-surface-inset hover:text-fg';
+
+  const COPY = {
+    en: {
+      settings: 'Settings',
+      appearance: 'Appearance',
+      theme: 'Theme',
+      themeHint: 'Mirrors the sidebar toggle.',
+      light: 'Light',
+      dark: 'Dark',
+      language: 'Language',
+      interfaceLanguage: 'Interface language',
+      languageHint: 'The interface follows the selected language.',
+      current: 'Current',
+      privacy: 'Privacy',
+      streamer: 'Streamer mode',
+      streamerHint: 'Mask host addresses with realistic fakes, so real IPs stay off-screen while recording.',
+      dashboard: 'Dashboard',
+      refresh: 'Auto-refresh interval',
+      refreshHint: 'How often the dashboard forces a metric refresh.',
+      window: 'Window',
+      minimizeTray: 'Minimize to tray',
+      waylandHint: 'Not on Wayland, which never tells an app its window was minimized.',
+      minimizeHint: 'Minimizing hides the window; the tray icon brings it back.',
+      closeMenu: 'Close to the menu bar',
+      closeTray: 'Close to tray',
+      closeHint: 'Closing the window keeps MySSH running — terminals, transfers and tunnels stay connected. Quit from the icon.',
+      askQuit: 'Ask before quitting',
+      askQuitHint: 'When terminals, transfers, tunnels or snippet runs are still open.',
+      noTray: 'This desktop has no system tray, so the window closes and minimizes as usual.',
+      noIcon: 'No icon in sight? Opening MySSH again brings the window back.',
+      updates: 'Updates',
+      startup: 'Check for updates on startup',
+      startupHint: 'Look for a newer release when the app launches.',
+      manual: 'Manual check',
+      checking: 'Checking…',
+      upToDate: "You're on the latest version.",
+      available: 'Version {version} is available.',
+      checkHint: 'Check GitHub for a newer release.',
+      checkNow: 'Check now',
+      about: 'About',
+      version: 'Version'
+    },
+    zh: {
+      settings: '设置',
+      appearance: '外观',
+      theme: '主题',
+      themeHint: '与侧边栏主题切换同步。',
+      light: '浅色',
+      dark: '深色',
+      language: '语言',
+      interfaceLanguage: '界面语言',
+      languageHint: '界面将使用所选语言。',
+      current: '当前',
+      privacy: '隐私',
+      streamer: '演示模式',
+      streamerHint: '录制时使用虚拟地址遮盖真实主机地址。',
+      dashboard: '仪表盘',
+      refresh: '自动刷新间隔',
+      refreshHint: '仪表盘强制刷新指标的时间间隔。',
+      window: '窗口',
+      minimizeTray: '最小化到托盘',
+      waylandHint: 'Wayland 无法通知应用窗口已最小化。',
+      minimizeHint: '最小化后隐藏窗口，可通过托盘图标恢复。',
+      closeMenu: '关闭到菜单栏',
+      closeTray: '关闭到托盘',
+      closeHint: '关闭窗口后 MySSH 继续运行，终端、传输和隧道会保持连接。请从图标退出。',
+      askQuit: '退出前询问',
+      askQuitHint: '终端、传输、隧道或脚本任务仍在运行时询问。',
+      noTray: '当前桌面不支持系统托盘，窗口会按常规关闭或最小化。',
+      noIcon: '找不到图标？重新打开 MySSH 即可恢复窗口。',
+      updates: '更新',
+      startup: '启动时检查更新',
+      startupHint: '应用启动时检查新版本。',
+      manual: '手动检查',
+      checking: '检查中…',
+      upToDate: '当前已是最新版本。',
+      available: '有新版本 {version} 可用。',
+      checkHint: '检查 GitHub 上的新版本。',
+      checkNow: '立即检查',
+      about: '关于',
+      version: '版本'
+    }
+  } as const;
+  const copy = $derived($language === 'zh-CN' ? COPY.zh : COPY.en);
+  const currentLanguage = $derived($language === 'zh-CN' ? '简体中文' : 'English');
 </script>
 
 <section class="mx-auto min-h-full max-w-2xl p-6">
-  <h1 class="mb-5 text-lg font-semibold tracking-tight">Settings</h1>
+  <h1 class="mb-5 text-lg font-semibold tracking-tight">{copy.settings}</h1>
 
   <div class="space-y-4">
     <!-- Appearance -->
     <Surface class="p-5">
-      <h2 class="mb-3 text-sm font-semibold">Appearance</h2>
+      <h2 class="mb-3 text-sm font-semibold">{copy.appearance}</h2>
       <div class="flex items-center justify-between gap-4">
         <div>
-          <p class="text-sm">Theme</p>
-          <p class="text-xs text-muted">Mirrors the sidebar toggle.</p>
+          <p class="text-sm">{copy.theme}</p>
+          <p class="text-xs text-muted">{copy.themeHint}</p>
         </div>
         <div class="flex gap-1 rounded-xl bg-surface-inset p-1">
           <button
@@ -100,7 +186,7 @@
             aria-pressed={$theme === 'light'}
             onclick={() => theme.set('light')}
           >
-            <span class="flex items-center gap-1.5"><Icon name="sun" size={14} /> Light</span>
+            <span class="flex items-center gap-1.5"><Icon name="sun" size={14} /> {copy.light}</span>
           </button>
           <button
             type="button"
@@ -108,7 +194,34 @@
             aria-pressed={$theme === 'dark'}
             onclick={() => theme.set('dark')}
           >
-            <span class="flex items-center gap-1.5"><Icon name="moon" size={14} /> Dark</span>
+            <span class="flex items-center gap-1.5"><Icon name="moon" size={14} /> {copy.dark}</span>
+          </button>
+        </div>
+      </div>
+    </Surface>
+
+    <!-- Language -->
+    <Surface class="p-5">
+      <h2 class="mb-3 text-sm font-semibold">{copy.language}</h2>
+      <div class="flex items-center justify-between gap-4">
+        <div class="min-w-0">
+          <p class="text-sm">{copy.interfaceLanguage}</p>
+          <p class="text-xs text-muted">{copy.languageHint} {copy.current}: {currentLanguage}.</p>
+        </div>
+        <div class="flex flex-wrap justify-end gap-1 rounded-xl bg-surface-inset p-1">
+          <button
+            type="button"
+            class="{seg} {segState($language === 'en')}"
+            aria-pressed={$language === 'en'}
+            onclick={() => language.set('en')}
+          >English</button>
+          <button
+            type="button"
+            class="{seg} {segState($language === 'zh-CN')}"
+            aria-pressed={$language === 'zh-CN'}
+            onclick={() => language.set('zh-CN')}
+          >
+            简体中文
           </button>
         </div>
       </div>
@@ -116,19 +229,17 @@
 
     <!-- Privacy -->
     <Surface class="p-5">
-      <h2 class="mb-3 text-sm font-semibold">Privacy</h2>
+      <h2 class="mb-3 text-sm font-semibold">{copy.privacy}</h2>
       <div class="flex items-center justify-between gap-4">
         <div class="min-w-0">
-          <p class="text-sm">Streamer mode</p>
-          <p class="text-xs text-muted">
-            Mask host addresses with realistic fakes, so real IPs stay off-screen while recording.
-          </p>
+          <p class="text-sm">{copy.streamer}</p>
+          <p class="text-xs text-muted">{copy.streamerHint}</p>
         </div>
         <button
           type="button"
           role="switch"
           aria-checked={$streamerMode}
-          aria-label="Streamer mode"
+          aria-label={copy.streamer}
           onclick={() => streamerMode.toggle()}
           class="relative h-6 w-11 shrink-0 rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {$streamerMode
             ? 'bg-accent'
@@ -145,11 +256,11 @@
 
     <!-- Dashboard -->
     <Surface class="p-5">
-      <h2 class="mb-3 text-sm font-semibold">Dashboard</h2>
+      <h2 class="mb-3 text-sm font-semibold">{copy.dashboard}</h2>
       <div class="flex items-center justify-between gap-4">
         <div>
-          <p class="text-sm">Auto-refresh interval</p>
-          <p class="text-xs text-muted">How often the dashboard forces a metric refresh.</p>
+          <p class="text-sm">{copy.refresh}</p>
+          <p class="text-xs text-muted">{copy.refreshHint}</p>
         </div>
         <div class="flex flex-wrap justify-end gap-1 rounded-xl bg-surface-inset p-1">
           {#each REFRESH_OPTIONS as secs (secs)}
@@ -169,40 +280,36 @@
     <!-- Window: the tray keeps sessions and tunnels up with no window on screen. macOS
          has no minimize event to act on, and keeps minimized windows in the Dock. -->
     <Surface class="p-5">
-      <h2 class="mb-3 text-sm font-semibold">Window</h2>
+      <h2 class="mb-3 text-sm font-semibold">{copy.window}</h2>
       <div class="space-y-4">
         {#if !isMac}
           {@render traySwitch(
-            'Minimize to tray',
+            copy.minimizeTray,
             $traySupport.available && !$traySupport.minimize
-              ? 'Not on Wayland, which never tells an app its window was minimized.'
-              : 'Minimizing hides the window; the tray icon brings it back.',
+              ? copy.waylandHint
+              : copy.minimizeHint,
             $trayBehavior.minimizeToTray && $traySupport.minimize,
             $traySupport.minimize,
             () => trayBehavior.update({ minimizeToTray: !$trayBehavior.minimizeToTray })
           )}
         {/if}
         {@render traySwitch(
-          isMac ? 'Close to the menu bar' : 'Close to tray',
-          'Closing the window keeps MySSH running — terminals, transfers and tunnels stay connected. Quit from the icon.',
+          isMac ? copy.closeMenu : copy.closeTray,
+          copy.closeHint,
           $trayBehavior.closeToTray && $traySupport.available,
           $traySupport.available,
           () => trayBehavior.update({ closeToTray: !$trayBehavior.closeToTray })
         )}
         {#if !$traySupport.available}
-          <p class="text-xs text-status-warn">
-            This desktop has no system tray, so the window closes and minimizes as usual.
-          </p>
+          <p class="text-xs text-status-warn">{copy.noTray}</p>
         {:else if $trayBehavior.minimizeToTray || $trayBehavior.closeToTray}
           <!-- Some desktops keep tray icons out of sight (GNOME without the AppIndicator
                extension, an overflow menu); a second launch always finds the window. -->
-          <p class="text-xs text-muted">
-            No icon in sight? Opening MySSH again brings the window back.
-          </p>
+          <p class="text-xs text-muted">{copy.noIcon}</p>
         {/if}
         {@render traySwitch(
-          'Ask before quitting',
-          'When terminals, transfers, tunnels or snippet runs are still open.',
+          copy.askQuit,
+          copy.askQuitHint,
           $confirmQuit,
           true,
           () => confirmQuit.toggle()
@@ -212,18 +319,18 @@
 
     <!-- Updates -->
     <Surface class="p-5">
-      <h2 class="mb-3 text-sm font-semibold">Updates</h2>
+      <h2 class="mb-3 text-sm font-semibold">{copy.updates}</h2>
       <div class="space-y-4">
         <div class="flex items-center justify-between gap-4">
           <div>
-            <p class="text-sm">Check for updates on startup</p>
-            <p class="text-xs text-muted">Look for a newer release when the app launches.</p>
+            <p class="text-sm">{copy.startup}</p>
+            <p class="text-xs text-muted">{copy.startupHint}</p>
           </div>
           <button
             type="button"
             role="switch"
             aria-checked={updateConfig?.checkOnStartup ?? false}
-            aria-label="Check for updates on startup"
+            aria-label={copy.startup}
             disabled={!updateConfig}
             onclick={toggleCheckOnStartup}
             class="relative h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {updateConfig?.checkOnStartup
@@ -240,13 +347,13 @@
 
         <div class="flex items-center justify-between gap-4 border-t border-default pt-4">
           <div class="min-w-0">
-            <p class="text-sm">Manual check</p>
+            <p class="text-sm">{copy.manual}</p>
             <p class="text-xs text-muted">
-              {#if check.kind === 'checking'}Checking…
-              {:else if check.kind === 'upToDate'}You're on the latest version.
-              {:else if check.kind === 'available'}Version {check.version} is available.
+              {#if check.kind === 'checking'}{copy.checking}
+              {:else if check.kind === 'upToDate'}{copy.upToDate}
+              {:else if check.kind === 'available'}{copy.available.replace('{version}', check.version)}
               {:else if check.kind === 'error'}{check.message}
-              {:else}Check GitHub for a newer release.
+              {:else}{copy.checkHint}
               {/if}
             </p>
           </div>
@@ -257,7 +364,7 @@
             onclick={checkNow}
           >
             <Icon name="refresh" size={14} />
-            Check now
+            {copy.checkNow}
           </button>
         </div>
       </div>
@@ -266,9 +373,9 @@
     <!-- About: selectable, so the version can be pasted into a bug report -->
     {#if version}
       <Surface class="p-5">
-        <h2 class="mb-3 text-sm font-semibold">About</h2>
+        <h2 class="mb-3 text-sm font-semibold">{copy.about}</h2>
         <div class="flex items-center justify-between gap-4">
-          <p class="text-sm">Version</p>
+          <p class="text-sm">{copy.version}</p>
           <p class="select-text text-sm tabular-nums text-muted">{version}</p>
         </div>
       </Surface>

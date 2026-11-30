@@ -6,6 +6,7 @@
   // terminal commands. Subscribes to the theme store and re-themes live (§5.1).
   import '@xterm/xterm/css/xterm.css';
   import { onMount, onDestroy } from 'svelte';
+  import { fade } from 'svelte/transition';
   import { get } from 'svelte/store';
   import type { Terminal } from '@xterm/xterm';
   import type { FitAddon } from '@xterm/addon-fit';
@@ -295,6 +296,7 @@
   let termId: number | undefined;
   let destroyed = false;
   let connected = false;
+  let hasOutput = $state(false);
   let ready = $state(false);
   let themeUnsub: (() => void) | undefined;
   let resizeObserver: ResizeObserver | undefined;
@@ -363,13 +365,16 @@
       const channel = new Channel<TerminalBytes>();
       channel.onmessage = (msg) => {
         if (!term) return;
-        observeOutput(new Uint8Array(msg as unknown as ArrayBuffer));
-        if (!connected) {
-          connected = true;
-          // A large first chunk travels asynchronously and can land after the exit.
-          if (!ended()) sessions.setStatus(session.id, 'connected');
-        }
-        term.write(new Uint8Array(msg as unknown as ArrayBuffer), () => {
+        const bytes = new Uint8Array(msg as unknown as ArrayBuffer);
+        observeOutput(bytes);
+        term.write(bytes, () => {
+          if (destroyed) return;
+          if (!connected) {
+            connected = true;
+            hasOutput = true;
+            // A large first chunk travels asynchronously and can land after the exit.
+            if (!ended()) sessions.setStatus(session.id, 'connected');
+          }
           syncScrolled();
           scheduleSuggestionPosition();
         });
@@ -554,6 +559,18 @@
   <div class="h-full w-full" style="padding: 0.75rem 0.5rem 1rem;">
     <div bind:this={terminalFrame} class="relative h-full w-full">
       <div bind:this={container} class="h-full w-full" class:term-fade={scrolled}></div>
+      {#if active && !hasOutput && session.status === 'connecting'}
+        <div
+          transition:fade={{ duration: 160 }}
+          class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-surface"
+          role="status"
+          aria-live="polite"
+        >
+          <p class="rounded-full border border-default bg-surface-raised px-4 py-2 text-sm text-muted">
+            Connecting to {session.hostName}…
+          </p>
+        </div>
+      {/if}
       {#if active && suggestions.length > 0}
         <div
           role="listbox"

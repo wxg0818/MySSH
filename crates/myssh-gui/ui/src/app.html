@@ -14,6 +14,13 @@
         } catch (e) {
           document.documentElement.setAttribute('data-theme', 'dark');
         }
+        try {
+          var l = localStorage.getItem('myssh-language') ?? localStorage.getItem('omnyssh-language');
+          var systemLanguage = navigator.language && navigator.language.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
+          document.documentElement.lang = l === 'zh-CN' || l === 'en' ? l : systemLanguage;
+        } catch (e) {
+          document.documentElement.lang = /zh/i.test(navigator.language || '') ? 'zh-CN' : 'en';
+        }
         // Reserve the overlay title-bar inset only on macOS (--titlebar-h), where the
         // window uses an overlay title bar with the traffic lights drawn over the app.
         try {

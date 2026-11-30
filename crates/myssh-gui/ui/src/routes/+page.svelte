@@ -14,6 +14,7 @@
   import { Icon } from '$lib/theme';
   import AppShell from '$lib/components/AppShell.svelte';
   import Dashboard from '$lib/screens/Dashboard.svelte';
+  import TerminalHome from '$lib/screens/TerminalHome.svelte';
   import HostGroupNav from '$lib/screens/HostGroupNav.svelte';
   import HostGroupManager from '$lib/screens/HostGroupManager.svelte';
   import Snippets from '$lib/screens/Snippets.svelte';
@@ -101,18 +102,22 @@
       : $sessions.find((s) => s.id === activeSessionId && s.kind === 'terminal')
   );
   const pairedSftpId = $derived(activeTerminal?.pairedTo);
+  const pairedSftp = $derived(
+    pairedSftpId == null ? undefined : $sessions.find((s) => s.id === pairedSftpId && s.kind === 'sftp')
+  );
   let sidePanelVisible = $state(true);
   let sidePanelPercent = $state(DEFAULT_PANEL_WIDTH);
   let workspace: HTMLDivElement;
   let dividerPointer: number | undefined;
   let dividerDragging = $state(false);
   const sidePanelOpen = $derived(
-    activeTerminal != null && pairedSftpId != null && sidePanelVisible
+    activeTerminal != null && pairedSftp != null && sidePanelVisible
   );
   // A selector (Dashboard/Snippets) owns the overlay; a session owns the persistent
   // layer. The two are mutually exclusive — the §2 exactly-one-active invariant.
   const selectorActive = $derived(
     $activeEntity.kind === 'dashboard' ||
+      $activeEntity.kind === 'terminalHome' ||
       $activeEntity.kind === 'snippets' ||
       $activeEntity.kind === 'hidden' ||
       $activeEntity.kind === 'settings'
@@ -171,10 +176,9 @@
         <SftpView
           session={s}
           active={
-            (activeSessionId === s.id || pairedSftpId === s.id) &&
-            (pairedSftpId !== s.id || sidePanelVisible)
+            activeSessionId === s.id || (pairedSftpId === s.id && sidePanelOpen)
           }
-          compact={activeTerminal != null && pairedSftpId === s.id}
+          compact={activeTerminal != null && pairedSftpId === s.id && sidePanelOpen}
           panelWidth={sidePanelPercent}
           liftToTop={activeTerminal != null && sidePanelOpen && pairedSftpId === s.id}
         />
@@ -260,6 +264,8 @@
           <div class="h-full overflow-auto overscroll-contain">
             {#if $activeEntity.kind === 'snippets'}
               <Snippets />
+            {:else if $activeEntity.kind === 'terminalHome'}
+              <TerminalHome />
             {:else if $activeEntity.kind === 'hidden'}
               <HiddenHosts />
             {:else if $activeEntity.kind === 'settings'}

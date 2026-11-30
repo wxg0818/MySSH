@@ -2,6 +2,7 @@
 //! `terminate:`, which close the window and end the app without asking; this one keeps
 //! everything else and routes both through the page instead.
 
+use tauri::image::Image;
 use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Wry};
 
@@ -16,6 +17,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         version: Some(info.version.to_string()),
         copyright: app.config().bundle.copyright.clone(),
         authors: app.config().bundle.publisher.clone().map(|p| vec![p]),
+        icon: Some(Image::from_bytes(include_bytes!("../icons/icon.png"))?),
         ..Default::default()
     };
     let separator = || PredefinedMenuItem::separator(app);

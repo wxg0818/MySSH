@@ -51,6 +51,7 @@
   let testError = $state<string | null>(null);
   let testGeneration = 0;
   let passwordTouched = false;
+  let passwordLoad: Promise<void> | undefined;
   let nameEl = $state<HTMLInputElement>();
   let hostnameEl = $state<HTMLInputElement>();
   let userEl = $state<HTMLInputElement>();
@@ -98,7 +99,9 @@
   // renamed in place.
   onMount(() => {
     (mode === 'add' ? nameEl : hostnameMasked ? userEl : hostnameEl)?.focus();
-    if (mode === 'edit' && previousName) void loadSavedPassword(previousName);
+    if (mode === 'edit' && previousName) {
+      passwordLoad = loadSavedPassword(previousName);
+    }
   });
 
   async function loadSavedPassword(name: string): Promise<void> {
@@ -148,6 +151,7 @@
   }
 
   async function testConnection(): Promise<void> {
+    await passwordLoad;
     const result = formToInput(fields);
     if (!result.ok) {
       testState = 'error';
@@ -211,12 +215,12 @@
         </p>
       {/if}
       <label class={label}>
-        <span>Name</span>
+        <span>主机别名</span>
         <input
           bind:this={nameEl}
           bind:value={fields.name}
           class={field}
-          placeholder="web-prod-1"
+          placeholder="可选，默认使用 IP"
         />
       </label>
 

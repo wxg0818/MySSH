@@ -7,7 +7,7 @@ import type { FileEntryDto, TransferProgressDto } from '$lib/bindings';
 // pure reducers so it is unit-testable; `SftpView.svelte` is a thin view + dispatcher.
 
 export type PaneSide = 'local' | 'remote';
-type SftpStatus = 'connecting' | 'connected' | 'failed';
+export type SftpStatus = 'connecting' | 'connected' | 'unsupported' | 'failed';
 type OpKind = 'upload' | 'download' | 'mkdir' | 'rename' | 'delete';
 
 /** One side's browsing state: current directory, its entries, and the marked set. */

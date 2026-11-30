@@ -9,6 +9,7 @@
   import { refreshInterval, driveMetricsRefresh } from '$lib/stores/settings';
   import { trayBehavior, driveTray } from '$lib/stores/tray';
   import { dashboardView } from '$lib/stores/dashboardView';
+  import { language } from '$lib/stores/language';
   import { lastError } from '$lib/stores/notifications';
   import { confirmQuit, handleCloseRequested, quitPrompt } from '$lib/stores/quit';
   import QuitConfirm from '$lib/components/QuitConfirm.svelte';
@@ -26,6 +27,7 @@
     void refreshInterval.hydrate();
     void trayBehavior.hydrate();
     void dashboardView.hydrate();
+    void language.hydrate();
     void confirmQuit.hydrate();
     // Force a metric refresh on the user's interval; re-arms when the interval changes.
     const stopRefresh = driveMetricsRefresh(() => {

@@ -1,39 +1,34 @@
 <script lang="ts">
-  // Left region (tech-gui.md §2): header (logo + collapse), the four entry points
-  // (two selectors that hold a highlight, two spawners that open sessions), and the
-  // footer (palette + theme toggle, §5.1). The active
+  // Left region (tech-gui.md §2): header (logo + collapse), the selector and terminal
+  // entry points, and the footer (palette + theme toggle, §5.1). The active
   // highlight is the brand's accent inversion, so exactly one filled row — a
   // selector or a session — is visible at any moment (the §2 invariant, made legible).
+  import { get } from 'svelte/store';
   import Logo from './Logo.svelte';
   import ThemeToggle from './ThemeToggle.svelte';
   import { Button, Icon, type IconName } from '$lib/theme';
   import { activeEntity } from '$lib/stores/activeEntity';
-  import type { SessionKind } from '$lib/stores/sessions';
   import { sidebarCollapsed } from '$lib/stores/ui';
-  import { spawnSession } from '$lib/stores/navigation';
+  import { sessions } from '$lib/stores/sessions';
   import { palette } from '$lib/stores/palette';
   import { support } from '$lib/stores/support';
 
-  // Action-first spawn (tech-gui.md §2): a spawner opens the host-picker, then creates
-  // a session of its kind for the chosen host. A dismissed picker spawns nothing.
-  async function pickAndSpawn(kind: SessionKind): Promise<void> {
-    const host = await palette.pickHost();
-    if (host) spawnSession(kind, host.name);
+  function openTerminal(): void {
+    const terminal = get(sessions).find((session) => session.kind === 'terminal');
+    if (terminal) {
+      activeEntity.activateSession(terminal.id);
+    } else {
+      activeEntity.selectTerminalHome();
+    }
   }
 
   type Selector = { kind: 'dashboard' | 'snippets' | 'hidden'; label: string; icon: IconName };
-  type Spawner = { kind: SessionKind; label: string; icon: IconName };
 
   const selectors: Selector[] = [
     { kind: 'dashboard', label: 'Dashboard', icon: 'dashboard' },
     { kind: 'snippets', label: 'Snippets', icon: 'snippets' },
     { kind: 'hidden', label: 'HidenAccess', icon: 'eye' }
   ];
-  const spawners: Spawner[] = [
-    { kind: 'sftp', label: 'SFTP', icon: 'sftp' },
-    { kind: 'terminal', label: 'Terminal', icon: 'terminal' }
-  ];
-
   const rowBase = 'flex w-full items-center rounded-lg text-sm transition';
   const entryRow = `${rowBase} gap-3 px-3 py-2`;
   // The ring belongs on the focusable element, so it is applied to buttons only —
@@ -83,19 +78,20 @@
           </button>
         </li>
       {/each}
-      {#each spawners as sp (sp.kind)}
-        <li>
-          <button
-            type="button"
-            class="{entryRow} {focusRing} {rowState(false)} {$sidebarCollapsed ? 'justify-center' : ''}"
-            title={sp.label}
-            onclick={() => pickAndSpawn(sp.kind)}
-          >
-            <Icon name={sp.icon} />
-            {#if !$sidebarCollapsed}<span class="truncate">{sp.label}</span>{/if}
-          </button>
-        </li>
-      {/each}
+      <li>
+        <button
+          type="button"
+          class="{entryRow} {focusRing} {rowState($activeEntity.kind === 'terminalHome' || ($activeEntity.kind === 'session' && $sessions.some((session) => session.kind === 'terminal' && session.id === $activeEntity.id)))} {$sidebarCollapsed
+            ? 'justify-center'
+            : ''}"
+          title="Terminal"
+          aria-label="Terminal"
+          onclick={openTerminal}
+        >
+          <Icon name="terminal" />
+          {#if !$sidebarCollapsed}<span class="truncate">Terminal</span>{/if}
+        </button>
+      </li>
     </ul>
 
   </nav>
