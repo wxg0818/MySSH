@@ -238,6 +238,17 @@ async fn a_saved_password_gets_in_by_keyboard_interactive() {
         1,
         "the method that works is remembered"
     );
+
+    let mut remembered = udm.clone();
+    remembered.password = None;
+    SshSession::connect(&remembered)
+        .await
+        .expect("the accepted host password is remembered in memory");
+    assert_eq!(
+        server.password_tries.load(Ordering::SeqCst),
+        1,
+        "the remembered password avoids another password-method request"
+    );
 }
 
 /// Some network devices report only `password` after a public-key attempt but

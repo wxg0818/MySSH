@@ -171,10 +171,11 @@ impl SftpManager {
         .await
         .map_err(|_| {
             anyhow::anyhow!(
-                "SFTP subsystem did not respond within {}s; this device may provide SSH shell access without SFTP",
+                "SFTP_UNSUPPORTED: subsystem did not respond within {}s; this device may provide SSH shell access without SFTP",
                 OPEN_TIMEOUT.as_secs()
             )
-        })??;
+        })?
+        .map_err(|error| anyhow::anyhow!("SFTP_UNSUPPORTED: {error:#}"))?;
 
         Ok(Self::start(
             Some(session),

@@ -7,13 +7,20 @@ import type { Status } from '$lib/theme';
 // the frontend.
 export type SessionKind = 'terminal' | 'sftp';
 // 'closed': the remote side ended a terminal that showed output; its tab stays readable.
-export type SessionStatus = 'connecting' | 'connected' | 'failed' | 'closed' | 'unknown';
+export type SessionStatus =
+  | 'connecting'
+  | 'connected'
+  | 'unsupported'
+  | 'failed'
+  | 'closed'
+  | 'unknown';
 
 /** Session state on the shared server-state palette — one source for every session dot
  *  (sidebar row + command palette) so the two never drift. */
 export const sessionStatusDot: Record<SessionStatus, Status> = {
   connecting: 'unknown',
   connected: 'ok',
+  unsupported: 'warn',
   failed: 'crit',
   closed: 'off',
   unknown: 'unknown'
@@ -70,7 +77,11 @@ function createSessions() {
       update((list) => list.map((s) => (s.id === id ? { ...s, status } : s)));
     },
     close(id: number): void {
-      update((list) => list.filter((s) => s.id !== id));
+      update((list) =>
+        list
+          .filter((s) => s.id !== id)
+          .map((s) => (s.pairedTo === id ? { ...s, pairedTo: undefined } : s))
+      );
     }
   };
 }

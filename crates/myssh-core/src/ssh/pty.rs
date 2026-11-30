@@ -142,6 +142,92 @@ async fn forward_locale(channel: &russh::Channel<russh::client::Msg>) {
     }
 }
 
+/// Fills a network appliance's second-stage terminal login prompt with the
+/// credentials already saved for the host. Some switches authenticate the SSH
+/// transport first, then ask for `Username:` and `Password:` again inside the
+/// allocated shell.
+struct TerminalAutoLogin {
+    username: String,
+    password: Option<String>,
+    tail: String,
+    username_sent: bool,
+    password_sent: bool,
+}
+
+impl TerminalAutoLogin {
+    fn new(host: &Host) -> Self {
+        Self {
+            username: host.user.clone(),
+            password: host.password.clone(),
+            tail: String::new(),
+            username_sent: false,
+            password_sent: false,
+        }
+    }
+
+    fn response(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        if self.password.is_none() || (self.username_sent && self.password_sent) {
+            return None;
+        }
+        self.tail.push_str(&String::from_utf8_lossy(data));
+        if self.tail.len() > 512 {
+            let keep_from = self.tail.len().saturating_sub(256);
+            self.tail = self.tail[keep_from..].to_string();
+        }
+        let prompt = strip_terminal_escape_sequences(&self.tail)
+            .trim_end_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+            .to_ascii_lowercase();
+        if !self.username_sent && is_terminal_prompt(&prompt, &["username", "user name", "login"]) {
+            self.username_sent = true;
+            return Some(format!("{}\r", self.username).into_bytes());
+        }
+        if self.username_sent
+            && !self.password_sent
+            && is_terminal_prompt(&prompt, &["password", "passcode"])
+        {
+            self.password_sent = true;
+            return self
+                .password
+                .as_ref()
+                .map(|password| format!("{password}\r").into_bytes());
+        }
+        None
+    }
+}
+
+fn is_terminal_prompt(text: &str, names: &[&str]) -> bool {
+    names
+        .iter()
+        .any(|name| text.ends_with(&format!("{name}:")) || text.ends_with(&format!("{name}：")))
+}
+
+fn strip_terminal_escape_sequences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut escape = false;
+    let mut sequence = false;
+    for ch in text.chars() {
+        if sequence {
+            if ('@'..='~').contains(&ch) {
+                sequence = false;
+            }
+            continue;
+        }
+        if escape {
+            escape = false;
+            if ch == '[' {
+                sequence = true;
+            }
+            continue;
+        }
+        if ch == '\u{1b}' {
+            escape = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Opens a channel and requests a remote PTY + shell (the `ssh -t` equivalent).
 async fn open_shell(
     handle: &SshConnection,
@@ -210,6 +296,7 @@ async fn session_task(
     };
     // Asked once: the connection that takes agent channels and the request that
     // invites them must agree, even if the agent comes or goes during the login.
+    tracing::debug!(host = %host.name, "terminal connection started");
     let lends_agent = forwards_agent(&host);
     let connected = connect_for_shell(&host, Passwords::Ask(&mut prompt), lends_agent).await;
     // Keys typed past a password prompt must not reach the new shell (a
@@ -225,9 +312,13 @@ async fn session_task(
         return;
     }
     let result = match connected {
-        Ok(handle) => open_shell(&handle, lends_agent, cols, rows)
-            .await
-            .map(|ch| (handle, ch)),
+        Ok(handle) => {
+            let shell = open_shell(&handle, lends_agent, cols, rows).await;
+            if shell.is_ok() {
+                tracing::debug!(host = %host.name, "terminal shell ready");
+            }
+            shell.map(|ch| (handle, ch))
+        }
         Err(e) => Err(e),
     };
     let (_handle, mut channel) = match result {
@@ -247,6 +338,9 @@ async fn session_task(
         }
     };
 
+    let mut auto_login = TerminalAutoLogin::new(&host);
+    let mut first_output = true;
+
     // Phase C: pump loop (official russh interactive idiom). `wait` is the only
     // &mut method, so a single owning task can select over it and the control
     // receiver without aliasing.
@@ -256,12 +350,30 @@ async fn session_task(
                 // stdout and remote stderr both render in a real terminal.
                 Some(ChannelMsg::Data { data })
                 | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    if first_output {
+                        first_output = false;
+                        tracing::debug!(
+                            host = %host.name,
+                            bytes = data.len(),
+                            "terminal first output received"
+                        );
+                    }
                     feed_parser(&parser, &data);
                     let _ = tx.send(CoreEvent::PtyOutput(id)).await;
                     // Additive GUI tap (tech-gui.md §3.6): mirror the raw bytes to
                     // the frontend channel. Absent for the TUI → no behaviour change.
                     if let Some(raw) = &raw_output {
                         let _ = raw.send((id, data.to_vec())).await;
+                    }
+                    if let Some(response) = auto_login.response(&data) {
+                        tracing::debug!(
+                            host = %host.name,
+                            configured_user = %auto_login.username,
+                            username_sent = auto_login.username_sent,
+                            password_sent = auto_login.password_sent,
+                            "auto-filled terminal login prompt"
+                        );
+                        let _ = channel.data(response.as_slice()).await;
                     }
                 }
                 Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
@@ -637,6 +749,30 @@ mod tests {
         // additive sink is absent unless a GUI opts in via `with_raw_output`.
         assert!(PtyManager::new().raw_output.is_none());
         assert!(PtyManager::default().raw_output.is_none());
+    }
+
+    #[test]
+    fn terminal_auto_login_fills_switch_prompts_from_the_host() {
+        let host = Host {
+            user: "admin".into(),
+            password: Some("secret".into()),
+            ..Host::default()
+        };
+        let mut login = TerminalAutoLogin::new(&host);
+        assert_eq!(login.response(b"Username: "), Some(b"admin\r".to_vec()));
+        assert_eq!(login.response(b"Password: "), Some(b"secret\r".to_vec()));
+        assert_eq!(login.response(b"switch# "), None);
+    }
+
+    #[test]
+    fn terminal_auto_login_ignores_prompts_without_a_saved_password() {
+        let host = Host {
+            user: "gaojunxiang".into(),
+            ..Host::default()
+        };
+        let mut login = TerminalAutoLogin::new(&host);
+        assert_eq!(login.response(b"Username: "), None);
+        assert_eq!(login.response(b"Password: "), None);
     }
 
     #[test]

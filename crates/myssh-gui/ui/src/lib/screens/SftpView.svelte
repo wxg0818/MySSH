@@ -189,9 +189,14 @@
       try {
         id = await sftpOpen(session.hostName);
       } catch (err) {
-        sessions.setStatus(session.id, 'failed');
-        openError = errMsg(err);
-        lastError.set(errMsg(err));
+        const message = errMsg(err);
+        openError = message;
+        const unsupported = message.includes('SFTP_UNSUPPORTED');
+        sessions.setStatus(session.id, unsupported ? 'unsupported' : 'failed');
+        if (backendId == null) {
+          sftp.open(session.id, session.hostName);
+          sftp.setStatus(session.id, unsupported ? 'unsupported' : 'failed');
+        }
         return;
       }
       if (destroyed) {
@@ -200,6 +205,11 @@
       }
       backendId = id;
       sftp.open(id, session.hostName);
+      // `sftp_open` only resolves after the SSH login and SFTP subsystem
+      // handshake succeed. Mark it connected here as well as from the event
+      // bridge, because the connected event can arrive before this component
+      // registers its local store entry.
+      sftp.setStatus(id, 'connected');
       void loadRoots();
       void refreshLocal(home);
       refreshRemote('/');
@@ -881,11 +891,14 @@
   style:height={compact && active && liftToTop ? 'calc(100% + var(--sessionbar-h))' : undefined}
 >
   {#if openError}
-    <div class="flex flex-1 flex-col items-center justify-center gap-2 p-10 text-center">
-      <p class="font-medium">Could not open SFTP on {session.hostName}</p>
-      <p class="max-w-md text-sm text-muted">{$maskText(openError)}</p>
+    <div class="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
+      <Icon name="sftp" size={28} />
+      <p class="font-medium">SFTP unavailable on {session.hostName}</p>
+      <p class="font-mono text-xs text-faint">
+        {session.hostName}
+      </p>
     </div>
-  {:else if !view}
+  {:else if !view || view.status === 'connecting'}
     <div class="flex flex-1 items-center justify-center p-10 text-center">
       <p class="text-sm text-muted">Connecting to {session.hostName}…</p>
     </div>

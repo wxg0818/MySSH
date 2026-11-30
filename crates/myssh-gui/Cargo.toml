@@ -22,7 +22,7 @@ tauri-build = { version = "2", features = [] }
 # The `specta` feature makes `tauri::ipc::Channel` a `specta::Type`, so the terminal
 # stream channel (§3.3/§3.6) exports through tauri-specta like any other DTO.
 # `tray-icon` also makes the bundler depend on libayatana-appindicator3 on Linux.
-tauri = { version = "2", features = ["specta", "tray-icon"] }
+tauri = { version = "2", features = ["specta", "tray-icon", "image-png"] }
 myssh-core = { path = "../myssh-core" }
 serde = { workspace = true }
 tokio = { workspace = true }

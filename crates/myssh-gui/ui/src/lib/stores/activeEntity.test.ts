@@ -35,4 +35,9 @@ describe('activeEntity — exactly one active', () => {
     activeEntity.selectHidden();
     expect(get(activeEntity)).toEqual({ kind: 'hidden' });
   });
+
+  it('opens the terminal home when no terminal session is active', () => {
+    activeEntity.selectTerminalHome();
+    expect(get(activeEntity)).toEqual({ kind: 'terminalHome' });
+  });
 });

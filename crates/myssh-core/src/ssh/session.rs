@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use russh::client::{self, Handle};
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{cipher, compression, kex, mac, ChannelMsg};
 use tokio::sync::watch;
 use tokio::time;
@@ -189,10 +189,19 @@ impl client::Handler for KnownHostsHandler {
         _: &russh::Names,
         session: &mut client::Session,
     ) -> Result<(), Self::Error> {
+        let server_id = String::from_utf8_lossy(session.remote_sshid());
+        let rsa_sigs = rsa_sigs(session.remote_sshid());
         *self
             .rsa_sigs
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = rsa_sigs(session.remote_sshid());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rsa_sigs;
+        tracing::info!(
+            host = %self.host,
+            port = self.port,
+            server_ssh_id = %server_id,
+            rsa_signature_mode = ?rsa_sigs,
+            "SSH server identification received"
+        );
         Ok(())
     }
 
@@ -209,6 +218,13 @@ impl client::Handler for KnownHostsHandler {
             return Ok(false);
         };
         let fingerprint = fingerprint(server_public_key);
+        tracing::info!(
+            host = %self.host,
+            port = self.port,
+            host_key_algorithm = %server_public_key.algorithm(),
+            host_key_fingerprint = %fingerprint,
+            "SSH server host key selected"
+        );
         let refusal = match known_hosts::check(&self.host, self.port, server_public_key) {
             Verdict::Known => return Ok(true),
             // Host not seen before — record the key (trust on first use) so a
@@ -551,6 +567,25 @@ impl AuthMethods {
     }
 }
 
+/// Where a login password came from. The value is safe to put in logs because
+/// it never contains the password itself.
+#[derive(Clone, Copy, Debug)]
+enum PasswordSource {
+    Remembered,
+    HostConfig,
+    Prompt,
+}
+
+impl PasswordSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Remembered => "remembered",
+            Self::HostConfig => "hosts.toml",
+            Self::Prompt => "prompt",
+        }
+    }
+}
+
 /// How many passwords the user may type for one login before it fails.
 const PASSWORD_PROMPTS: usize = 3;
 
@@ -887,11 +922,23 @@ const COMPRESSION_ORDER: &[compression::Name] = &[
 
 /// The russh client configuration for one hop: algorithms, timeouts,
 /// keepalives, and the host key types already saved for it first.
-fn client_config(host: &Host) -> Arc<client::Config> {
+///
+/// DSA is added only for a retry after the server reports that it has no
+/// mutually supported host-key type and explicitly offers `ssh-dss`.
+fn client_config(host: &Host, allow_dss: bool) -> Arc<client::Config> {
+    let key = if allow_dss {
+        let mut key = known_hosts::preferred(&host.hostname, host.port).into_owned();
+        if !key.contains(&Algorithm::Dsa) {
+            key.push(Algorithm::Dsa);
+        }
+        Cow::Owned(key)
+    } else {
+        known_hosts::preferred(&host.hostname, host.port)
+    };
     Arc::new(client::Config {
         preferred: russh::Preferred {
             kex: Cow::Borrowed(KEX_ORDER),
-            key: known_hosts::preferred(&host.hostname, host.port),
+            key,
             cipher: Cow::Borrowed(CIPHER_ORDER),
             mac: Cow::Borrowed(MAC_ORDER),
             compression: Cow::Borrowed(COMPRESSION_ORDER),
@@ -909,6 +956,20 @@ fn client_config(host: &Host) -> Arc<client::Config> {
         channel_buffer_size: CHANNEL_QUEUE,
         ..Default::default()
     })
+}
+
+/// Whether a failed handshake can be retried with the legacy DSA host-key
+/// algorithm. The retry is limited to servers that explicitly advertised
+/// `ssh-dss` as their available key type.
+fn offers_dss_host_key(error: &russh::Error) -> bool {
+    matches!(
+        error,
+        russh::Error::NoCommonAlgo {
+            kind: russh::AlgorithmKind::Key,
+            theirs,
+            ..
+        } if theirs.iter().any(|name| name == "ssh-dss")
+    )
 }
 
 /// How many messages russh queues for one channel before the whole connection
@@ -963,6 +1024,26 @@ async fn connect_direct(
 /// Reaches `host` through the already-connected bastion `via`: a `direct-tcpip`
 /// channel on the bastion carries a second SSH session to the target, which is
 /// verified and authenticated in its own right.
+async fn open_tunnel(
+    via: &Handle<KnownHostsHandler>,
+    host: &Host,
+) -> anyhow::Result<russh::ChannelStream<russh::client::Msg>> {
+    // The originator address is informational; ssh(1) reports the loopback it
+    // forwards from, and servers only log it.
+    //
+    // Timed out like the handshake it precedes: the bastion answers only once
+    // its own connect() to the target resolves, so a firewalled target would
+    // otherwise park the caller for the bastion's whole SYN budget.
+    let channel = time::timeout(
+        CONNECT_TIMEOUT,
+        via.channel_open_direct_tcpip(host.hostname.clone(), host.port as u32, "127.0.0.1", 0),
+    )
+    .await
+    .map_err(|_| anyhow!("SSH connection timed out (10 s)"))?
+    .with_context(|| format!("open tunnel to {}:{}", host.hostname, host.port))?;
+    Ok(channel.into_stream())
+}
+
 async fn connect_tunnelled(
     via: &Handle<KnownHostsHandler>,
     host: &Host,
@@ -1009,13 +1090,35 @@ impl Dialed {
 async fn dial_direct(host: &Host, lends_agent: bool) -> anyhow::Result<Dialed> {
     let addr = format!("{}:{}", host.hostname, host.port);
     let (handler, link) = known_hosts_handler(host, lends_agent);
-    let handle = time::timeout(
+    let result = time::timeout(
         CONNECT_TIMEOUT,
-        client::connect(client_config(host), addr, handler),
+        client::connect(client_config(host, false), addr.clone(), handler),
     )
-    .await
-    .map_err(|_| anyhow!("SSH connection timed out (10 s)"))?
-    .map_err(|e| link.connect_error(e))?;
+    .await;
+    let (handle, link) = match result {
+        Err(_) => return Err(anyhow!("SSH connection timed out (10 s)")),
+        Ok(Ok(handle)) => (handle, link),
+        Ok(Err(error)) if offers_dss_host_key(&error) => {
+            tracing::warn!(
+                host = %host.name,
+                endpoint = %addr,
+                "server offers only legacy ssh-dss host key; retrying with DSA compatibility"
+            );
+            let (handler, link) = known_hosts_handler(host, lends_agent);
+            let result = time::timeout(
+                CONNECT_TIMEOUT,
+                client::connect(client_config(host, true), addr, handler),
+            )
+            .await;
+            let handle = match result {
+                Err(_) => return Err(anyhow!("SSH connection timed out (10 s)")),
+                Ok(Ok(handle)) => handle,
+                Ok(Err(error)) => return Err(link.connect_error(error)),
+            };
+            (handle, link)
+        }
+        Ok(Err(error)) => return Err(link.connect_error(error)),
+    };
     Ok(Dialed {
         handle,
         link,
@@ -1031,28 +1134,39 @@ async fn dial_tunnelled(
     host: &Host,
     lends_agent: bool,
 ) -> anyhow::Result<Dialed> {
-    // The originator address is informational; ssh(1) reports the loopback it
-    // forwards from, and servers only log it.
-    //
-    // Timed out like the handshake it precedes: the bastion answers only once
-    // its own connect() to the target resolves, so a firewalled target would
-    // otherwise park the caller for the bastion's whole SYN budget.
-    let channel = time::timeout(
-        CONNECT_TIMEOUT,
-        via.channel_open_direct_tcpip(host.hostname.clone(), host.port as u32, "127.0.0.1", 0),
-    )
-    .await
-    .map_err(|_| anyhow!("SSH connection timed out (10 s)"))?
-    .with_context(|| format!("open tunnel to {}:{}", host.hostname, host.port))?;
+    let channel = open_tunnel(via, host).await?;
 
     let (handler, link) = known_hosts_handler(host, lends_agent);
-    let handle = time::timeout(
+    let result = time::timeout(
         CONNECT_TIMEOUT,
-        client::connect_stream(client_config(host), channel.into_stream(), handler),
+        client::connect_stream(client_config(host, false), channel, handler),
     )
-    .await
-    .map_err(|_| anyhow!("SSH connection timed out (10 s)"))?
-    .map_err(|e| link.connect_error(e))?;
+    .await;
+    let (handle, link) = match result {
+        Err(_) => return Err(anyhow!("SSH connection timed out (10 s)")),
+        Ok(Ok(handle)) => (handle, link),
+        Ok(Err(error)) if offers_dss_host_key(&error) => {
+            tracing::warn!(
+                host = %host.name,
+                endpoint = %format!("{}:{}", host.hostname, host.port),
+                "server offers only legacy ssh-dss host key through ProxyJump; retrying with DSA compatibility"
+            );
+            let channel = open_tunnel(via, host).await?;
+            let (handler, link) = known_hosts_handler(host, lends_agent);
+            let result = time::timeout(
+                CONNECT_TIMEOUT,
+                client::connect_stream(client_config(host, true), channel, handler),
+            )
+            .await;
+            let handle = match result {
+                Err(_) => return Err(anyhow!("SSH connection timed out (10 s)")),
+                Ok(Ok(handle)) => handle,
+                Ok(Err(error)) => return Err(link.connect_error(error)),
+            };
+            (handle, link)
+        }
+        Ok(Err(error)) => return Err(link.connect_error(error)),
+    };
     Ok(Dialed {
         handle,
         link,
@@ -1214,6 +1328,12 @@ where
     }
     .filter(|p| typed.as_ref() != Some(p));
     let known = typed.is_some() || saved.is_some();
+    tracing::debug!(
+        host = %host.name,
+        remembered_password = typed.is_some(),
+        host_config_password = saved.is_some(),
+        "password sources available"
+    );
     let mut refused = Vec::new();
     let mut spare = None;
     if auth_methods.password || auth_methods.keyboard_interactive {
@@ -1222,6 +1342,16 @@ where
             .into_iter()
             .chain(saved.map(|p| (p, false)))
         {
+            let source = if was_typed {
+                PasswordSource::Remembered
+            } else {
+                PasswordSource::HostConfig
+            };
+            tracing::debug!(
+                host = %host.name,
+                password_source = source.as_str(),
+                "trying password source"
+            );
             match offer(
                 &mut first,
                 &mut spare,
@@ -1229,12 +1359,23 @@ where
                 host,
                 key,
                 &password,
+                source,
                 auth_methods,
             )
             .await
             {
-                Offer::Here => return Ok(password_login(host, first.handle)),
-                Offer::There(handle) => return Ok(password_login(host, handle)),
+                Offer::Here => {
+                    if !was_typed {
+                        password::remember(key, &password);
+                    }
+                    return Ok(password_login(host, first.handle, source));
+                }
+                Offer::There(handle) => {
+                    if !was_typed {
+                        password::remember(key, &password);
+                    }
+                    return Ok(password_login(host, handle, source));
+                }
                 Offer::Rejected => {
                     if was_typed {
                         password::forget(key, &password);
@@ -1270,8 +1411,12 @@ where
             )
             .await?;
             let refusal = match asked {
-                Asked::In(Offer::There(handle)) => return Ok(password_login(host, handle)),
-                Asked::In(_) => return Ok(password_login(host, first.handle)),
+                Asked::In(Offer::There(handle)) => {
+                    return Ok(password_login(host, handle, PasswordSource::Prompt))
+                }
+                Asked::In(_) => {
+                    return Ok(password_login(host, first.handle, PasswordSource::Prompt))
+                }
                 Asked::Unanswered(NoAnswer::Cancelled) => {
                     format!("SSH password prompt cancelled for {}", host.name)
                 }
@@ -1356,7 +1501,18 @@ where
         // Only a hang-up this answer caused ends the asking; one from the key
         // attempts before it just moves the answers to fresh connections.
         let first_open = first.usable().await;
-        match offer(first, spare, dial, host, key, &password, auth_methods).await {
+        match offer(
+            first,
+            spare,
+            dial,
+            host,
+            key,
+            &password,
+            PasswordSource::Prompt,
+            auth_methods,
+        )
+        .await
+        {
             Offer::Rejected => refused.push(password),
             Offer::Unavailable(e) => return Err(e),
             accepted => {
@@ -1372,9 +1528,14 @@ where
     Ok(Asked::Refused)
 }
 
-fn password_login(host: &Host, handle: Handle<KnownHostsHandler>) -> Handle<KnownHostsHandler> {
+fn password_login(
+    host: &Host,
+    handle: Handle<KnownHostsHandler>,
+    source: PasswordSource,
+) -> Handle<KnownHostsHandler> {
     tracing::info!(
         host = %host.name,
+        password_source = source.as_str(),
         "Connected via password authentication — consider setting up SSH key"
     );
     handle
@@ -1405,6 +1566,7 @@ async fn offer<F, Fut>(
     host: &Host,
     key: &str,
     password: &str,
+    source: PasswordSource,
     auth_methods: AuthMethods,
 ) -> Offer
 where
@@ -1419,6 +1581,7 @@ where
         let password_result = password_auth(&mut first.handle, &host.user, password).await;
         tracing::debug!(
             host = %host.name,
+            password_source = source.as_str(),
             result = ?password_result,
             cached_method = ?method,
             "password authentication attempt"
@@ -1528,6 +1691,7 @@ where
     let password_result = password_auth(&mut fresh.handle, &host.user, password).await;
     tracing::debug!(
         host = %host.name,
+        password_source = source.as_str(),
         result = ?password_result,
         cached_method = ?method,
         retried_on_fresh = retry_password_on_fresh,
@@ -2514,6 +2678,30 @@ mod tests {
             let skipped = refused_before(&path, &turned_down).await;
             assert_eq!(skipped, *name == "id_ed25519", "{name}");
         }
+    }
+
+    #[test]
+    fn dss_compatibility_is_selected_only_for_a_legacy_host_key_offer() {
+        let dss = russh::Error::NoCommonAlgo {
+            kind: russh::AlgorithmKind::Key,
+            ours: vec![String::from("ssh-ed25519")],
+            theirs: vec![String::from("ssh-dss")],
+        };
+        assert!(offers_dss_host_key(&dss));
+
+        let rsa = russh::Error::NoCommonAlgo {
+            kind: russh::AlgorithmKind::Key,
+            ours: vec![String::from("ssh-ed25519")],
+            theirs: vec![String::from("ssh-rsa")],
+        };
+        assert!(!offers_dss_host_key(&rsa));
+
+        let kex = russh::Error::NoCommonAlgo {
+            kind: russh::AlgorithmKind::Kex,
+            ours: vec![String::from("curve25519-sha256")],
+            theirs: vec![String::from("ssh-dss")],
+        };
+        assert!(!offers_dss_host_key(&kex));
     }
 
     #[test]
