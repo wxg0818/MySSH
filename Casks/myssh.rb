@@ -35,9 +35,9 @@ cask "myssh" do
   arch arm: "aarch64", intel: "x86_64"
 
   # Bump the version and both DMG checksums together for each release.
-  version "0.3.0"
-  sha256 arm:   "556e6decdef6bf9cf2d8cc57ab4801f594af25a74801db3f14ff40fe91438977",
-         intel: "8126e7cb2cfad0edd326565ef7d989c0677d6b0222fb0acecd29d6a899910396"
+  version "0.4.0"
+  sha256 arm:   "95b806b5b7b82d14f42a5ef6f577eef05f66b6b72cd3be2ba20959acf7bde631",
+         intel: "1ea3d5c85b771c094af2e856f8549c9ef6d8977aaa34d943516d168a80a4a39c"
 
   url "https://github.com/wxg0818/MySSH/releases/download/v#{version}/MySSH-#{arch}-apple-darwin.dmg",
       using: MySSHReleaseDownloadStrategy
