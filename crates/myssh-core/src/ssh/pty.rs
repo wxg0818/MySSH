@@ -175,7 +175,7 @@ impl TerminalAutoLogin {
             self.tail = self.tail[keep_from..].to_string();
         }
         let prompt = strip_terminal_escape_sequences(&self.tail)
-            .trim_end_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+            .trim_end_matches([' ', '\t', '\r', '\n'])
             .to_ascii_lowercase();
         if !self.username_sent && is_terminal_prompt(&prompt, &["username", "user name", "login"]) {
             self.username_sent = true;

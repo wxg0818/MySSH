@@ -1559,6 +1559,7 @@ enum Offer {
 /// tried before count against no MaxAuthTries, kept in `spare` for the next
 /// answer. Which of the two a login takes is remembered, so a wrong password
 /// costs one failed login, not two.
+#[allow(clippy::too_many_arguments)]
 async fn offer<F, Fut>(
     first: &mut Dialed,
     spare: &mut Option<Dialed>,
@@ -2140,6 +2141,7 @@ fn refusal_entry(key: &PublicKey, hash: Option<HashAlg>) -> String {
 ///
 /// Also returns the keys the server turned down, and the RSA hash if it asked.
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 async fn agent_login(
     handle: Handle<KnownHostsHandler>,
     user: &str,
@@ -2176,6 +2178,7 @@ async fn agent_login(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 async fn try_agent_auth(
     handle: &mut Handle<KnownHostsHandler>,
     user: &str,
