@@ -1823,7 +1823,10 @@ async fn authenticate(
 
     // 1. Try the configured identity file before any agent key.
     let mut handle = handle;
+    #[cfg(unix)]
     let mut turned_down = Vec::new();
+    #[cfg(not(unix))]
+    let turned_down = Vec::new();
     let mut refused_file_keys = Vec::new();
 
     if auth_methods.publickey && publickey_allowed.load(Ordering::SeqCst) {
