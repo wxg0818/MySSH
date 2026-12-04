@@ -558,6 +558,7 @@ sftpDirListed: SftpDirListed,
 sftpDisconnected: SftpDisconnected,
 sftpOpDone: SftpOpDone,
 snippetResult: SnippetResult,
+terminalConnectProgress: TerminalConnectProgress,
 terminalExited: TerminalExited,
 transferProgress: TransferProgress,
 tunnelStatusChanged: TunnelStatusChanged,
@@ -581,6 +582,7 @@ sftpDirListed: "sftp-dir-listed",
 sftpDisconnected: "sftp-disconnected",
 sftpOpDone: "sftp-op-done",
 snippetResult: "snippet-result",
+terminalConnectProgress: "terminal-connect-progress",
 terminalExited: "terminal-exited",
 transferProgress: "transfer-progress",
 tunnelStatusChanged: "tunnel-status-changed",
@@ -784,13 +786,17 @@ export type SnippetScopeDto = "global" | "host"
  */
 export type TerminalBytes = number[]
 /**
+ * A terminal connection advanced through its user-visible phases.
+ */
+export type TerminalConnectProgress = { sessionId: number; stage: TerminalConnectStage; message: string }
+export type TerminalConnectStage = "connecting" | "authenticating" | "openingChannel" | "ready" | "failed" | "cancelled"
+/**
  * A terminal session's remote shell exited or its connection dropped (tech-gui.md
  * §4.3). Carries the **public** registry id (the forwarder maps the core's inner PTY
- * id, §3.4). A tab that got output stays open on its last screen, closed by the user;
- * one that never did (a failed connect) is torn down. User-initiated closes never
- * emit this.
+ * id, §3.4). A failed connect includes its reason so the frontend can preserve the
+ * failure panel even when the exit forwarder wins the event race.
  */
-export type TerminalExited = { sessionId: number; hadOutput: boolean }
+export type TerminalExited = { sessionId: number; hadOutput: boolean; connectError: string | null }
 /**
  * Live transfer progress (tech-gui.md §4.3). The payload is `TransferProgressDto`,
  * routed to its owning session via `transfer_owner` (§3.4/§4.1).

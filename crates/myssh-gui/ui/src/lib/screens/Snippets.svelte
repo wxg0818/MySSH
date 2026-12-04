@@ -13,7 +13,6 @@
   import { filterSnippets, emptyForm, formFromSnippet } from './snippetForm';
   import SnippetEditor from './SnippetEditor.svelte';
   import SnippetRunner from './SnippetRunner.svelte';
-  import SnippetResults from './SnippetResults.svelte';
   import Modal from '$lib/components/Modal.svelte';
 
   type Dialog =
@@ -197,5 +196,3 @@
     </div>
   </Modal>
 {/if}
-
-<SnippetResults />

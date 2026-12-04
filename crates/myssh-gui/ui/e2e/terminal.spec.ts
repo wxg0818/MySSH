@@ -66,7 +66,16 @@ async function boot(page: Page): Promise<void> {
               const sid = ++nextSession;
               sessionChannel[sid] = chId;
               const open = (): number => {
-                // A shell prompt proves the streamed output renders + flips status to connected.
+                setTimeout(
+                  () =>
+                    fireEvent('terminal-connect-progress', {
+                      sessionId: sid,
+                      stage: 'ready',
+                      message: 'SSH terminal ready'
+                    }),
+                  0
+                );
+                // A shell prompt proves the streamed output renders.
                 if (!win.__silent) setTimeout(() => sendToChannel(chId, 'myssh-ready> '), 0);
                 return sid;
               };
@@ -614,13 +623,14 @@ test('the file manager always shows live resource cards for its connected host',
   expect(pageErrors).toEqual([]);
 });
 
-test('action-first: the Terminal spawner opens the host picker, then a live terminal', async ({
+test('action-first: the Terminal home opens a host picker, then a live terminal', async ({
   page
 }) => {
   await boot(page);
 
-  // Action-first spawn — the sidebar Terminal spawner opens the host picker (§2).
+  // Action-first spawn — the sidebar Terminal entry opens the terminal home.
   await page.getByRole('button', { name: 'Terminal', exact: true }).click();
+  await page.getByRole('button', { name: '选择主机并创建会话', exact: true }).click();
   await page.getByRole('dialog').getByText('web-1', { exact: true }).click();
 
   await expect(page.getByRole('button', { name: 'web-1 · terminal', exact: true })).toBeVisible();
@@ -629,14 +639,15 @@ test('action-first: the Terminal spawner opens the host picker, then a live term
 
 test('dismissing the host picker hands the keyboard back to the terminal', async ({ page }) => {
   await boot(page);
-  await page.getByRole('button', { name: '快速连接 web-1' }).click();
-  await expect(page.locator('.xterm-rows')).toContainText('myssh-ready');
-  await expect(page.locator('.xterm-helper-textarea')).toBeFocused();
-
-  await page.getByRole('button', { name: 'SFTP', exact: true }).click();
+  await page.getByRole('button', { name: 'Terminal', exact: true }).click();
+  await page.getByRole('button', { name: '选择主机并创建会话', exact: true }).click();
   await expect(page.getByRole('dialog', { name: 'Pick a host' })).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
+  await page.getByRole('button', { name: '快速连接 web-1' }).click();
+  await expect(page.locator('.xterm-rows')).toContainText('myssh-ready');
   await expect(page.locator('.xterm-helper-textarea')).toBeFocused();
 
   // Clicking the tab that is already active takes the keyboard to it as well.

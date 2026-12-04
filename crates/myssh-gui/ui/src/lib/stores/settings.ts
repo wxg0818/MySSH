@@ -103,3 +103,171 @@ export function driveMetricsRefresh(
     if (timer !== undefined) clearInterval_(timer);
   };
 }
+
+// The pane-split count limit (pane-size review, 2026-12-02 follow-up): how many
+// times one tab group may be split, in total, regardless of direction or which
+// pane the split started from. Panes form a binary tree (paneLayout.logic.ts), so
+// a group with N leaves has had exactly N-1 splits — there is no separate counter
+// to maintain; `canSplitLeaf` compares `totalLeaves - 1` against this directly.
+// Persisted the same way as `refreshInterval` above: tauri-plugin-store canonical,
+// localStorage mirror for first paint and non-Tauri environments (tests, vite
+// preview). A user who wants deeper splits raises this in Settings rather than
+// hitting a silent, unexplained wall — the earlier pixel-size backstop
+// (MIN_PANE_WIDTH_PX/MIN_PANE_HEIGHT_PX in paneLayout.logic.ts) stays in place
+// underneath this as a sanity floor, since even a group within this count can
+// still be too small to use on a genuinely small window.
+const SPLIT_LOCAL_KEY = 'myssh-max-splits';
+const SPLIT_STORE_KEY = 'maxSplits';
+
+/** The range the settings screen's wheel picker (2026-12-02 follow-up) scrolls
+ *  through — every integer, not a sparse list, since a swipe/scroll picker reads
+ *  through its values in sequence the way the old segmented buttons' discrete
+ *  [1,2,3,4,6] set didn't need to. 2 is the default — enough for a basic
+ *  side-by-side layout without inviting the runaway-subdivision case the
+ *  2026-12-02 screenshot showed (a column split repeatedly into slivers).
+ *  Narrowed to 1-5 (2026-12-02 follow-up #2, explicit user request) — no
+ *  longer mirroring `MAX_PANES` (paneLayout.logic.ts): that constant remains
+ *  a wholly separate, independent hard backstop (`canSplitLeaf`'s fallback
+ *  default parameter, used only where a caller hasn't threaded this setting
+ *  through), decoupled from whatever range this picker happens to expose. A
+ *  value above 5 can still reach here from a pre-existing `settings.json`
+ *  written before this change; `clampMaxSplits` folds it down to 5 rather
+ *  than erroring, same as any other out-of-range persisted value. */
+export const MAX_SPLITS_MIN = 1;
+export const MAX_SPLITS_MAX = 5;
+const SPLIT_DEFAULT = 2;
+
+/** Coerce any stored/typed value to a sane split count. */
+export function clampMaxSplits(value: unknown): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) && n >= MAX_SPLITS_MIN ? Math.min(MAX_SPLITS_MAX, Math.round(n)) : SPLIT_DEFAULT;
+}
+
+function mirroredMaxSplits(): number {
+  try {
+    const raw = readLocalPreference(SPLIT_LOCAL_KEY);
+    return raw == null ? SPLIT_DEFAULT : clampMaxSplits(raw);
+  } catch {
+    return SPLIT_DEFAULT;
+  }
+}
+
+function createMaxSplits() {
+  const initial = mirroredMaxSplits();
+  const { subscribe, set: setStore } = writable<number>(initial);
+  let interacted = false;
+
+  function apply(value: number, user: boolean): void {
+    const clamped = clampMaxSplits(value);
+    setStore(clamped);
+    try {
+      localStorage.setItem(SPLIT_LOCAL_KEY, String(clamped));
+    } catch {
+      // localStorage unavailable (hardened webview): the store copy is canonical.
+    }
+    if (user) {
+      interacted = true;
+      void (async () => {
+        try {
+          const { load } = await import('@tauri-apps/plugin-store');
+          const store = await load(STORE_FILE);
+          await store.set(SPLIT_STORE_KEY, clamped);
+          await store.save();
+        } catch {
+          // Not under Tauri (tests, vite preview): the localStorage mirror suffices.
+        }
+      })();
+    }
+  }
+
+  return {
+    subscribe,
+    set: (value: number) => apply(value, true),
+    /** Reconcile with the canonical tauri-plugin-store value once Tauri is reachable. */
+    async hydrate(): Promise<void> {
+      try {
+        const { load } = await import('@tauri-apps/plugin-store');
+        const store = await load(STORE_FILE);
+        const saved = await store.get<number>(SPLIT_STORE_KEY);
+        if (!interacted && typeof saved === 'number') apply(saved, false);
+      } catch {
+        // Store unreachable: keep the mirrored value.
+      }
+    }
+  };
+}
+
+export const maxSplits = createMaxSplits();
+
+// SFTP hidden files (2026-12-02, "默认就会显示隐藏文件 在系统设置增加开关 默认关闭"):
+// neither do_list_dir (remote, myssh-core/src/ssh/sftp.rs) nor list_local_dir
+// (local) filter dotfiles -- every entry the server/filesystem reports comes
+// straight through. That is unconditional today; this setting adds a display-only
+// toggle (filtered in SftpPane.svelte, not here or on the backend) so a user who
+// wants a cleaner listing can turn it off without the core losing the ability to
+// show everything when asked. Same tauri-plugin-store + localStorage mirror
+// pattern as confirmQuit (stores/quit.ts) -- a plain boolean, not a range like
+// maxSplits above, so it borrows confirmQuit's simpler shape rather than
+// maxSplits' clamping one.
+const HIDDEN_FILES_LOCAL_KEY = 'myssh-show-hidden-files';
+const HIDDEN_FILES_STORE_KEY = 'showHiddenFiles';
+
+function mirroredShowHiddenFiles(): boolean {
+  try {
+    // Default OFF, unlike confirmQuit's default-on `!== 'false'`: nothing stored
+    // yet means "never touched this toggle", and the explicit ask is for that
+    // case to read as hidden-files-off.
+    return readLocalPreference(HIDDEN_FILES_LOCAL_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function createShowHiddenFiles() {
+  const initial = mirroredShowHiddenFiles();
+  const { subscribe, set: setStore } = writable<boolean>(initial);
+  let current = initial;
+  let interacted = false;
+
+  function apply(on: boolean, user: boolean): void {
+    current = on;
+    setStore(on);
+    try {
+      localStorage.setItem(HIDDEN_FILES_LOCAL_KEY, String(on));
+    } catch {
+      // localStorage unavailable (hardened webview): the store copy is canonical.
+    }
+    if (user) {
+      interacted = true;
+      void (async () => {
+        try {
+          const { load } = await import('@tauri-apps/plugin-store');
+          const store = await load(STORE_FILE);
+          await store.set(HIDDEN_FILES_STORE_KEY, on);
+          await store.save();
+        } catch {
+          // Not under Tauri (tests, vite preview): the localStorage mirror suffices.
+        }
+      })();
+    }
+  }
+
+  return {
+    subscribe,
+    set: (on: boolean) => apply(on, true),
+    toggle: () => apply(!current, true),
+    /** Reconcile with the canonical tauri-plugin-store value once Tauri is reachable. */
+    async hydrate(): Promise<void> {
+      try {
+        const { load } = await import('@tauri-apps/plugin-store');
+        const store = await load(STORE_FILE);
+        const saved = await store.get<boolean>(HIDDEN_FILES_STORE_KEY);
+        if (!interacted && typeof saved === 'boolean') apply(saved, false);
+      } catch {
+        // Store unreachable: keep the mirrored value.
+      }
+    }
+  };
+}
+
+export const showHiddenFiles = createShowHiddenFiles();

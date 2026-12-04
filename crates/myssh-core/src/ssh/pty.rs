@@ -12,18 +12,20 @@
 //! application layer.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use russh::ChannelMsg;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::event::CoreEvent;
 use crate::ssh::client::Host;
 use crate::ssh::identity;
 use crate::ssh::password::{AskPassword, NoAnswer, Prompt};
 use crate::ssh::session::{
-    connect_for_shell, forwards_agent, passphrase_required, Passwords, SshConnection,
+    connect_for_shell, forwards_agent, passphrase_required, ConnectProgress, Passwords,
+    SshConnection,
 };
 
 /// Stable numeric identifier for a PTY session (mirrors [`crate::event::SessionId`]).
@@ -58,6 +60,12 @@ struct PtySession {
     parser: Arc<Mutex<vt100::Parser>>,
     /// Control channel to the session task (input / resize / close).
     ctrl_tx: mpsc::UnboundedSender<Ctrl>,
+    /// Cancellation signal for the connection phase, which is waiting on a
+    /// future that cannot also select the control channel.
+    cancel_tx: watch::Sender<bool>,
+    /// Starts the connection task after the GUI has installed its routing
+    /// entries. TUI callers start it immediately through [`PtyManager::open`].
+    start_tx: Option<oneshot::Sender<()>>,
 }
 
 /// Feeds bytes to the parser in 256-byte sub-chunks, releasing the lock between
@@ -278,6 +286,7 @@ async fn session_task(
     rows: u16,
     parser: Arc<Mutex<vt100::Parser>>,
     mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>,
+    mut cancel_rx: watch::Receiver<bool>,
     tx: mpsc::Sender<CoreEvent>,
     raw_output: Option<mpsc::Sender<(SessionId, Vec<u8>)>>,
 ) {
@@ -296,9 +305,36 @@ async fn session_task(
     };
     // Asked once: the connection that takes agent channels and the request that
     // invites them must agree, even if the agent comes or goes during the login.
+    let progress = ConnectProgress {
+        session_id: id,
+        tx: &tx,
+    };
+    progress.report(
+        crate::event::TerminalConnectStage::Connecting,
+        format!("正在连接 {}:{}", host.hostname, host.port),
+    );
     tracing::debug!(host = %host.name, "terminal connection started");
     let lends_agent = forwards_agent(&host);
-    let connected = connect_for_shell(&host, Passwords::Ask(&mut prompt), lends_agent).await;
+    let connected = {
+        let connecting = connect_for_shell(
+            &host,
+            Passwords::Ask(&mut prompt),
+            lends_agent,
+            Some(progress),
+        );
+        tokio::pin!(connecting);
+        tokio::select! {
+            result = &mut connecting => result,
+            _ = cancel_rx.changed() => {
+                progress.report(
+                    crate::event::TerminalConnectStage::Cancelled,
+                    String::from("用户取消了连接"),
+                );
+                let _ = tx.send(CoreEvent::PtyExited(id)).await;
+                return;
+            }
+        }
+    };
     // Keys typed past a password prompt must not reach the new shell (a
     // password entered twice would be echoed there). Without a prompt they are
     // the user's first command, and stay queued.
@@ -311,11 +347,44 @@ async fn session_task(
         let _ = tx.send(CoreEvent::PtyExited(id)).await;
         return;
     }
+    if *cancel_rx.borrow() {
+        progress.report(
+            crate::event::TerminalConnectStage::Cancelled,
+            String::from("用户取消了连接"),
+        );
+        let _ = tx.send(CoreEvent::PtyExited(id)).await;
+        return;
+    }
     let result = match connected {
         Ok(handle) => {
-            let shell = open_shell(&handle, lends_agent, cols, rows).await;
+            progress.report(
+                crate::event::TerminalConnectStage::OpeningChannel,
+                String::from("正在打开 SSH 会话通道"),
+            );
+            let shell = {
+                let opening = open_shell(&handle, lends_agent, cols, rows);
+                tokio::pin!(opening);
+                tokio::select! {
+                    result = &mut opening => result,
+                    _ = cancel_rx.changed() => {
+                        progress.report(
+                            crate::event::TerminalConnectStage::Cancelled,
+                            String::from("用户取消了连接"),
+                        );
+                        let _ = tx.send(CoreEvent::PtyExited(id)).await;
+                        return;
+                    }
+                }
+            };
             if shell.is_ok() {
-                tracing::debug!(host = %host.name, "terminal shell ready");
+                // `request_shell` returning Ok only means the server accepted the
+                // request — no byte of the remote shell (banner/MOTD/prompt) has
+                // necessarily arrived yet. Reporting `Ready` here used to race ahead
+                // of real output, so the GUI's connect overlay could disappear onto a
+                // still-blank terminal. The pump loop below reports `Ready` instead,
+                // once first output actually lands (or a short timeout elapses for a
+                // remote that stays silent until a command is typed).
+                tracing::debug!(host = %host.name, "terminal shell channel ready");
             }
             shell.map(|ch| (handle, ch))
         }
@@ -324,6 +393,7 @@ async fn session_task(
     let (_handle, mut channel) = match result {
         Ok(pair) => pair,
         Err(e) => {
+            progress.report(crate::event::TerminalConnectStage::Failed, e.to_string());
             // The tab goes first: the TUI reports a closed tab in the status bar,
             // and the reason has to be the message that stays there.
             let _ = tx.send(CoreEvent::PtyExited(id)).await;
@@ -340,6 +410,13 @@ async fn session_task(
 
     let mut auto_login = TerminalAutoLogin::new(&host);
     let mut first_output = true;
+    let mut ready_reported = false;
+    // Some remote shells (network appliances, `bash --norc`) print nothing until a
+    // command is typed. Don't leave the connect overlay the user is watching waiting
+    // on output that may never come unprompted — fall back to `Ready` after a short
+    // grace period even with no data yet.
+    let ready_timeout = tokio::time::sleep(Duration::from_millis(900));
+    tokio::pin!(ready_timeout);
 
     // Phase C: pump loop (official russh interactive idiom). `wait` is the only
     // &mut method, so a single owning task can select over it and the control
@@ -356,6 +433,13 @@ async fn session_task(
                             host = %host.name,
                             bytes = data.len(),
                             "terminal first output received"
+                        );
+                    }
+                    if !ready_reported {
+                        ready_reported = true;
+                        progress.report(
+                            crate::event::TerminalConnectStage::Ready,
+                            String::from("SSH 终端已就绪"),
                         );
                     }
                     feed_parser(&parser, &data);
@@ -379,6 +463,13 @@ async fn session_task(
                 Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
                 _ => {} // ExitStatus etc.: ignore, wait for Close.
             },
+            () = &mut ready_timeout, if !ready_reported => {
+                ready_reported = true;
+                progress.report(
+                    crate::event::TerminalConnectStage::Ready,
+                    String::from("SSH 终端已就绪"),
+                );
+            }
             cmd = ctrl_rx.recv() => match cmd {
                 Some(Ctrl::Input(bytes)) => {
                     let _ = channel.data(&bytes[..]).await;
@@ -591,27 +682,72 @@ impl PtyManager {
         rows: u16,
         tx: mpsc::Sender<CoreEvent>,
     ) -> Result<SessionId> {
+        let id = self.open_pending(host, cols, rows, tx)?;
+        self.start(id);
+        Ok(id)
+    }
+
+    /// Creates a session task that waits until the caller has installed any
+    /// external routing for the inner id. This is used by the GUI to make the
+    /// channel and public-id mapping visible before the first progress event
+    /// or output byte can be produced.
+    pub fn open_pending(
+        &mut self,
+        host: &Host,
+        cols: u16,
+        rows: u16,
+        tx: mpsc::Sender<CoreEvent>,
+    ) -> Result<SessionId> {
         let id = self.next_id;
         self.next_id += 1;
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 1000)));
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
-        tokio::spawn(session_task(
-            id,
-            host.clone(),
-            cols,
-            rows,
-            Arc::clone(&parser),
-            ctrl_rx,
-            tx,
-            self.raw_output.clone(),
-        ));
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (start_tx, start_rx) = oneshot::channel();
+        let raw_output = self.raw_output.clone();
+        let host_name = host.name.clone();
+        let task_host = host.clone();
+        let task_parser = Arc::clone(&parser);
+        tokio::spawn(async move {
+            tokio::select! {
+                started = start_rx => {
+                    if started.is_err() {
+                        return;
+                    }
+                    session_task(
+                        id,
+                        task_host,
+                        cols,
+                        rows,
+                        task_parser,
+                        ctrl_rx,
+                        cancel_rx,
+                        tx,
+                        raw_output,
+                    )
+                    .await;
+                }
+                _ = cancel_rx.changed() => {}
+            }
+        });
         self.sessions.push(PtySession {
             id,
             parser,
             ctrl_tx,
+            cancel_tx,
+            start_tx: Some(start_tx),
         });
-        tracing::info!("terminal session {} opened for host '{}'", id, host.name);
+        tracing::info!("terminal session {} opened for host '{}'", id, host_name);
         Ok(id)
+    }
+
+    /// Releases a pending session after its frontend routing has been installed.
+    pub fn start(&mut self, id: SessionId) {
+        if let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) {
+            if let Some(start_tx) = session.start_tx.take() {
+                let _ = start_tx.send(());
+            }
+        }
     }
 
     /// Sends raw bytes to the session identified by `id`. Unknown id is a no-op.
@@ -643,6 +779,7 @@ impl PtyManager {
     pub fn close(&mut self, id: SessionId) {
         if let Some(pos) = self.sessions.iter().position(|s| s.id == id) {
             let s = self.sessions.remove(pos);
+            let _ = s.cancel_tx.send(true);
             let _ = s.ctrl_tx.send(Ctrl::Close);
             tracing::info!("terminal session {} closed", id);
         }
@@ -651,6 +788,7 @@ impl PtyManager {
     /// Gracefully shuts down all sessions.
     pub fn shutdown(self) {
         for s in self.sessions {
+            let _ = s.cancel_tx.send(true);
             let _ = s.ctrl_tx.send(Ctrl::Close);
         }
         // Dropping each ctrl_tx also ends its task as a backstop.

@@ -2,6 +2,7 @@ import { readLocalPreference } from '$lib/stores/localPreferences';
 import { get, writable } from 'svelte/store';
 import type { CloseRequestedEvent, Window } from '@tauri-apps/api/window';
 import type { TunnelStatusDto } from '$lib/bindings';
+import { language, type Language } from './language';
 import { sessions, type Session } from './sessions';
 import { sftp, type SftpSession } from './sftp';
 import { tunnels } from './tunnels';
@@ -106,8 +107,40 @@ export function countLiveWork(
   };
 }
 
-/** "2 terminals, 1 transfer and 1 tunnel"; empty when nothing is live. */
-export function describeLiveWork(work: LiveWork): string {
+/** "2 terminals, 1 transfer and 1 tunnel"; empty when nothing is live.
+ *  `lang` is optional, not defaulted to a hardcoded 'en' (2026-12-02 correction
+ *  — the first pass's `= 'en'` default was wrong: a caller that omits the
+ *  argument should follow the live `$language` setting, not silently always
+ *  get English). Omitted, this reads `get(language)` itself — the single
+ *  production call site, `askToQuit` below, now relies on exactly that rather
+ *  than passing it explicitly. quit.test.ts's existing calls (none pass a
+ *  second argument) keep working: in that non-Svelte test environment
+ *  `language`'s own store still resolves (via `systemLanguage()`'s
+ *  `navigator.language` check, defaulting non-zh locales to 'en'), so those
+ *  assertions, all written against English nouns, are unaffected. */
+export function describeLiveWork(work: LiveWork, lang?: Language): string {
+  const effectiveLang = lang ?? get(language);
+  const NOUNS =
+    effectiveLang === 'zh-CN'
+      ? { terminal: '终端', transfer: '传输', tunnel: '隧道', snippetRun: '脚本任务' }
+      : null;
+  if (NOUNS) {
+    // No singular/plural distinction in Chinese, and "、" is the natural list
+    // separator (not a comma) — "和" only before the last item, same position
+    // the English branch's "and" takes.
+    const parts = (
+      [
+        [work.terminals, NOUNS.terminal],
+        [work.transfers, NOUNS.transfer],
+        [work.tunnels, NOUNS.tunnel],
+        [work.snippetRuns, NOUNS.snippetRun]
+      ] as const
+    )
+      .filter(([n]) => n > 0)
+      .map(([n, noun]) => `${n} 个${noun}`);
+    if (parts.length < 2) return parts.join('');
+    return `${parts.slice(0, -1).join('、')}和${parts.at(-1)}`;
+  }
   const parts = (
     [
       [work.terminals, 'terminal'],
@@ -130,9 +163,9 @@ export const quitPrompt = writable<string | null>(null);
 function askToQuit(): boolean {
   if (get(quitPrompt) !== null) return true;
   if (!get(confirmQuit)) return false;
-  const summary = describeLiveWork(
-    countLiveWork(get(sessions), get(sftp), get(tunnels), get(snippetRun))
-  );
+  // `describeLiveWork` now reads `$language` itself when `lang` is omitted,
+  // so this no longer needs to pass it explicitly (2026-12-02 correction).
+  const summary = describeLiveWork(countLiveWork(get(sessions), get(sftp), get(tunnels), get(snippetRun)));
   if (!summary) return false;
   quitPrompt.set(summary);
   return true;

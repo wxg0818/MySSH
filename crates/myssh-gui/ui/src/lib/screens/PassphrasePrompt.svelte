@@ -1,13 +1,39 @@
 <script lang="ts">
   // Asks for the passphrase of an encrypted identity file (tech-gui.md §4.2). The
   // backend keeps it in memory only; here it is dropped as soon as it is sent.
+  //
+  // Localized (2026-12-02 follow-up — same sweep as QuitConfirm.svelte/
+  // PasswordPrompt.svelte, the reported bug): this dialog pops up unbidden too.
   import Modal from '$lib/components/Modal.svelte';
   import { Button, Icon } from '$lib/theme';
   import { passphrasePrompt, settlePassphrase } from '$lib/stores/passphrase';
   import { maskText } from '$lib/stores/streamer';
+  import { language } from '$lib/stores/language';
   import { unlockIdentity } from '$lib/ipc/commands';
 
   const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+  const COPY = {
+    en: {
+      title: 'Unlock SSH key',
+      titleFor: (host: string) => `Unlock SSH key — ${host}`,
+      passphrase: 'Passphrase',
+      kept: 'Kept in memory until you quit MySSH, never written to disk. A terminal or file session that stopped on this key has to be opened again.',
+      cancel: 'Cancel',
+      unlocking: 'Unlocking…',
+      unlock: 'Unlock'
+    },
+    zh: {
+      title: '解锁 SSH 密钥',
+      titleFor: (host: string) => `解锁 SSH 密钥 — ${host}`,
+      passphrase: '密钥密码',
+      kept: '密钥密码仅保存在内存中，退出 MySSH 后即清除，不会写入磁盘。因此密钥而停止的终端或文件会话需要重新打开。',
+      cancel: '取消',
+      unlocking: '解锁中…',
+      unlock: '解锁'
+    }
+  } as const;
+  const copy = $derived($language === 'zh-CN' ? COPY.zh : COPY.en);
 
   let passphrase = $state('');
   let submitting = $state(false);
@@ -73,7 +99,7 @@
 
 {#if $passphrasePrompt}
   {@const prompt = $passphrasePrompt}
-  <Modal label="Unlock SSH key" onClose={cancel}>
+  <Modal label={copy.title} onClose={cancel}>
     <form
       bind:this={form}
       class="space-y-4 px-5 py-4"
@@ -85,12 +111,12 @@
       <div class="space-y-1">
         <div class="flex items-center gap-2.5">
           <Icon name="key" size={16} />
-          <h2 class="min-w-0 truncate text-sm font-semibold">Unlock SSH key — {prompt.hostName}</h2>
+          <h2 class="min-w-0 truncate text-sm font-semibold">{copy.titleFor(prompt.hostName)}</h2>
         </div>
         <p class="break-all font-mono text-xs text-muted">{prompt.keyPath}</p>
       </div>
       <label class="block space-y-1 text-xs font-medium text-muted">
-        <span>Passphrase</span>
+        <span>{copy.passphrase}</span>
         <input
           type="password"
           bind:this={input}
@@ -100,16 +126,15 @@
         />
       </label>
       <p class="text-xs text-faint">
-        Kept in memory until you quit MySSH, never written to disk. A terminal or file
-        session that stopped on this key has to be opened again.
+        {copy.kept}
       </p>
       {#if error}
         <p class="text-xs text-status-crit">{$maskText(error)}</p>
       {/if}
       <div class="flex justify-end gap-2">
-        <Button variant="ghost" type="button" onclick={cancel}>Cancel</Button>
+        <Button variant="ghost" type="button" onclick={cancel}>{copy.cancel}</Button>
         <Button variant="primary" type="submit" disabled={submitting || !passphrase}>
-          {submitting ? 'Unlocking…' : 'Unlock'}
+          {submitting ? copy.unlocking : copy.unlock}
         </Button>
       </div>
     </form>

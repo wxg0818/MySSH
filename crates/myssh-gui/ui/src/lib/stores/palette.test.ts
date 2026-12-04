@@ -22,7 +22,7 @@ function host(name: string, extra: Partial<HostDto> = {}): HostDto {
 }
 
 function session(id: number, hostName: string, kind: Session['kind'] = 'terminal'): Session {
-  return { id, kind, hostName, status: 'connecting' };
+  return { id, kind, hostName, status: 'connecting', connectLogs: [] };
 }
 
 describe('paletteItems — filter & sections', () => {

@@ -32,13 +32,34 @@ use anyhow::{anyhow, Context};
 use russh::client::{self, Handle};
 use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{cipher, compression, kex, mac, ChannelMsg};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time;
 
+use crate::event::{CoreEvent, SessionId, TerminalConnectStage};
 use crate::ssh::client::Host;
 use crate::ssh::identity::{self, IdentityError};
 use crate::ssh::known_hosts::{self, Verdict};
 use crate::ssh::password::{self, AskPassword, Method, NoAnswer, Prompt, Prompter};
+
+/// Optional progress reporting for one interactive terminal connection.
+///
+/// Background monitoring, SFTP and tunnels pass `None`, so their existing
+/// connection behavior remains unchanged.
+#[derive(Clone, Copy)]
+pub(crate) struct ConnectProgress<'a> {
+    pub session_id: SessionId,
+    pub tx: &'a mpsc::Sender<CoreEvent>,
+}
+
+impl ConnectProgress<'_> {
+    pub(crate) fn report(self, stage: TerminalConnectStage, message: impl Into<String>) {
+        let _ = self.tx.try_send(CoreEvent::PtyConnectProgress(
+            self.session_id,
+            stage,
+            message.into(),
+        ));
+    }
+}
 
 // ---------------------------------------------------------------------------
 // russh Handler implementation
@@ -786,7 +807,7 @@ pub(crate) async fn connect_and_auth(
     host: &Host,
     passwords: Passwords<'_>,
 ) -> anyhow::Result<SshConnection> {
-    connect_chain(host, passwords, false).await
+    connect_chain(host, passwords, false, None).await
 }
 
 /// [`connect_and_auth`] for an interactive shell, whose target lends the local
@@ -796,8 +817,9 @@ pub(crate) async fn connect_for_shell(
     host: &Host,
     passwords: Passwords<'_>,
     lends_agent: bool,
+    progress: Option<ConnectProgress<'_>>,
 ) -> anyhow::Result<SshConnection> {
-    connect_chain(host, passwords, lends_agent).await
+    connect_chain(host, passwords, lends_agent, progress).await
 }
 
 /// Whether a terminal to `host` lends the local agent. With no agent running there
@@ -827,6 +849,7 @@ async fn connect_chain(
     host: &Host,
     mut passwords: Passwords<'_>,
     lends_agent: bool,
+    progress: Option<ConnectProgress<'_>>,
 ) -> anyhow::Result<SshConnection> {
     let chain = jump_chain(host).await?;
 
@@ -836,8 +859,8 @@ async fn connect_chain(
     for (i, hop) in chain.iter().enumerate() {
         let key = login_key(hop, &chain[..i]);
         let handle = match jumps.last() {
-            None => connect_direct(hop, &key, &mut passwords, false).await,
-            Some(via) => connect_tunnelled(via, hop, &key, &mut passwords, false).await,
+            None => connect_direct(hop, &key, &mut passwords, false, progress).await,
+            Some(via) => connect_tunnelled(via, hop, &key, &mut passwords, false, progress).await,
         }
         .map_err(|e| at_hop(e, format!("ProxyJump via '{}' failed", hop.name)))?;
         jumps.push(handle);
@@ -845,10 +868,12 @@ async fn connect_chain(
 
     let key = login_key(host, &chain);
     let handle = match (jumps.last(), chain.last()) {
-        (Some(via), Some(last)) => connect_tunnelled(via, host, &key, &mut passwords, lends_agent)
-            .await
-            .map_err(|e| at_hop(e, format!("connecting via '{}' failed", last.name)))?,
-        _ => connect_direct(host, &key, &mut passwords, lends_agent).await?,
+        (Some(via), Some(last)) => {
+            connect_tunnelled(via, host, &key, &mut passwords, lends_agent, progress)
+                .await
+                .map_err(|e| at_hop(e, format!("connecting via '{}' failed", last.name)))?
+        }
+        _ => connect_direct(host, &key, &mut passwords, lends_agent, progress).await?,
     };
 
     Ok(SshConnection {
@@ -1016,9 +1041,16 @@ async fn connect_direct(
     key: &str,
     passwords: &mut Passwords<'_>,
     lends_agent: bool,
+    progress: Option<ConnectProgress<'_>>,
 ) -> anyhow::Result<Handle<KnownHostsHandler>> {
+    if let Some(progress) = progress {
+        progress.report(
+            TerminalConnectStage::Connecting,
+            format!("正在连接 {}:{}", host.hostname, host.port),
+        );
+    }
     let dial = || dial_direct(host, lends_agent);
-    finish_auth(dial().await?, host, key, dial, passwords).await
+    finish_auth(dial().await?, host, key, dial, passwords, progress).await
 }
 
 /// Reaches `host` through the already-connected bastion `via`: a `direct-tcpip`
@@ -1050,9 +1082,16 @@ async fn connect_tunnelled(
     key: &str,
     passwords: &mut Passwords<'_>,
     lends_agent: bool,
+    progress: Option<ConnectProgress<'_>>,
 ) -> anyhow::Result<Handle<KnownHostsHandler>> {
+    if let Some(progress) = progress {
+        progress.report(
+            TerminalConnectStage::Connecting,
+            format!("通过跳板连接 {}:{}", host.hostname, host.port),
+        );
+    }
     let dial = || dial_tunnelled(via, host, lends_agent);
-    finish_auth(dial().await?, host, key, dial, passwords).await
+    finish_auth(dial().await?, host, key, dial, passwords, progress).await
 }
 
 /// A connection that has shaken hands and passed the host-key check, not yet
@@ -1262,6 +1301,7 @@ async fn finish_auth<F, Fut>(
     key: &str,
     dial: F,
     passwords: &mut Passwords<'_>,
+    progress: Option<ConnectProgress<'_>>,
 ) -> anyhow::Result<Handle<KnownHostsHandler>>
 where
     F: Fn() -> Fut,
@@ -1270,6 +1310,12 @@ where
     let Dialed { handle, link, .. } = first;
     let asking = matches!(passwords, Passwords::Ask(_));
     let mut handle = handle;
+    if let Some(progress) = progress {
+        progress.report(
+            TerminalConnectStage::Authenticating,
+            format!("开始验证用户 {}", host.user),
+        );
+    }
     let auth_methods = match probe_auth_methods(&mut handle, host, &link.no_method).await? {
         AuthProbe::Accepted => return Ok(handle),
         AuthProbe::Methods(methods) => methods,
@@ -1295,7 +1341,15 @@ where
     )
     .await?;
     let encrypted_key = match keys {
-        KeyAuth::Accepted => return Ok(handle),
+        KeyAuth::Accepted => {
+            if let Some(progress) = progress {
+                progress.report(
+                    TerminalConnectStage::Authenticating,
+                    String::from("密钥认证成功"),
+                );
+            }
+            return Ok(handle);
+        }
         KeyAuth::Rejected { encrypted_key } => encrypted_key,
     };
     let mut first = Dialed {
@@ -1336,6 +1390,12 @@ where
     );
     let mut refused = Vec::new();
     let mut spare = None;
+    if let Some(progress) = progress {
+        progress.report(
+            TerminalConnectStage::Authenticating,
+            String::from("密钥认证未通过，尝试密码认证"),
+        );
+    }
     if auth_methods.password || auth_methods.keyboard_interactive {
         for (password, was_typed) in typed
             .map(|p| (p, true))
@@ -1365,12 +1425,24 @@ where
             .await
             {
                 Offer::Here => {
+                    if let Some(progress) = progress {
+                        progress.report(
+                            TerminalConnectStage::Authenticating,
+                            String::from("密码认证成功"),
+                        );
+                    }
                     if !was_typed {
                         password::remember(key, &password);
                     }
                     return Ok(password_login(host, first.handle, source));
                 }
                 Offer::There(handle) => {
+                    if let Some(progress) = progress {
+                        progress.report(
+                            TerminalConnectStage::Authenticating,
+                            String::from("密码认证成功"),
+                        );
+                    }
                     if !was_typed {
                         password::remember(key, &password);
                     }
@@ -1398,6 +1470,12 @@ where
 
     if auth_methods.password || auth_methods.keyboard_interactive {
         if let Passwords::Ask(ask) = passwords {
+            if let Some(progress) = progress {
+                progress.report(
+                    TerminalConnectStage::Authenticating,
+                    String::from("等待输入登录密码"),
+                );
+            }
             let asked = ask_password(
                 &mut **ask,
                 &mut first,

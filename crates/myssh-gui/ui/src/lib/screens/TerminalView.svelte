@@ -15,13 +15,19 @@
   import { xtermTheme } from '$lib/theme/terminalTheme';
   import { sessions, type Session } from '$lib/stores/sessions';
   import { hosts } from '$lib/stores/hosts';
-  import { closeSession } from '$lib/stores/navigation';
-  import { terminalDidExit } from '$lib/ipc/router';
+  import { closeSession, reconnectSession } from '$lib/stores/navigation';
+  import {
+    terminalConnectProgressDidMap,
+    terminalDidExit,
+    terminalExitError
+  } from '$lib/ipc/router';
   import { lastError } from '$lib/stores/notifications';
   import { dialogs } from '$lib/stores/dialogs';
   import { palette } from '$lib/stores/palette';
   import { isStreamerChord } from '$lib/stores/ui';
   import { activeEntity } from '$lib/stores/activeEntity';
+  import { maskText } from '$lib/stores/streamer';
+  import { Icon } from '$lib/theme';
   import {
     terminalOpen,
     terminalWrite,
@@ -51,16 +57,162 @@
   let {
     session,
     active,
+    focused = active,
     sidePanelOpen = false,
     sidePanelWidth = DEFAULT_PANEL_WIDTH
   }: {
     session: Session;
+    /** Rendered in a visible position — may be one of several panes visible at
+     *  once in a split group (doc §7, M3). */
     active: boolean;
+    /** The one pane (among possibly several visible ones) that owns keyboard
+     *  input right now. Defaults to `active` so a plain, never-split tab — the
+     *  overwhelming common case — behaves exactly as before: the only visible
+     *  pane is also the focused one. */
+    focused?: boolean;
     /** Reserve the right side for the paired SFTP directory panel. */
     sidePanelOpen?: boolean;
     /** Width percentage reserved for the paired SFTP directory panel. */
     sidePanelWidth?: number;
   } = $props();
+
+  const CONNECT_STAGES = [
+    { id: 'connecting', label: '建立连接' },
+    { id: 'authenticating', label: '身份验证' },
+    { id: 'openingChannel', label: '打开通道' },
+    { id: 'ready', label: '连接就绪' }
+  ] as const;
+
+  function connectStageIndex(stage: Session['connectStage']): number {
+    const index = CONNECT_STAGES.findIndex((item) => item.id === stage);
+    return index < 0 ? 0 : index;
+  }
+
+  // The backend reports stage transitions at wire speed: for a host with saved keys
+  // on a fast network, connecting → authenticating → openingChannel → ready can all
+  // land within a couple hundred milliseconds of each other. Rendering each stage the
+  // instant its event arrives makes the last two steps (opening the channel, ready)
+  // flash past faster than a human can read them — the overlay looks like it skips
+  // straight from "authenticating" to gone. `displayStageIndex` is what the dialog
+  // actually renders; it trails the real `session.connectStage` and advances at most
+  // one step every MIN_STAGE_VISIBLE_MS, so every stage gets its moment on screen even
+  // when the connection itself is effectively instant. This paces the *display* only —
+  // it never delays the real connection, input, or the first terminal byte.
+  const READY_INDEX = CONNECT_STAGES.length - 1;
+  const MIN_STAGE_VISIBLE_MS = 350;
+
+  let displayStageIndex = $state(0);
+  let readyMinDwellElapsed = $state(false);
+  let stageAdvanceTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastStageChangeAt = Date.now();
+
+  function scheduleStageAdvance(): void {
+    if (stageAdvanceTimer) return;
+    const target = connectStageIndex(session.connectStage);
+    const elapsed = Date.now() - lastStageChangeAt;
+    const wait = Math.max(0, MIN_STAGE_VISIBLE_MS - elapsed);
+    if (displayStageIndex < target) {
+      stageAdvanceTimer = setTimeout(() => {
+        stageAdvanceTimer = undefined;
+        displayStageIndex = Math.min(displayStageIndex + 1, READY_INDEX);
+        lastStageChangeAt = Date.now();
+        scheduleStageAdvance();
+      }, wait);
+    } else if (displayStageIndex === READY_INDEX && !readyMinDwellElapsed) {
+      // Give the final "ready" checkmark its own minimum dwell too, so it is never
+      // the step that gets cut short right before the overlay disappears.
+      stageAdvanceTimer = setTimeout(() => {
+        stageAdvanceTimer = undefined;
+        readyMinDwellElapsed = true;
+      }, wait);
+    }
+  }
+
+  // The backend's `ready` stage only means the remote accepted the shell request —
+  // not that any byte has arrived yet (banner/MOTD/prompt still take a beat over the
+  // network). Hiding the connect overlay the instant `ready` lands can expose a blank
+  // terminal for a few hundred ms. Gate the overlay on having actually seen output too,
+  // with a short grace timeout so a remote that is legitimately silent until the first
+  // keystroke doesn't wedge the overlay open forever.
+  let receivedOutput = $state(false);
+  let overlayGraceElapsed = $state(false);
+  let overlayGraceTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function armOverlayGrace(): void {
+    if (overlayGraceTimer || receivedOutput) return;
+    overlayGraceTimer = setTimeout(() => {
+      overlayGraceTimer = undefined;
+      overlayGraceElapsed = true;
+    }, 900);
+  }
+
+  function markOutputReceived(): void {
+    if (receivedOutput) return;
+    receivedOutput = true;
+    if (overlayGraceTimer) {
+      clearTimeout(overlayGraceTimer);
+      overlayGraceTimer = undefined;
+    }
+  }
+
+  // Arm the grace timeout the moment the backend reports `ready`, whichever tab this
+  // is — including one currently hidden behind another active tab.
+  $effect(() => {
+    void session.connectStage;
+    if (session.connectStage === 'ready') armOverlayGrace();
+    scheduleStageAdvance();
+  });
+
+  // Plan-1 two-state separation (方案一，2026-12-04): whether the REAL terminal
+  // underneath the connect overlay may actually be seen/used, as opposed to
+  // merely being covered by the overlay's z-index. Mirrors the overlay's own
+  // hide condition exactly (the overlay shows <=> this is false), but is also
+  // applied directly to the terminal host itself (opacity + pointer-events, see
+  // markup below) so there is a real, CSS-level guarantee that no
+  // connecting/authenticating/openingChannel content (banner, password-prompt
+  // echo, partial shell output) is ever visible before the backend has actually
+  // reported Ready — not just "usually covered by an opaque card". Keyboard
+  // focus/input still reaches the hidden terminal while this is false (opacity,
+  // unlike visibility/display, does not block focus or events), which is
+  // required for the existing inline password/passphrase prompt (pty.rs's
+  // `InlinePrompt`) to keep working exactly as before.
+  const terminalExposed = $derived(
+    !(session.status === 'connecting' || session.status === 'connected') ||
+      (displayStageIndex >= READY_INDEX && readyMinDwellElapsed && (receivedOutput || overlayGraceElapsed))
+  );
+
+  // Mirror `terminalExposed` into the shared session store (2026-12-04 follow-up):
+  // +page.svelte's docked SFTP side panel has no access to this component's own
+  // internal pacing state (displayStageIndex, readyMinDwellElapsed, etc.), so it
+  // reads `session.terminalExposed` instead of reimplementing this logic. Written
+  // on every change, not just true->false, so a reconnect (fresh session, starts
+  // back at false) is reflected too.
+  //
+  // Guarded with a local `lastReportedExposed` (2026-12-04 regression fix): this
+  // effect reads `terminalExposed`, which reads `session.status` off the `session`
+  // prop — the very prop that a `sessions` store write replaces for this id
+  // (`{#each $sessions as s (s.id)}` in +page.svelte passes the new object down
+  // as a changed prop). Calling the store setter on every run, even when the
+  // value hadn't actually changed, fed a reference back in that looked like a
+  // genuine prop change and re-triggered this same effect — forever, pegging the
+  // thread so hard that real backend connect-progress events and button clicks
+  // never got a turn to run. The store setter itself now also no-ops on an
+  // unchanged value (belt-and-suspenders), but this local check means the
+  // store function isn't even called repeatedly in the first place.
+  let lastReportedExposed: boolean | undefined;
+  $effect(() => {
+    if (lastReportedExposed === terminalExposed) return;
+    lastReportedExposed = terminalExposed;
+    sessions.setTerminalExposed(session.id, terminalExposed);
+  });
+
+  function cancelConnection(): void {
+    closeSession(session.id);
+  }
+
+  function retryConnection(): void {
+    reconnectSession(session.id, 'terminal', session.hostName);
+  }
 
   // The Nerd Font families come after the generic `monospace`, not merely after the
   // named system ones: the named list is macOS/Windows-only, so on a Linux desktop a
@@ -125,7 +277,7 @@
     if (
       !historyKey ||
       !active ||
-      !ready ||
+      !frontendReady ||
       !keyboardFree() ||
       !shellPrompt ||
       lineState.sensitive ||
@@ -174,6 +326,7 @@
   }
 
   function observeOutput(bytes: Uint8Array): void {
+    markOutputReceived();
     const text = outputDecoder.decode(bytes, { stream: true });
     const plain = text.replace(ANSI_OSC, '').replace(ANSI_CSI, '').replace(/[\r\n]+/g, '\n');
     outputTail = `${outputTail}${plain}`.slice(-512);
@@ -283,6 +436,50 @@
     return get(dialogs).length === 0 && !get(palette).open;
   }
 
+  /** Clicking genuinely blank chrome around the terminal (2026-12-02, "点击空白处
+   *  后续会输入不上指令"): xterm mounts its own `.xterm` element inside `container`
+   *  and only THAT element's own mousedown handler re-focuses its hidden input
+   *  textarea. `container`'s surrounding padding (the inset wrapper right below
+   *  this comment's own markup, added so FitAddon doesn't slide the last row under
+   *  the status bar) and any pixel-rounding gap where `.xterm`'s own size doesn't
+   *  exactly fill `container` both sit OUTSIDE that element's DOM — a mousedown
+   *  there is on a plain, non-focusable `<div>`, which is enough for the browser's
+   *  default behavior to blur whatever was focused (the hidden textarea) and move
+   *  focus to `<body>`, with nothing in this component re-focusing it afterward.
+   *  Every following keystroke then has nowhere to land. This steps in for exactly
+   *  that gap, leaving an actual click inside `.xterm` to xterm's own handler.
+   *
+   *  2026-12-02 follow-up (the first pass of this fix did not actually work):
+   *  calling `term.focus()` alone is not enough. A mousedown's own DEFAULT
+   *  action -- the browser deciding where focus goes next, since the actual
+   *  click target is a plain unfocusable `<div>` -- runs AFTER every mousedown
+   *  listener has returned, including this one. So the explicit `term.focus()`
+   *  call above landed focus on the hidden textarea for an instant, and the
+   *  browser's own default action then immediately blurred it again (back to
+   *  `<body>`), silently undoing it. `e.preventDefault()` on the mousedown
+   *  event is what actually suppresses that default refocus-elsewhere
+   *  behavior, which is why it is now called first, before xterm's own
+   *  focus() -- the same prevent-then-focus order any focus-trap/dropdown
+   *  implementation needs for a mousedown outside its own focusable target.
+   *
+   *  2026-12-02 second follow-up (the mousedown+preventDefault pass still did
+   *  not reliably work): this app runs under WKWebView on macOS (Tauri's
+   *  engine here), and WebKit does not reliably honor `preventDefault()` on
+   *  `mousedown` to suppress its own default blur-the-focused-element
+   *  behavior the way Chrome/Firefox do -- several other WebKit-specific
+   *  workarounds already exist elsewhere in this codebase (WheelPicker.svelte's
+   *  `scrollLeft` instead of `scrollTo({behavior:'instant'})`; the
+   *  `-webkit-mask-image` prefixes). Moved off `mousedown` entirely: refocusing
+   *  on `click` instead runs AFTER the browser has already finished deciding
+   *  where focus goes for this interaction, so there is nothing left to race
+   *  or fail to suppress -- `term.focus()` here is simply the last word. No
+   *  `preventDefault()` needed for that same reason. */
+  function focusOnBlankPaneClick(e: MouseEvent): void {
+    if (e.target instanceof Element && e.target.closest('.xterm')) return;
+    if (!focused || !keyboardFree() || ended()) return;
+    term?.focus();
+  }
+
   /** The remote side ended the session: the tab stays for its last output, and the
    *  backend has nothing left to write or resize. Read from the store, which a late
    *  channel message can follow the exit into. */
@@ -295,9 +492,11 @@
   let fitAddon: FitAddon | undefined;
   let termId: number | undefined;
   let destroyed = false;
-  let connected = false;
-  let hasOutput = $state(false);
-  let ready = $state(false);
+  // Frontend xterm initialization complete — NOT the same thing as the backend's
+  // SSH `Ready` stage (session.connectStage === 'ready'). Renamed from the old
+  // `ready` (2026-12-04, 方案一) so the two can never be confused again; see
+  // `terminalExposed` below for the flag that actually gates on SSH readiness.
+  let frontendReady = $state(false);
   let themeUnsub: (() => void) | undefined;
   let resizeObserver: ResizeObserver | undefined;
   let fitScheduled = false;
@@ -369,12 +568,6 @@
         observeOutput(bytes);
         term.write(bytes, () => {
           if (destroyed) return;
-          if (!connected) {
-            connected = true;
-            hasOutput = true;
-            // A large first chunk travels asynchronously and can land after the exit.
-            if (!ended()) sessions.setStatus(session.id, 'connected');
-          }
           syncScrolled();
           scheduleSuggestionPosition();
         });
@@ -383,6 +576,7 @@
       // Fit before opening so the remote PTY starts at the visible size.
       safeFit();
       const id = await terminalOpen(session.hostName, term.cols || 80, term.rows || 24, channel);
+      terminalConnectProgressDidMap(id, session.id);
       if (destroyed) {
         void terminalClose(id).catch(() => {});
         return;
@@ -393,7 +587,14 @@
       // connect race): terminal-exited couldn't match the tab, so settle it now.
       const exited = terminalDidExit(id);
       if (exited === false) {
-        closeSession(session.id);
+        const exitError = terminalExitError(id);
+        if (exitError) {
+          sessions.setConnectProgress(session.id, 'failed', exitError);
+        } else if (get(sessions).find((s) => s.id === session.id)?.connectStage === 'failed') {
+          sessions.setStatus(session.id, 'failed');
+        } else {
+          closeSession(session.id);
+        }
         return;
       }
       if (exited) sessions.setStatus(session.id, 'closed');
@@ -502,19 +703,25 @@
       resizeObserver = new ResizeObserver(() => scheduleFit());
       resizeObserver.observe(container);
 
-      ready = true;
+      frontendReady = true;
       refreshSuggestions();
-      if (active && keyboardFree()) term.focus();
+      // Only the designated focused pane steals the DOM focus — several panes in
+      // a split group can be `active` (visible) at once, but only one is meant to
+      // receive keystrokes until the user clicks another (doc §7, M3).
+      if (focused && keyboardFree()) term.focus();
     })().catch((err) => {
       // `terminal_open` itself failed (e.g. the session could not be spawned): no
       // PtyExited follows, so mark the tab failed here instead of leaving it hung.
-      lastError.set(err instanceof Error ? err.message : String(err));
-      sessions.setStatus(session.id, 'failed');
+      const message = err instanceof Error ? err.message : String(err);
+      lastError.set(message);
+      sessions.setConnectProgress(session.id, 'failed', message);
     });
   });
 
   onDestroy(() => {
     destroyed = true;
+    if (stageAdvanceTimer) clearTimeout(stageAdvanceTimer);
+    if (overlayGraceTimer) clearTimeout(overlayGraceTimer);
     if (suggestionFrame) cancelAnimationFrame(suggestionFrame);
     suggestionDisposables.forEach((disposable) => disposable.dispose());
     suggestionDisposables = [];
@@ -528,16 +735,16 @@
     term = undefined;
   });
 
-  // Becoming visible: a hidden container measured 0, so refit and take focus. Also
-  // when a dialog or the palette closes, and when the active tab is clicked again,
-  // which moves focus to the tab without changing `active`. The keyboard check runs
-  // in the frame, since a dialog can open before it.
+  // Becoming visible: a hidden container measured 0, so refit (every visible pane
+  // needs this). Only the focused pane also takes keyboard focus — several panes
+  // can be visible at once in a split group (doc §7, M3), and must not fight over
+  // DOM focus whenever a dialog/palette/activeEntity dependency merely ticks.
   $effect(() => {
-    if (active && ready) {
+    if (active && frontendReady) {
       void [$dialogs, $palette, $activeEntity];
       requestAnimationFrame(() => {
         safeFit();
-        if (keyboardFree()) term?.focus();
+        if (focused && keyboardFree()) term?.focus();
         syncScrolled();
         refreshSuggestions();
       });
@@ -547,28 +754,182 @@
 
 <!-- bg-surface fills behind the macOS traffic lights (no seam). Text selection stays
      disabled app-wide (app.css); the terminal is the one selectable surface, handled
-     by xterm's own selection (not CSS). -->
+     by xterm's own selection (not CSS). `role="presentation"` matches
+     +page.svelte's own per-pane focus wrapper for its onpointerdown: marks this
+     click as chrome-level delegation, not a custom interactive widget needing
+     its own keyboard equivalent -- xterm's own focusable textarea remains the
+     real control the user interacts with. -->
 <div
   class="absolute inset-y-0 left-0 overflow-hidden bg-surface
     right-0 {active ? '' : 'hidden'}"
   style:right={sidePanelOpen && active ? `${sidePanelWidth}%` : '0%'}
+  onclick={focusOnBlankPaneClick}
+  role="presentation"
 >
+
   <!-- Inset via this wrapper, not the xterm host: padding on the element xterm mounts
        into makes FitAddon over-size, sliding the last row under the status bar. The top
        inset clears the macOS traffic-light strip; the bottom gap clears the footer. -->
   <div class="h-full w-full" style="padding: 0.75rem 0.5rem 1rem;">
     <div bind:this={terminalFrame} class="relative h-full w-full">
-      <div bind:this={container} class="h-full w-full" class:term-fade={scrolled}></div>
-      {#if active && !hasOutput && session.status === 'connecting'}
+      <!-- Plan-1 (方案一，2026-12-04): the host xterm mounts into stays opacity-gated
+           by `terminalExposed`, not merely "underneath" the connect overlay below —
+           opacity (not visibility/display) so the hidden terminal stays focusable and
+           keeps receiving keystrokes (needed for the inline password/passphrase
+           prompt) while being guaranteed invisible until SSH is actually Ready. -->
+      <div
+        bind:this={container}
+        class="h-full w-full transition-opacity duration-150"
+        class:term-fade={scrolled}
+        class:opacity-0={!terminalExposed}
+        class:pointer-events-none={!terminalExposed}
+      ></div>
+      <!-- `sessions.ts`'s setConnectProgress flips `status` to 'connected' in the very
+           same update that sets `connectStage` to 'ready' — the two are atomic. Gating
+           this overlay on `status === 'connecting'` alone meant it vanished the instant
+           the backend reported ready, before the paced `displayStageIndex` below ever
+           got a chance to catch up — the openingChannel/ready steps were never actually
+           rendered. Allow 'connected' through too, and let the paced/output gating be
+           what decides when the overlay is actually done. -->
+      {#if active && (session.status === 'connecting' || session.status === 'connected') && (displayStageIndex < READY_INDEX || !readyMinDwellElapsed || (!receivedOutput && !overlayGraceElapsed))}
+        <!-- Rendered off `displayStageIndex`, not the raw `session.connectStage`: the
+             paced display (see scheduleStageAdvance) is what must stay on screen long
+             enough to read, even though the real backend stage may already be ahead. -->
+        {@const currentStage = displayStageIndex}
         <div
           transition:fade={{ duration: 160 }}
-          class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-surface"
-          role="status"
-          aria-live="polite"
+          class="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-surface p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-label="SSH connection progress"
         >
-          <p class="rounded-full border border-default bg-surface-raised px-4 py-2 text-sm text-muted">
-            Connecting to {session.hostName}…
-          </p>
+          <div class="pointer-events-auto w-full max-w-2xl rounded-2xl border border-default bg-surface-raised p-5 shadow-soft">
+            <div class="flex items-start justify-between gap-4">
+              <div class="flex min-w-0 items-center gap-3">
+                <div class="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-connect-surface text-connect">
+                  <Icon name="terminal" size={18} />
+                </div>
+                <div class="min-w-0">
+                  <h2 class="truncate text-base font-semibold">SSH 连接中…</h2>
+                  <p class="mt-1 truncate font-mono text-xs text-muted">{session.hostName}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-muted transition hover:bg-surface-inset hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                aria-label="取消连接"
+                onclick={cancelConnection}
+              >
+                <Icon name="close" size={16} />
+              </button>
+            </div>
+
+            <!-- A flex "stepper" row, NOT a CSS grid with an absolutely-positioned
+                 connector span. The grid+calc() approach (see old comment, kept
+                 below for the record) computed out as correct on paper — center of
+                 one column to center of the next — but kept reading as invisible
+                 in the actual app regardless. Rather than keep chasing a possible
+                 cache/specificity ghost in that approach, this is the standard
+                 "stepper" construction every UI kit uses: each connector is its
+                 own flex child, a sibling of the circle+label block instead of a
+                 child positioned on top of it, so there is no percentage math and
+                 no ambiguity about which element's width a `calc()` is relative
+                 to. `mt-3` on the connector is simply "half of the circle's own
+                 height" (h-6 = 1.5rem, half = 0.75rem = mt-3), which lines its
+                 flat 0-height line up with the circle's vertical center given
+                 both are `items-start`-aligned flex siblings starting from the
+                 same top edge. -->
+            <div class="mt-6 flex items-start" aria-label="连接阶段">
+              {#each CONNECT_STAGES as stage, index}
+                {@const done = index < currentStage}
+                {@const activeStage = index === currentStage}
+                {#if index > 0}
+                  <!-- A segment is "done" (solid, colored) once the stage it LEADS
+                       INTO has itself started — i.e. once the stage to its left is
+                       done. Using `index - 1 < currentStage` (not `index <=
+                       currentStage`) means the segment lights up in lockstep with
+                       its left-hand circle's own checkmark, never a step ahead of it. -->
+                  <div
+                    class="mt-3 h-0.5 flex-1 rounded-full {index - 1 < currentStage ? 'bg-connect' : 'bg-surface-inset'}"
+                    aria-hidden="true"
+                  ></div>
+                {/if}
+                <div class="flex shrink-0 flex-col items-center gap-2 text-center text-[11px] {done || activeStage ? 'text-fg' : 'text-faint'}">
+                  <span
+                    class="grid h-6 w-6 shrink-0 place-items-center rounded-full border {done
+                      ? 'border-status-ok bg-status-ok/15 text-status-ok'
+                      : activeStage
+                        ? 'border-connect bg-connect-surface text-connect'
+                        : 'border-default bg-surface-raised text-faint'}"
+                  >
+                    {#if done}<Icon name="check" size={13} />{:else}{index + 1}{/if}
+                  </span>
+                  <span class="whitespace-nowrap">{stage.label}</span>
+                </div>
+              {/each}
+            </div>
+
+            <div
+              class="mt-5 h-44 overflow-y-auto rounded-xl border border-default bg-surface-inset p-3 font-mono text-xs leading-6"
+              role="log"
+              aria-live="polite"
+              aria-label="连接日志"
+            >
+              {#if session.connectLogs.length === 0}
+                <p class="text-muted">正在准备连接…</p>
+              {:else}
+                {#each session.connectLogs as line (line)}
+                  <p class="text-muted">{$maskText(line)}</p>
+                {/each}
+                <span class="inline-block h-3.5 w-1.5 animate-pulse bg-connect align-[-2px]" aria-hidden="true"></span>
+              {/if}
+            </div>
+
+            <div class="mt-4 flex items-center justify-between gap-3">
+              <p class="text-xs text-muted">
+                {$maskText(session.connectLogs.at(-1) ?? '正在等待 SSH 服务端响应…')}
+              </p>
+              <button
+                type="button"
+                class="shrink-0 rounded-lg bg-status-crit px-4 py-2 text-sm font-medium text-white transition hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                onclick={cancelConnection}
+              >
+                取消连接
+              </button>
+            </div>
+          </div>
+        </div>
+      {:else if active && session.status === 'failed' && session.connectError}
+        <div
+          transition:fade={{ duration: 160 }}
+          class="absolute inset-0 z-30 flex items-center justify-center bg-surface/95 p-6"
+          role="alert"
+        >
+          <div class="w-full max-w-xl rounded-2xl border border-status-crit/40 bg-surface-raised p-5 shadow-soft">
+            <div class="flex items-start gap-3">
+              <Icon name="close" size={20} />
+              <div class="min-w-0">
+                <h2 class="text-base font-semibold">SSH 连接失败</h2>
+                <p class="mt-2 break-words text-sm text-muted">{$maskText(session.connectError)}</p>
+              </div>
+            </div>
+            <div class="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                class="rounded-lg bg-connect-surface px-4 py-2 text-sm font-medium text-connect transition hover:bg-connect-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                onclick={retryConnection}
+              >
+                重试连接
+              </button>
+              <button
+                type="button"
+                class="rounded-lg border border-default px-4 py-2 text-sm text-fg transition hover:bg-surface-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                onclick={cancelConnection}
+              >
+                关闭
+              </button>
+            </div>
+          </div>
         </div>
       {/if}
       {#if active && suggestions.length > 0}

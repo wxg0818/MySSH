@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use myssh_core::event::{CoreEvent, SessionId};
+use myssh_core::event::{CoreEvent, SessionId, TerminalConnectStage};
 use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
 use tokio::sync::mpsc;
@@ -93,6 +93,20 @@ pub async fn forward_core_events(
             CoreEvent::PtyExited(inner_id) => {
                 let _ = exits.send(inner_id).await;
             }
+            CoreEvent::PtyConnectProgress(inner_id, stage, message) => {
+                if let Some(session_id) = app.state::<GuiState>().terminal_connect_progress(
+                    inner_id,
+                    stage,
+                    message.clone(),
+                ) {
+                    let _ = events::TerminalConnectProgress {
+                        session_id,
+                        stage: stage.into(),
+                        message,
+                    }
+                    .emit(&app);
+                }
+            }
             // Auto key-setup (§4.2): `start_key_setup` drives the core and reports these
             // on the shared engine channel; the host name identifies the run.
             event @ (CoreEvent::KeySetupProgress(..)
@@ -116,6 +130,19 @@ pub async fn forward_core_events(
             // is emitted directly by its command, SFTP results by the per-session
             // forwarder, and `PtyOutput` is superseded by the raw tap (§3.4/§3.6).
             _ => {}
+        }
+    }
+}
+
+impl From<TerminalConnectStage> for events::TerminalConnectStage {
+    fn from(stage: TerminalConnectStage) -> Self {
+        match stage {
+            TerminalConnectStage::Connecting => Self::Connecting,
+            TerminalConnectStage::Authenticating => Self::Authenticating,
+            TerminalConnectStage::OpeningChannel => Self::OpeningChannel,
+            TerminalConnectStage::Ready => Self::Ready,
+            TerminalConnectStage::Failed => Self::Failed,
+            TerminalConnectStage::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -199,9 +226,9 @@ trait TerminalSink {
     fn output(&mut self, inner: SessionId, bytes: Vec<u8>) -> bool;
     /// Drops an ended session's routing: its public id, or `None` when the user
     /// already closed the tab.
-    fn exited(&mut self, inner: SessionId) -> Option<SessionId>;
+    fn exited(&mut self, inner: SessionId) -> Option<(SessionId, Option<String>)>;
     /// Tells the frontend the tab's session ended.
-    fn announce(&mut self, session_id: SessionId, had_output: bool);
+    fn announce(&mut self, session_id: SessionId, had_output: bool, connect_error: Option<String>);
 }
 
 struct AppTerminals(AppHandle);
@@ -213,14 +240,15 @@ impl TerminalSink for AppTerminals {
             .send_terminal_output(inner, bytes)
     }
 
-    fn exited(&mut self, inner: SessionId) -> Option<SessionId> {
+    fn exited(&mut self, inner: SessionId) -> Option<(SessionId, Option<String>)> {
         self.0.state::<GuiState>().terminal_exited(inner)
     }
 
-    fn announce(&mut self, session_id: SessionId, had_output: bool) {
+    fn announce(&mut self, session_id: SessionId, had_output: bool, connect_error: Option<String>) {
         let _ = events::TerminalExited {
             session_id,
             had_output,
+            connect_error,
         }
         .emit(&self.0);
     }
@@ -287,8 +315,8 @@ impl<S: TerminalSink> TerminalRouter<S> {
         if had_output {
             self.sink.output(inner, END_LINE.to_vec());
         }
-        if let Some(public) = self.sink.exited(inner) {
-            self.sink.announce(public, had_output);
+        if let Some((public, connect_error)) = self.sink.exited(inner) {
+            self.sink.announce(public, had_output, connect_error);
         }
     }
 }
@@ -421,11 +449,16 @@ mod tests {
             open
         }
 
-        fn exited(&mut self, inner: SessionId) -> Option<SessionId> {
-            self.open.remove(&inner)
+        fn exited(&mut self, inner: SessionId) -> Option<(SessionId, Option<String>)> {
+            self.open.remove(&inner).map(|public| (public, None))
         }
 
-        fn announce(&mut self, session_id: SessionId, had_output: bool) {
+        fn announce(
+            &mut self,
+            session_id: SessionId,
+            had_output: bool,
+            _connect_error: Option<String>,
+        ) {
             self.log.push(Delivered::Exited(session_id, had_output));
         }
     }

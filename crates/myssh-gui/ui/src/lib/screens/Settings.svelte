@@ -9,7 +9,8 @@
   import { theme } from '$lib/stores/theme';
   import { language } from '$lib/stores/language';
   import { streamerMode } from '$lib/stores/streamer';
-  import { refreshInterval, REFRESH_OPTIONS } from '$lib/stores/settings';
+  import { refreshInterval, REFRESH_OPTIONS, maxSplits, MAX_SPLITS_MIN, MAX_SPLITS_MAX, showHiddenFiles } from '$lib/stores/settings';
+  import WheelPicker from '$lib/components/WheelPicker.svelte';
   import { traySupport, trayBehavior } from '$lib/stores/tray';
   import { confirmQuit } from '$lib/stores/quit';
   import { isMac } from '$lib/platform';
@@ -30,6 +31,14 @@
     | { kind: 'available'; version: string }
     | { kind: 'error'; message: string };
   let check = $state<CheckState>({ kind: 'idle' });
+  // Measured width of a single refresh-interval cell — specifically the
+  // currently-selected one — mirrored onto the max-splits wheel picker below.
+  // Narrowed from the *whole row's* width (2026-12-02 follow-up #3, explicit
+  // correction: "切下画框宽度是仪表盘间隔其中一个单元格的宽度" — the picker should
+  // match ONE cell, not the five-button row) to a hidden measuring element
+  // sized exactly like one of those buttons (see the template below) — see
+  // the template comment there for why it tracks the selected cell specifically.
+  let refreshCellWidth = $state(0);
 
   onMount(async () => {
     // Not awaited, so the update prefs never wait on it; a failed read leaves the row out.
@@ -99,6 +108,12 @@
       dashboard: 'Dashboard',
       refresh: 'Auto-refresh interval',
       refreshHint: 'How often the dashboard forces a metric refresh.',
+      splitting: 'Terminal panes',
+      maxSplits: 'Max splits per tab',
+      maxSplitsHint: 'Once a tab reaches this many splits — row or column combined — its split buttons disable automatically.',
+      fileBrowser: 'File browser',
+      showHiddenFiles: 'Show hidden files',
+      showHiddenFilesHint: 'Names starting with a dot (.bashrc, .ssh) in SFTP listings. Off by default.',
       window: 'Window',
       minimizeTray: 'Minimize to tray',
       waylandHint: 'Not on Wayland, which never tells an app its window was minimized.',
@@ -139,6 +154,12 @@
       dashboard: '仪表盘',
       refresh: '自动刷新间隔',
       refreshHint: '仪表盘强制刷新指标的时间间隔。',
+      splitting: '终端分屏',
+      maxSplits: '最多分屏次数',
+      maxSplitsHint: '同一个标签的分屏次数（横向、纵向合并计算）达到此上限后，分屏按钮会自动禁用。',
+      fileBrowser: '文件浏览',
+      showHiddenFiles: '显示隐藏文件',
+      showHiddenFilesHint: 'SFTP 文件列表中以点开头的文件（.bashrc、.ssh 等）。默认关闭。',
       window: '窗口',
       minimizeTray: '最小化到托盘',
       waylandHint: 'Wayland 无法通知应用窗口已最小化。',
@@ -262,7 +283,21 @@
           <p class="text-sm">{copy.refresh}</p>
           <p class="text-xs text-muted">{copy.refreshHint}</p>
         </div>
-        <div class="flex flex-wrap justify-end gap-1 rounded-xl bg-surface-inset p-1">
+        <div class="relative flex flex-wrap justify-end gap-1 rounded-xl bg-surface-inset p-1">
+          <!-- Invisible measuring node (2026-12-02 follow-up #3): absolutely
+               positioned so it never affects this row's own flex layout, but
+               renders with the exact same classes (padding, font, tabular-nums)
+               as one real button below, holding the *currently selected*
+               interval's own text — matching the single highlighted cell in the
+               user's reference screenshot, not the row as a whole. `bind:clientWidth`
+               stays live across reflows (window resize, a locale swap changing
+               "10s"/"10 秒"'s own width), so the max-splits wheel picker below
+               never drifts out of sync with whichever cell is selected here. -->
+          <span
+            bind:clientWidth={refreshCellWidth}
+            aria-hidden="true"
+            class="{seg} invisible absolute left-0 top-0 tabular-nums"
+          >{formatInterval($refreshInterval)}</span>
           {#each REFRESH_OPTIONS as secs (secs)}
             <button
               type="button"
@@ -275,6 +310,53 @@
           {/each}
         </div>
       </div>
+    </Surface>
+
+    <!-- Terminal panes: the split-count limit (pane-size review, 2026-12-02
+         follow-up). A scroll/swipe wheel (WheelPicker.svelte), not the segmented
+         buttons the refresh interval above uses — requested explicitly, since the
+         range this control spans (every integer 1-5) suits a picker users scroll
+         through rather than a row of discrete buttons, and its width now matches
+         ONE cell of the refresh-interval row above — specifically the selected
+         one (`refreshCellWidth`, 2026-12-02 follow-up #3, narrowed down from
+         matching the whole row in an earlier pass). `canSplit` (navigation.ts)
+         reads this store fresh on every call, so changing it here takes effect
+         immediately on the already-open toolbar. -->
+    <Surface class="p-5">
+      <h2 class="mb-3 text-sm font-semibold">{copy.splitting}</h2>
+      <div class="flex items-center justify-between gap-4">
+        <div>
+          <p class="text-sm">{copy.maxSplits}</p>
+          <p class="text-xs text-muted">{copy.maxSplitsHint}</p>
+        </div>
+        <!-- Renamed from `width` to `itemWidth` (2026-12-02 follow-up #9, the
+             switch back to a horizontal 3-column strip): `refreshCellWidth` is
+             still the measured width of ONE refresh-interval cell — now it sizes
+             one column of the strip, not the whole control. -->
+        <WheelPicker
+          value={$maxSplits}
+          min={MAX_SPLITS_MIN}
+          max={MAX_SPLITS_MAX}
+          onChange={(n) => maxSplits.set(n)}
+          itemWidth={refreshCellWidth || undefined}
+          label={copy.maxSplits}
+        />
+      </div>
+    </Surface>
+
+    <!-- File browser: SFTP display preferences only -- the underlying listing
+         (myssh-core's do_list_dir/list_local_dir) never filters dotfiles itself;
+         this toggle just decides whether SftpPane.svelte shows them (2026-12-02,
+         "默认就会显示隐藏文件 在系统设置增加开关 默认关闭"). -->
+    <Surface class="p-5">
+      <h2 class="mb-3 text-sm font-semibold">{copy.fileBrowser}</h2>
+      {@render traySwitch(
+        copy.showHiddenFiles,
+        copy.showHiddenFilesHint,
+        $showHiddenFiles,
+        true,
+        () => showHiddenFiles.toggle()
+      )}
     </Surface>
 
     <!-- Window: the tray keeps sessions and tunnels up with no window on screen. macOS

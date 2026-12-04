@@ -24,8 +24,10 @@ import {
   applyServicesDetected,
   applyServicesFailed,
   applySnippetResult,
+  applyTerminalConnectProgress,
   applyTerminalExited,
   applyTunnelStatusChanged,
+  terminalConnectProgressDidMap,
   terminalDidExit
 } from './router';
 
@@ -189,6 +191,33 @@ describe('ipc event router', () => {
     expect(list.find((s) => s.id === other.id)?.status).toBe('connected');
     sessions.close(tab.id);
     sessions.close(other.id);
+  });
+
+  it('buffers terminal progress until the backend id is mapped to its tab', () => {
+    const tab = sessions.spawn('terminal', 'web-1');
+    applyTerminalConnectProgress({
+      sessionId: 904,
+      stage: 'ready',
+      message: 'SSH terminal ready'
+    });
+    expect(get(sessions).find((s) => s.id === tab.id)?.status).toBe('connecting');
+
+    sessions.setTermId(tab.id, 904);
+    terminalConnectProgressDidMap(904, tab.id);
+    expect(get(sessions).find((s) => s.id === tab.id)?.status).toBe('connected');
+    sessions.close(tab.id);
+  });
+
+  it('keeps a failed tab with the connection reason carried by terminal-exited', () => {
+    const tab = sessions.spawn('terminal', 'web-1');
+    sessions.setTermId(tab.id, 905);
+
+    applyTerminalExited(905, false, 'SSH connection timed out (10 s)');
+
+    const failed = get(sessions).find((s) => s.id === tab.id);
+    expect(failed?.status).toBe('failed');
+    expect(failed?.connectError).toBe('SSH connection timed out (10 s)');
+    sessions.close(tab.id);
   });
 
   it('a terminal-exited that races ahead of terminalOpen reconciles on setTermId', () => {

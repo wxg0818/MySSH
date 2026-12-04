@@ -19,6 +19,17 @@ pub type HostId = String;
 pub type SessionId = u64;
 pub type TransferId = u64;
 
+/// The user-visible phases of an interactive terminal connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalConnectStage {
+    Connecting,
+    Authenticating,
+    OpeningChannel,
+    Ready,
+    Failed,
+    Cancelled,
+}
+
 /// A single process entry for the "top processes" panel.
 #[derive(Debug, Clone)]
 pub struct ProcessInfo {
@@ -125,6 +136,8 @@ pub enum CoreEvent {
     PtyOutput(SessionId),
     /// The PTY child process exited (reader thread reached EOF or I/O error).
     PtyExited(SessionId),
+    /// A terminal connection advanced to a new user-visible phase.
+    PtyConnectProgress(SessionId, TerminalConnectStage, String),
 
     // -----------------------------------------------------------------------
     // Smart Server Context — Discovery events

@@ -6,7 +6,7 @@
   import { theme } from '$lib/stores/theme';
   import { sidebarCollapsed } from '$lib/stores/ui';
   import { streamerMode } from '$lib/stores/streamer';
-  import { refreshInterval, driveMetricsRefresh } from '$lib/stores/settings';
+  import { refreshInterval, driveMetricsRefresh, maxSplits, showHiddenFiles } from '$lib/stores/settings';
   import { trayBehavior, driveTray } from '$lib/stores/tray';
   import { dashboardView } from '$lib/stores/dashboardView';
   import { language } from '$lib/stores/language';
@@ -25,6 +25,8 @@
     void sidebarCollapsed.hydrate();
     void streamerMode.hydrate();
     void refreshInterval.hydrate();
+    void maxSplits.hydrate();
+    void showHiddenFiles.hydrate();
     void trayBehavior.hydrate();
     void dashboardView.hydrate();
     void language.hydrate();
