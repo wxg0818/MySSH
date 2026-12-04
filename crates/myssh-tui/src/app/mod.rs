@@ -1003,6 +1003,10 @@ impl App {
                 }
             }
 
+            // The desktop GUI renders connection phases. The TUI keeps its
+            // existing inline prompt and terminal status flow.
+            CoreEvent::PtyConnectProgress(..) => {}
+
             CoreEvent::PtyExited(session_id) => {
                 // Remove the session from the manager.
                 if let Some(mgr) = &mut self.pty_manager {

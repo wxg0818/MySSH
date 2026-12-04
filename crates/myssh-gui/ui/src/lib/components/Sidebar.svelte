@@ -1,6 +1,7 @@
 <script lang="ts">
   // Left region (tech-gui.md §2): header (logo + collapse), the selector and terminal
-  // entry points, and the footer (palette + theme toggle, §5.1). The active
+  // entry points, and the footer (theme toggle, §5.1 — the command palette button
+  // was removed here 2026-12-02; ⌘K still opens it, see AppShell.svelte). The active
   // highlight is the brand's accent inversion, so exactly one filled row — a
   // selector or a session — is visible at any moment (the §2 invariant, made legible).
   import { get } from 'svelte/store';
@@ -10,7 +11,6 @@
   import { activeEntity } from '$lib/stores/activeEntity';
   import { sidebarCollapsed } from '$lib/stores/ui';
   import { sessions } from '$lib/stores/sessions';
-  import { palette } from '$lib/stores/palette';
   import { support } from '$lib/stores/support';
 
   function openTerminal(): void {
@@ -101,9 +101,6 @@
       ? 'flex flex-col items-center gap-1'
       : 'flex items-center gap-1'}"
   >
-    <Button variant="icon" title="Command palette (⌘K)" onclick={() => palette.open()}>
-      <Icon name="command" />
-    </Button>
     <ThemeToggle />
     <!-- Support/about overlay: free + open-source note and the two ways to help.
          Opens a modal, not a screen, so it holds no highlight and never becomes the

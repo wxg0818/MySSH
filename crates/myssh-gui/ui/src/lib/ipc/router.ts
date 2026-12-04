@@ -20,7 +20,8 @@ import type {
   SftpOpDone,
   SnippetResult,
   TransferProgressDto,
-  TunnelStatusChanged
+  TunnelStatusChanged,
+  TerminalConnectProgress
 } from '$lib/bindings';
 import { hosts } from '$lib/stores/hosts';
 import { statuses } from '$lib/stores/statuses';
@@ -102,12 +103,44 @@ export function applySnippetResult(payload: SnippetResult): void {
 // the tab has no termId yet: park the id and let the tab reconcile once it records
 // its backend id (`terminalDidExit`), rather than stranding a dead tab open.
 const exitedBeforeMapped = new Map<number, boolean>();
+const exitErrorsBeforeMapped = new Map<number, string>();
+const progressBeforeMapped = new Map<number, TerminalConnectProgress[]>();
 
-export function applyTerminalExited(sessionId: number, hadOutput: boolean): void {
+export function applyTerminalExited(
+  sessionId: number,
+  hadOutput: boolean,
+  connectError?: string | null
+): void {
   const target = get(sessions).find((s) => s.termId === sessionId);
-  if (!target) exitedBeforeMapped.set(sessionId, hadOutput);
+  if (!target) {
+    exitedBeforeMapped.set(sessionId, hadOutput);
+    if (connectError) exitErrorsBeforeMapped.set(sessionId, connectError);
+  }
   else if (hadOutput) sessions.setStatus(target.id, 'closed');
+  else if (connectError) sessions.setConnectProgress(target.id, 'failed', connectError);
+  else if (target.connectStage === 'failed') sessions.setStatus(target.id, 'failed');
   else closeSession(target.id);
+}
+
+export function applyTerminalConnectProgress(payload: TerminalConnectProgress): void {
+  const target = get(sessions).find((s) => s.termId === payload.sessionId);
+  if (!target) {
+    const pending = progressBeforeMapped.get(payload.sessionId) ?? [];
+    if (pending.length < 64) pending.push(payload);
+    progressBeforeMapped.set(payload.sessionId, pending);
+    return;
+  }
+  sessions.setConnectProgress(target.id, payload.stage, payload.message);
+}
+
+/** Applies progress that arrived while `terminal_open` was still resolving. */
+export function terminalConnectProgressDidMap(termId: number, sessionId: number): void {
+  const pending = progressBeforeMapped.get(termId);
+  progressBeforeMapped.delete(termId);
+  if (!pending) return;
+  for (const payload of pending) {
+    sessions.setConnectProgress(sessionId, payload.stage, payload.message);
+  }
 }
 
 /** Whether backend session `termId` exited before its tab recorded it (the fast-fail
@@ -117,6 +150,13 @@ export function terminalDidExit(termId: number): boolean | undefined {
   const hadOutput = exitedBeforeMapped.get(termId);
   exitedBeforeMapped.delete(termId);
   return hadOutput;
+}
+
+/** Consumes a failed-connect reason that arrived before `terminal_open` returned. */
+export function terminalExitError(termId: number): string | undefined {
+  const error = exitErrorsBeforeMapped.get(termId);
+  exitErrorsBeforeMapped.delete(termId);
+  return error;
 }
 
 // SFTP events (tech-gui.md §3.4/§4.3). Each carries the backend session id the sftp

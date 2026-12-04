@@ -14,10 +14,16 @@
 
   let {
     snippet,
+    preselectHost,
     onExecute,
     onCancel
   }: {
     snippet: SnippetDto;
+    /** Pre-check this host in addition to whatever the snippet's own scope would
+     *  already select — the pane toolbar's "快捷指令" launches a snippet already
+     *  scoped to the pane it was opened from (doc §6, M4); `Snippets.svelte`'s own
+     *  "Run" button omits this and keeps the scope-only behavior unchanged. */
+    preselectHost?: string;
     onExecute: (hostNames: string[], params: Record<string, string>) => void;
     onCancel: () => void;
   } = $props();
@@ -33,9 +39,12 @@
   // svelte-ignore state_referenced_locally
   let selected = $state<Set<string>>(
     new Set(
-      snippet.scope === 'host' && snippet.host && get(hosts).some((h) => h.name === snippet.host)
-        ? [snippet.host]
-        : []
+      [
+        snippet.scope === 'host' && snippet.host && get(hosts).some((h) => h.name === snippet.host)
+          ? snippet.host
+          : undefined,
+        preselectHost && get(hosts).some((h) => h.name === preselectHost) ? preselectHost : undefined
+      ].filter((name): name is string => name != null)
     )
   );
 

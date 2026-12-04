@@ -12,6 +12,8 @@
   import UploadDropZone from './UploadDropZone.svelte';
   import type { FileEntryDto } from '$lib/bindings';
   import { directoryErrorMessage, formatBytes, formatDate, type Pane, type PaneSide } from '$lib/stores/sftp';
+  import { showHiddenFiles } from '$lib/stores/settings';
+  import { fileIconName, fileIconColorClass } from './fileTypeIcon';
   import { maskText } from '$lib/stores/streamer';
 
   let {
@@ -101,6 +103,17 @@
   // The date column appears once this pane is wide enough to keep names readable. It
   // never wraps: under GDK_DPI_SCALE the rem it is sized in can shrink below its text.
   const modifiedCol = 'min-w-36 shrink-0 whitespace-nowrap text-right';
+
+  // Display-only hidden-files filter (2026-12-02, "默认就会显示隐藏文件 在系统设置增加
+  // 开关 默认关闭"): neither do_list_dir nor list_local_dir (myssh-core/src/ssh/sftp.rs)
+  // omit dotfiles, so every entry the server/filesystem reports arrives here
+  // regardless of the toggle -- filtering happens at render time, not the listing
+  // itself, so turning the toggle back on needs no re-fetch. `..` always survives the
+  // filter even though its own name starts with a dot, since it is navigation chrome,
+  // not a file the directory actually contains.
+  const visibleEntries = $derived(
+    $showHiddenFiles ? pane.entries : pane.entries.filter((e) => e.name === '..' || !e.name.startsWith('.'))
+  );
 </script>
 
 <section
@@ -201,9 +214,9 @@
   >
     {#if pane.loading && pane.entries.length === 0}
       <p class="px-2 py-6 text-center text-sm text-faint">Loading…</p>
-    {:else if pane.entries.length === 0 && !pane.error}
+    {:else if visibleEntries.length === 0 && !pane.error}
       <p class="px-2 py-6 text-center text-sm text-faint">Empty directory</p>
-    {:else if pane.entries.length > 0}
+    {:else if visibleEntries.length > 0}
       <div
         class="flex items-center gap-2 px-2 pb-1 pl-[2.125rem] text-[0.65rem] font-semibold uppercase
           tracking-[0.12em] text-faint"
@@ -214,7 +227,7 @@
         <span class="sftp-modified {modifiedCol}">Modified</span>
       </div>
       <ul class="space-y-0.5 transition-opacity {pane.loading ? 'opacity-50' : ''}">
-        {#each pane.entries as entry, i (i)}
+        {#each visibleEntries as entry, i (i)}
           {@const isParent = entry.name === '..'}
           {@const marked = pane.marked.has(entry.path)}
           {@const dropHere = dropActive && entry.isDir && dropDir === entry.path}
@@ -249,7 +262,18 @@
                 onContextMenu?.(entry, e);
               }}
             >
-              <Icon name={entry.isDir ? 'folder' : 'file'} size={15} />
+              <!-- Per-extension icon (2026-12-02, "方案B：逐类型专属图标") instead
+                   of the old flat folder/file ternary -- fileTypeIcon.ts picks
+                   the right glyph (.sh, .yaml, .json, etc.), 'file' for anything
+                   it doesn't recognize. Wrapped in a span so a recognized type's
+                   color class (2026-12-02 follow-up, "给新图标分配上颜色") can
+                   override the inherited muted/fg color Icon.svelte's own
+                   currentColor otherwise picks up from this button -- same
+                   wrap-in-colored-span pattern HostResources.svelte already uses
+                   for its own per-row icon tinting. -->
+              <span class="shrink-0 {fileIconColorClass(entry.name, entry.isDir)}">
+                <Icon name={fileIconName(entry.name, entry.isDir)} size={15} />
+              </span>
               <span class="min-w-0 flex-1 truncate {entry.isDir ? 'font-medium text-fg' : ''}">
                 {entry.name}
               </span>

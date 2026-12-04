@@ -153,6 +153,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
             events::TunnelStatusChanged,
             events::SnippetResult,
             events::TerminalExited,
+            events::TerminalConnectProgress,
             events::SftpConnected,
             events::SftpDirListed,
             events::SftpOpDone,

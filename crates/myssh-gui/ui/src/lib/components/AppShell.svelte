@@ -2,7 +2,12 @@
   // The three fixed regions (tech-gui.md §2): sidebar (left), content (one thing),
   // status bar (full-width bottom). Content is passed in; the chrome is fixed. The
   // sidebar column width follows the collapse store; collapse is manual only — the
-  // header button or ⌘B/Ctrl+B, never navigation.
+  // header button or ⌘B/Ctrl+B, never navigation. When `contentFullscreen` (the
+  // global "全屏" toggle, doc/split-pane-implementation.md §6, M4 — moved out of
+  // the pane toolbar 2026-12-02, see GlobalFullscreenToggle.svelte) is on,
+  // Sidebar/SessionBar/StatusBar all drop out so `children()` fills the window —
+  // nothing about the pane tree inside `children()` changes, so no component
+  // identity is at risk (the terminal's live session survives untouched).
   import type { Snippet } from 'svelte';
   import type { HostDto } from '$lib/bindings';
   import Sidebar from './Sidebar.svelte';
@@ -13,10 +18,17 @@
   import KeySetupProgress from '$lib/screens/KeySetupProgress.svelte';
   import PassphrasePrompt from '$lib/screens/PassphrasePrompt.svelte';
   import PasswordPrompt from '$lib/screens/PasswordPrompt.svelte';
+  import SnippetResults from '$lib/screens/SnippetResults.svelte';
   import UpdateBanner from './UpdateBanner.svelte';
   import { support } from '$lib/stores/support';
   import { get } from 'svelte/store';
-  import { sidebarCollapsed, isCollapseChord, isCloseTabChord, isStreamerChord } from '$lib/stores/ui';
+  import {
+    contentFullscreen,
+    isCollapseChord,
+    isCloseTabChord,
+    isStreamerChord,
+    sidebarCollapsed
+  } from '$lib/stores/ui';
   import { activeEntity } from '$lib/stores/activeEntity';
   import { palette } from '$lib/stores/palette';
   import { dialogs } from '$lib/stores/dialogs';
@@ -28,12 +40,25 @@
     children,
     summaryHosts,
     sidePanelOpen = false,
-    sidePanelWidth = 22
+    sidePanelWidth = 22,
+    splitSessionId = null
   }: {
     children: Snippet;
     summaryHosts: readonly HostDto[];
     sidePanelOpen?: boolean;
     sidePanelWidth?: number;
+    /** The focused pane's session id (2026-12-02 follow-up #13), threaded down
+     *  to GlobalFullscreenToggle's split button -- null on Dashboard/Snippets,
+     *  where that whole button group is hidden anyway. Now passed straight to
+     *  SessionBar (2026-12-02 full rewrite), which renders the action zone
+     *  (GlobalFullscreenToggle) itself as its own right column, rather than
+     *  AppShell mounting GlobalFullscreenToggle as an independent
+     *  `position: fixed` overlay.
+     *
+     *  2026-12-03 correction: SessionBar is no longer unmounted here when
+     *  `$contentFullscreen` is on -- see the `{#if !$contentFullscreen}`
+     *  removal below for why ("连接终端后 退出全屏按钮找不到了"). */
+    splitSessionId?: number | null;
   } = $props();
 
   function onKeydown(e: KeyboardEvent): void {
@@ -50,6 +75,12 @@
     } else if (isStreamerChord(e)) {
       e.preventDefault();
       streamerMode.toggle();
+    } else if (e.key === 'Escape' && get(contentFullscreen) && get(dialogs).length === 0 && !get(palette).open) {
+      // A plain, unmodified Escape exits "全屏" — but only when nothing more
+      // locally relevant (a dialog, the palette) would rather have it; those
+      // already run their own Escape handling, so this never races them.
+      e.preventDefault();
+      contentFullscreen.set(false);
     }
   }
 </script>
@@ -57,21 +88,35 @@
 <svelte:window onkeydown={onKeydown} />
 
 <div
-  class="relative grid h-screen grid-rows-[1fr_auto] overflow-hidden bg-bg text-fg transition-[grid-template-columns] duration-200 ease-out {$sidebarCollapsed
-    ? 'grid-cols-[var(--rail-w)_1fr]'
-    : 'grid-cols-[15rem_1fr]'}"
+  class="relative grid h-screen grid-rows-[1fr_auto] overflow-hidden bg-bg text-fg transition-[grid-template-columns] duration-200 ease-out {$contentFullscreen
+    ? 'grid-cols-[0px_1fr]'
+    : $sidebarCollapsed
+      ? 'grid-cols-[var(--rail-w)_1fr]'
+      : 'grid-cols-[15rem_1fr]'}"
 >
   <!-- Draggable strip under the macOS overlay traffic lights; zero-height elsewhere
        (--titlebar-h, app.css). Sits below the z-40/z-50 overlays so they stay usable. -->
   <div data-tauri-drag-region class="absolute inset-x-0 top-0 z-20 h-[var(--titlebar-h)]"></div>
-  <Sidebar />
+  {#if !$contentFullscreen}
+    <Sidebar />
+  {/if}
   <main class="col-start-2 row-start-1 flex min-h-0 min-w-0 flex-col overflow-hidden">
-    <SessionBar {sidePanelOpen} {sidePanelWidth} />
+    <!-- Always mounted now, even in zen mode (2026-12-03 fix, "连接终端后 退出全屏
+         按钮找不到了"): the exit-fullscreen button lives inside SessionBar's own
+         action zone since the 2026-12-02 two-column rewrite, no longer as an
+         independent `position: fixed` overlay AppShell mounted on its own --
+         unmounting SessionBar here whenever `$contentFullscreen` is true took
+         that button away with it, leaving only the Esc key to exit zen mode.
+         SessionBar itself now hides just its tab track in that case, keeping
+         its action zone (and this button) visible and reachable. -->
+    <SessionBar {sidePanelOpen} {sidePanelWidth} {splitSessionId} />
     <div class="min-h-0 flex-1 overflow-visible">
       {@render children()}
     </div>
   </main>
-  <StatusBar {summaryHosts} />
+  {#if !$contentFullscreen}
+    <StatusBar {summaryHosts} />
+  {/if}
   <CommandPalette />
   {#if $support}
     <SupportModal />
@@ -79,5 +124,6 @@
   <KeySetupProgress />
   <PassphrasePrompt />
   <PasswordPrompt />
+  <SnippetResults />
   <UpdateBanner />
 </div>

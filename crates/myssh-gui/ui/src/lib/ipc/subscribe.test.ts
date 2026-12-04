@@ -23,6 +23,7 @@ vi.mock('$lib/bindings', () => {
       servicesFailed: channel('servicesFailed'),
       tunnelStatusChanged: channel('tunnelStatusChanged'),
       snippetResult: channel('snippetResult'),
+      terminalConnectProgress: channel('terminalConnectProgress'),
       terminalExited: channel('terminalExited'),
       sftpConnected: channel('sftpConnected'),
       sftpDirListed: channel('sftpDirListed'),

@@ -76,6 +76,99 @@
   {:else if name === 'file'}
     <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
     <polyline points="14 3 14 9 20 9" />
+  {:else if name === 'fileShell'}
+    <!-- Same page silhouette as 'file' (2026-12-02, "逐类型专属图标"): every
+         file-type icon below keeps this exact outer shape and only swaps the
+         small inner glyph (placed in the body's safe zone, x 7-17 / y 11-19,
+         clear of the folded corner) so a listing still reads as "files" at a
+         glance, with the glyph as the quick visual cue for which kind. ">_"
+         prompt mark for a shell script. -->
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <polyline points="9 12.5 11.5 15 9 17.5" />
+    <line x1="13" y1="17.5" x2="15.5" y2="17.5" />
+  {:else if name === 'fileYaml'}
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <line x1="7.5" y1="12" x2="15.5" y2="12" />
+    <line x1="7.5" y1="14.5" x2="13" y2="14.5" />
+    <line x1="7.5" y1="17" x2="15.5" y2="17" />
+  {:else if name === 'fileJson'}
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <path d="M9.5 11.5c-1.1.3-.9 1.5-.9 2s-.2 1.7.9 2" />
+    <path d="M14.5 11.5c1.1.3.9 1.5.9 2s.2 1.7-.9 2" />
+  {:else if name === 'fileConfig'}
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <line x1="7.5" y1="12" x2="15.5" y2="12" />
+    <circle cx="11" cy="12" r="1" fill="currentColor" />
+    <line x1="7.5" y1="15.5" x2="15.5" y2="15.5" />
+    <circle cx="9.5" cy="15.5" r="1" fill="currentColor" />
+    <line x1="7.5" y1="19" x2="15.5" y2="19" />
+    <circle cx="13.5" cy="19" r="1" fill="currentColor" />
+  {:else if name === 'filePython'}
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <path d="M9 13.5a2 2 0 0 1 2-2h2a1 1 0 0 1 1 1v2" />
+    <path d="M15 16.5a2 2 0 0 1-2 2h-2a1 1 0 0 1-1-1v-2" />
+  {:else if name === 'fileJs'}
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <polyline points="9 12.5 7 15 9 17.5" />
+    <polyline points="15 12.5 17 15 15 17.5" />
+    <line x1="12.7" y1="11.5" x2="11.3" y2="18.5" />
+  {:else if name === 'fileMarkup'}
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <polyline points="9.5 12.5 7.5 15 9.5 17.5" />
+    <polyline points="14.5 12.5 16.5 15 14.5 17.5" />
+  {:else if name === 'fileCss'}
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <line x1="9.5" y1="11.5" x2="8.3" y2="18.5" />
+    <line x1="13.5" y1="11.5" x2="12.3" y2="18.5" />
+    <line x1="7.3" y1="14" x2="14.3" y2="14" />
+    <line x1="6.8" y1="16.5" x2="13.8" y2="16.5" />
+  {:else if name === 'fileMarkdown'}
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <polyline points="7.5 17.5 7.5 12 10 15.5 12.5 12 12.5 17.5" />
+  {:else if name === 'fileSql'}
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <line x1="7.5" y1="12.5" x2="15.5" y2="12.5" />
+    <line x1="7.5" y1="15" x2="15.5" y2="15" />
+    <line x1="7.5" y1="17.5" x2="15.5" y2="17.5" />
+    <line x1="10.5" y1="12.5" x2="10.5" y2="17.5" />
+  {:else if name === 'fileDockerfile'}
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <rect x="7.5" y="13" width="9" height="5" rx="1" />
+    <line x1="7.5" y1="15.5" x2="16.5" y2="15.5" />
+  {:else if name === 'fileArchive'}
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <line x1="11" y1="11" x2="11" y2="19" stroke-dasharray="2 2" />
+    <rect x="9.5" y="14" width="3" height="2" rx="0.5" fill="currentColor" />
+  {:else if name === 'fileImage'}
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <circle cx="9" cy="13.5" r="1.2" />
+    <path d="M7 18l3-3.5 2 2 2.5-3 2.5 4.5" />
+  {:else if name === 'fileLog'}
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <line x1="7.5" y1="12" x2="15.5" y2="12" />
+    <line x1="7.5" y1="14.5" x2="13" y2="14.5" />
+    <line x1="7.5" y1="17" x2="15.5" y2="17" />
+    <line x1="7.5" y1="19" x2="11" y2="19" />
+  {:else if name === 'fileCert'}
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <polyline points="14 3 14 9 20 9" />
+    <circle cx="9" cy="16.5" r="1.6" />
+    <path d="M10.3 15.3 15.5 10" />
+    <path d="M13.5 12l1.2 1.2" />
   {:else if name === 'upload'}
     <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
     <polyline points="8 8 12 4 16 8" />
@@ -154,5 +247,35 @@
   {:else if name === 'disk'}
     <rect x="3" y="5" width="18" height="14" rx="2" />
     <path d="M3 14h18M7 17h.01M10 17h.01" />
+  {:else if name === 'split'}
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <line x1="12" y1="4" x2="12" y2="20" />
+  {:else if name === 'closeTabsRight'}
+    <rect x="3" y="4" width="7" height="16" rx="1.5" />
+    <rect x="13" y="4" width="8" height="16" rx="1.5" opacity="0.4" />
+    <line x1="16" y1="9" x2="21" y2="15" />
+    <line x1="21" y1="9" x2="16" y2="15" />
+  {:else if name === 'closeTabsLeft'}
+    <rect x="3" y="4" width="8" height="16" rx="1.5" opacity="0.4" />
+    <rect x="14" y="4" width="7" height="16" rx="1.5" />
+    <line x1="7" y1="9" x2="12" y2="15" />
+    <line x1="12" y1="9" x2="7" y2="15" />
+  {:else if name === 'closeTabsOthers'}
+    <rect x="2" y="7" width="5" height="10" rx="1" opacity="0.4" />
+    <line x1="3" y1="9" x2="6" y2="15" />
+    <line x1="6" y1="9" x2="3" y2="15" />
+    <rect x="9.5" y="5" width="5" height="14" rx="1" />
+    <rect x="17" y="7" width="5" height="10" rx="1" opacity="0.4" />
+    <line x1="18" y1="9" x2="21" y2="15" />
+    <line x1="21" y1="9" x2="18" y2="15" />
+  {:else if name === 'closeTabsAll'}
+    <rect x="5" y="4" width="14" height="4.5" rx="1.3" opacity="0.4" />
+    <rect x="5" y="9.7" width="14" height="4.5" rx="1.3" opacity="0.65" />
+    <rect x="5" y="15.4" width="14" height="4.5" rx="1.3" />
+  {:else if name === 'fullscreen'}
+    <path d="M8 3H5a2 2 0 0 0-2 2v3" />
+    <path d="M16 3h3a2 2 0 0 1 2 2v3" />
+    <path d="M21 16v3a2 2 0 0 1-2 2h-3" />
+    <path d="M3 16v3a2 2 0 0 0 2 2h3" />
   {/if}
 </svg>

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
-use myssh_core::event::{CoreEvent, SessionId, TransferId};
+use myssh_core::event::{CoreEvent, SessionId, TerminalConnectStage, TransferId};
 use myssh_core::ssh::client::Host;
 use myssh_core::ssh::pool::PollManager;
 use myssh_core::ssh::pty::PtyManager;
@@ -95,6 +95,9 @@ pub struct GuiState {
     key_setup: Mutex<Option<String>>,
     /// Public id <-> inner handle mapping for all sessions.
     sessions: Mutex<SessionRegistry>,
+    /// Latest connection phase for each live PTY, retained long enough to attach
+    /// a failed-connect reason to a terminal-exited event.
+    terminal_progress: Mutex<HashMap<SessionId, (TerminalConnectStage, String)>>,
     /// Every host's port-forwarding tunnel. Unlike the pollers it is never rebuilt on
     /// reload — that would drop live tunnels on each save — only reconciled.
     tunnels: Mutex<TunnelManager>,
@@ -120,6 +123,7 @@ impl GuiState {
             update_check_started: AtomicBool::new(false),
             key_setup: Mutex::new(None),
             sessions: Mutex::new(SessionRegistry::default()),
+            terminal_progress: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(TunnelManager::new(engine_tx.clone())),
             tunnels_autostarted: AtomicBool::new(false),
             tunnel_statuses: Mutex::new(HashMap::new()),
@@ -315,9 +319,9 @@ impl GuiState {
     }
 
     /// Open a terminal for `host_name`, wiring its raw-output `channel`, and return
-    /// the public session id. The session task starts here but cannot emit output
-    /// until it connects, so registering the channel right after `open` beats the
-    /// first byte (§3.4). Locks are taken un-nested to stay deadlock-free.
+    /// the public session id. The PTY task is released only after both the output
+    /// channel and public-id mapping are visible, so the first progress event and
+    /// output byte have a route (§3.4). Locks are taken un-nested to stay deadlock-free.
     pub fn open_terminal(
         &self,
         host_name: &str,
@@ -337,17 +341,49 @@ impl GuiState {
             .pty
             .lock()
             .expect("pty lock poisoned")
-            .open(&host, cols, rows, self.engine_tx.clone())
+            .open_pending(&host, cols, rows, self.engine_tx.clone())
             .map_err(|e| e.to_string())?;
         self.term_channels
             .lock()
             .expect("term_channels lock poisoned")
             .insert(inner, channel);
-        Ok(self
+        let public = self
             .sessions
             .lock()
             .expect("sessions lock poisoned")
-            .register_terminal(inner))
+            .register_terminal(inner);
+        self.pty.lock().expect("pty lock poisoned").start(inner);
+        Ok(public)
+    }
+
+    /// Routes a terminal progress event to its public session id.
+    pub fn terminal_connect_progress(
+        &self,
+        inner: SessionId,
+        stage: TerminalConnectStage,
+        message: String,
+    ) -> Option<SessionId> {
+        let public = self
+            .sessions
+            .lock()
+            .expect("sessions lock poisoned")
+            .public_by_pty
+            .get(&inner)
+            .copied();
+        if public.is_some() {
+            self.terminal_progress
+                .lock()
+                .expect("terminal_progress lock poisoned")
+                .insert(inner, (stage, message.clone()));
+            return public;
+        }
+        tracing::debug!(
+            inner,
+            ?stage,
+            message = %message,
+            "dropping progress for an unmapped terminal"
+        );
+        None
     }
 
     /// Resolve a public id to its live PTY inner id and run `f` on the manager. The
@@ -394,6 +430,10 @@ impl GuiState {
                 .lock()
                 .expect("term_channels lock poisoned")
                 .remove(&inner);
+            self.terminal_progress
+                .lock()
+                .expect("terminal_progress lock poisoned")
+                .remove(&inner);
         }
     }
 
@@ -416,7 +456,15 @@ impl GuiState {
     /// `PtyManager` slot, so — like the TUI's `PtyExited` handler — we `close` it
     /// here (a no-op control send to a dead task) to avoid leaking the session Vec
     /// entry on every remote exit or failed connect.
-    pub fn terminal_exited(&self, inner: SessionId) -> Option<SessionId> {
+    pub fn terminal_exited(&self, inner: SessionId) -> Option<(SessionId, Option<String>)> {
+        let connect_error = self
+            .terminal_progress
+            .lock()
+            .expect("terminal_progress lock poisoned")
+            .remove(&inner)
+            .and_then(|(stage, message)| {
+                (stage == TerminalConnectStage::Failed).then_some(message)
+            });
         let public = self
             .sessions
             .lock()
@@ -427,7 +475,7 @@ impl GuiState {
             .lock()
             .expect("term_channels lock poisoned")
             .remove(&inner);
-        public
+        public.map(|public| (public, connect_error))
     }
 
     /// Store a freshly connected SFTP manager under a new public session id (§3.4).
@@ -635,7 +683,7 @@ mod tests {
         // Live session: `parser_for` is Some only while the manager holds the slot.
         assert!(state.pty.lock().unwrap().parser_for(inner).is_some());
 
-        assert_eq!(state.terminal_exited(inner), Some(public));
+        assert_eq!(state.terminal_exited(inner), Some((public, None)));
         // Pruned — no leaked PtyManager.sessions entry.
         assert!(state.pty.lock().unwrap().parser_for(inner).is_none());
     }

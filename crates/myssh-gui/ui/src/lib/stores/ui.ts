@@ -80,6 +80,36 @@ function createSidebarCollapsed() {
 
 export const sidebarCollapsed = createSidebarCollapsed();
 
+// A transient "zen mode" (tech-gui.md §6, M4's pane toolbar "全屏" button): hides
+// Sidebar/SessionBar/StatusBar so the active pane's content fills the window.
+// Unlike sidebarCollapsed this is never persisted — it mirrors streamerMode's
+// in-session-only shape (a plain writable + toggle), since there's no reason to
+// reopen the app already zoomed in on whatever pane happened to be focused last.
+function createContentFullscreen() {
+  const { subscribe, set } = writable<boolean>(false);
+  return {
+    subscribe,
+    set,
+    toggle(): void {
+      set(!get({ subscribe }));
+    }
+  };
+}
+
+export const contentFullscreen = createContentFullscreen();
+
+/** The workspace's own measured pixel size — the area panes actually render
+ *  into, mirrored here from a `ResizeObserver` in `+page.svelte` (the only place
+ *  holding the bound element) so `canSplitLeaf`'s pixel math
+ *  (paneLayout.logic.ts, pane-size review 2026-12-02, Plan C's "A") is reachable
+ *  from any component that needs to know whether a pane is still big enough to
+ *  split — the pane toolbar, the tab's right-click menu — without threading the
+ *  DOM measurement itself through every intermediate component. Starts at
+ *  {0,0}; `canSplitLeaf` treats that as "not measured yet, don't block" rather
+ *  than "no room at all" (its own pixel checks short-circuit to `true` until a
+ *  real size lands). */
+export const workspaceSize = writable<{ width: number; height: number }>({ width: 0, height: 0 });
+
 /** The manual sidebar-collapse chord (tech-gui.md §2): ⌘B / Ctrl+B. Auto-repeat is
  *  ignored so a held chord is a single toggle (not an oscillation + write storm),
  *  Alt-composed variants are left for other bindings, and the global chord never

@@ -20,6 +20,26 @@ export type IconName =
   | 'plus'
   | 'folder'
   | 'file'
+  // File-type variants (2026-12-02, SFTP panel "逐类型专属图标"): same outer
+  // page-with-folded-corner silhouette as 'file' (drawn once, shared, see
+  // Icon.svelte), each with its own small inner glyph so a listing reads at a
+  // glance without opening the file. `fileTypeIcon.ts` maps an entry's name to
+  // one of these; anything unrecognized still falls back to plain 'file'.
+  | 'fileShell'
+  | 'fileYaml'
+  | 'fileJson'
+  | 'fileConfig'
+  | 'filePython'
+  | 'fileJs'
+  | 'fileMarkup'
+  | 'fileCss'
+  | 'fileMarkdown'
+  | 'fileSql'
+  | 'fileDockerfile'
+  | 'fileArchive'
+  | 'fileImage'
+  | 'fileLog'
+  | 'fileCert'
   | 'upload'
   | 'download'
   | 'refresh'
@@ -40,4 +60,10 @@ export type IconName =
   | 'monitor'
   | 'cpu'
   | 'memory'
-  | 'disk';
+  | 'disk'
+  | 'split'
+  | 'closeTabsRight'
+  | 'closeTabsLeft'
+  | 'closeTabsOthers'
+  | 'closeTabsAll'
+  | 'fullscreen';

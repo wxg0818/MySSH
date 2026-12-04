@@ -23,6 +23,7 @@ import {
   applySftpOpDone,
   applySnippetResult,
   applyTerminalExited,
+  applyTerminalConnectProgress,
   applyTransferProgress,
   applyTunnelStatusChanged,
   applyKeyPassphraseRequired,
@@ -41,7 +42,16 @@ export async function startEventBridge(): Promise<() => void> {
     offs.push(await events.snippetResult.listen((e) => applySnippetResult(e.payload)));
     offs.push(
       await events.terminalExited.listen((e) =>
-        applyTerminalExited(e.payload.sessionId, e.payload.hadOutput)
+        applyTerminalExited(
+          e.payload.sessionId,
+          e.payload.hadOutput,
+          e.payload.connectError
+        )
+      )
+    );
+    offs.push(
+      await events.terminalConnectProgress.listen((e) =>
+        applyTerminalConnectProgress(e.payload)
       )
     );
     offs.push(await events.sftpConnected.listen((e) => applySftpConnected(e.payload)));

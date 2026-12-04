@@ -2,15 +2,46 @@
   // Asks for the login password a connection waits on (tech-gui.md §4.2). The
   // server checks it; a refused one comes back as a new prompt marked `retry`.
   // The password is dropped here as soon as it is sent.
+  //
+  // Localized (2026-12-02 follow-up — same sweep as QuitConfirm.svelte, the
+  // reported bug): this dialog pops up unbidden during a normal connect flow,
+  // same "surprise dialog stuck in English" category.
   import Modal from '$lib/components/Modal.svelte';
   import { Button, Icon } from '$lib/theme';
   import { displayLogin, passwordPrompt, settlePassword } from '$lib/stores/password';
   import { streamerMode } from '$lib/stores/streamer';
   import { lastError } from '$lib/stores/notifications';
+  import { language } from '$lib/stores/language';
   import { answerPassword } from '$lib/ipc/commands';
 
   let password = $state('');
   let input = $state<HTMLInputElement>();
+
+  const COPY = {
+    en: {
+      title: 'SSH login',
+      titleFor: (host: string) => `SSH login — ${host}`,
+      password: 'Password',
+      kept: 'Kept in memory until you quit MySSH, never written to disk.',
+      retry: 'Permission denied, please try again.',
+      newHostKey: (key: string) => `First connection to this server. Its host key was recorded: ${key}`,
+      cancel: 'Cancel',
+      logIn: 'Log in',
+      stoppedWaiting: 'That login stopped waiting for a password. Open it again.'
+    },
+    zh: {
+      title: 'SSH 登录',
+      titleFor: (host: string) => `SSH 登录 — ${host}`,
+      password: '密码',
+      kept: '密码仅保存在内存中，退出 MySSH 后即清除，不会写入磁盘。',
+      retry: '权限被拒绝，请重试。',
+      newHostKey: (key: string) => `首次连接此服务器，已记录其主机密钥：${key}`,
+      cancel: '取消',
+      logIn: '登录',
+      stoppedWaiting: '该登录已停止等待密码，请重新打开连接。'
+    }
+  } as const;
+  const copy = $derived($language === 'zh-CN' ? COPY.zh : COPY.en);
 
   // A fresh, focused form per request. Focus is taken outright: autofocus yields to
   // whatever holds it, often a live terminal, which would then get the password.
@@ -46,9 +77,7 @@
     // waiting (it gives up after a few minutes) refuses it; say so, or a typed
     // password would vanish without a word.
     settlePassword(id);
-    await answerPassword(id, secret).catch(() =>
-      lastError.set('That login stopped waiting for a password. Open it again.')
-    );
+    await answerPassword(id, secret).catch(() => lastError.set(copy.stoppedWaiting));
   }
 
   function submit(): void {
@@ -63,7 +92,7 @@
 {#if $passwordPrompt}
   {@const prompt = $passwordPrompt}
   <!-- A stray click beside it must not cancel the login. -->
-  <Modal label="SSH login" onClose={() => void answer(null)} backdropCloses={false}>
+  <Modal label={copy.title} onClose={() => void answer(null)} backdropCloses={false}>
     <form
       bind:this={form}
       class="space-y-4 px-5 py-4"
@@ -75,14 +104,14 @@
       <div class="space-y-1">
         <div class="flex items-center gap-2.5">
           <Icon name="key" size={16} />
-          <h2 class="min-w-0 truncate text-sm font-semibold">SSH login — {prompt.hostName}</h2>
+          <h2 class="min-w-0 truncate text-sm font-semibold">{copy.titleFor(prompt.hostName)}</h2>
         </div>
         <p class="break-all font-mono text-xs text-muted">
           {displayLogin(prompt.login, $streamerMode)}
         </p>
       </div>
       <label class="block space-y-1 text-xs font-medium text-muted">
-        <span>Password</span>
+        <span>{copy.password}</span>
         <input
           type="password"
           bind:this={input}
@@ -92,18 +121,18 @@
         />
       </label>
       <p class="text-xs text-faint">
-        Kept in memory until you quit MySSH, never written to disk.
+        {copy.kept}
       </p>
       {#if prompt.retry}
-        <p class="text-xs text-status-crit">Permission denied, please try again.</p>
+        <p class="text-xs text-status-crit">{copy.retry}</p>
       {:else if prompt.newHostKey}
         <p class="break-all text-xs text-status-warn">
-          First connection to this server. Its host key was recorded: {prompt.newHostKey}
+          {copy.newHostKey(prompt.newHostKey)}
         </p>
       {/if}
       <div class="flex justify-end gap-2">
-        <Button variant="ghost" type="button" onclick={() => void answer(null)}>Cancel</Button>
-        <Button variant="primary" type="submit" disabled={!password}>Log in</Button>
+        <Button variant="ghost" type="button" onclick={() => void answer(null)}>{copy.cancel}</Button>
+        <Button variant="primary" type="submit" disabled={!password}>{copy.logIn}</Button>
       </div>
     </form>
   </Modal>

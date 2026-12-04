@@ -4,6 +4,7 @@ import {
   MAX_PANEL_WIDTH,
   MIN_PANEL_WIDTH,
   clampPanelWidth,
+  dockedSftpWrapperBlocksPointerEvents,
   panelWidthFromPointer
 } from './sftpPanel';
 
@@ -26,5 +27,19 @@ describe('SFTP panel width', () => {
   it('falls back to the default for invalid widths', () => {
     expect(clampPanelWidth(Number.NaN)).toBe(DEFAULT_PANEL_WIDTH);
     expect(panelWidthFromPointer(10, 0, 0)).toBe(DEFAULT_PANEL_WIDTH);
+  });
+});
+
+describe('docked SFTP panel hit-testing (2026-12-02 regression)', () => {
+  // Covers the bug: clicking blank terminal chrome while the docked SFTP side
+  // panel is open silently hit an invisible full-bleed wrapper instead of the
+  // terminal underneath it, because that wrapper has no split-leaf rect to size
+  // itself by and falls back to covering the whole workspace.
+  it('blocks pointer events on the wrapper when the panel is docked beside a terminal', () => {
+    expect(dockedSftpWrapperBlocksPointerEvents(true)).toBe(true);
+  });
+
+  it('leaves every other pane wrapper (split leaf, unsplit tab, closed side panel) alone', () => {
+    expect(dockedSftpWrapperBlocksPointerEvents(false)).toBe(false);
   });
 });

@@ -34,6 +34,9 @@
   import { lastError } from '$lib/stores/notifications';
   import { maskText } from '$lib/stores/streamer';
   import { dropPoint, isMac, isWindows } from '$lib/platform';
+  import { language } from '$lib/stores/language';
+  import { highlightPreview, LANGUAGE_LABELS } from './previewHighlight';
+  import { contentFullscreen } from '$lib/stores/ui';
   import {
     sftpOpen,
     sftpList,
@@ -55,7 +58,8 @@
     active,
     compact = false,
     panelWidth = DEFAULT_PANEL_WIDTH,
-    liftToTop = false
+    liftToTop = false,
+    revealed = true
   }: {
     session: Session;
     active: boolean;
@@ -65,7 +69,110 @@
     panelWidth?: number;
     /** Extend the compact panel over the connection bar so it starts at the window top. */
     liftToTop?: boolean;
+    /** Only meaningful when `compact` (the docked side panel paired with a
+     *  terminal, 2026-12-04 follow-up): whether the real content (host
+     *  resources + file listing) may be shown yet, as opposed to the same
+     *  "settingUp" placeholder already used while this panel's own SFTP
+     *  connection is still negotiating. Lets +page.svelte hold the panel open
+     *  (not collapsed/closed-looking) for the whole connecting phase while
+     *  still keeping its real content in sync with the paired terminal's own
+     *  reveal — both become usable at the same moment instead of this panel
+     *  finishing first. Always `true` outside the docked pairing (default),
+     *  where no terminal exists to sync with. */
+    revealed?: boolean;
   } = $props();
+
+  // User-facing strings, following $language (2026-12-02 follow-up — the user
+  // flagged that this file's context menu and dialogs stayed in English with
+  // the interface set to Chinese, and asked for it to follow "the global"
+  // setting, meaning the same `$language` store Settings.svelte already reads,
+  // not a separate per-component toggle). Same shape as Settings.svelte's own
+  // COPY/`copy` pattern. Scoped to the context menu and the dialogs it opens
+  // (mkdir/rename, overwrite, preview) plus the connecting/error states right
+  // above them — SftpPane.svelte's own internal strings (column headers,
+  // breadcrumbs, empty-state copy) are a separate file/surface and are left
+  // for a follow-up if wanted.
+  const COPY = {
+    en: {
+      open: 'Open',
+      onlineView: 'Online view',
+      upload: 'Upload',
+      download: 'Download',
+      newFolder: 'New folder',
+      rename: 'Rename',
+      delete: 'Delete',
+      local: 'Local',
+      fileManager: 'File manager',
+      switchDrive: 'Switch drive',
+      localDrive: 'Local drive',
+      drive: 'Drive',
+      refresh: 'Refresh',
+      refreshLocal: 'Refresh local',
+      refreshRemote: 'Refresh remote',
+      preparing: 'Preparing',
+      uploading: 'Uploading',
+      downloading: 'Downloading',
+      cancelTransfer: 'Cancel transfer',
+      cancel: 'Cancel',
+      create: 'Create',
+      renameTo: (name: string) => `Rename ${name}`,
+      folderName: 'Folder name',
+      newName: 'New name',
+      replaceExisting: 'Replace existing items',
+      // Split around the `<span class="font-mono">{dir}</span>` the template already
+      // renders, since English puts the count before the directory and Chinese puts
+      // it after — a single interpolated template string can't flip word order, but
+      // two language-specific halves either side of the same unchanged `dir` span can.
+      replaceParts: (count: number): { before: string; after: string } => ({
+        before: `${count} item(s) already exist in `,
+        after: '. Folders are merged and files with the same name are replaced.'
+      }),
+      replace: 'Replace',
+      sftpUnavailable: (host: string) => `SFTP unavailable on ${host}`,
+      settingUp: (host: string) => `Setting up the file panel for ${host}…`,
+      filePreview: 'File preview',
+      emptyFile: 'Empty file.',
+      close: 'Close'
+    },
+    zh: {
+      open: '打开',
+      onlineView: '在线预览',
+      upload: '上传',
+      download: '下载',
+      newFolder: '新建文件夹',
+      rename: '重命名',
+      delete: '删除',
+      local: '本地',
+      fileManager: '文件管理器',
+      switchDrive: '切换磁盘',
+      localDrive: '本地磁盘',
+      drive: '磁盘',
+      refresh: '刷新',
+      refreshLocal: '刷新本地',
+      refreshRemote: '刷新远程',
+      preparing: '准备中',
+      uploading: '上传中',
+      downloading: '下载中',
+      cancelTransfer: '取消传输',
+      cancel: '取消',
+      create: '创建',
+      renameTo: (name: string) => `重命名 ${name}`,
+      folderName: '文件夹名称',
+      newName: '新名称',
+      replaceExisting: '替换已存在的项目',
+      replaceParts: (count: number): { before: string; after: string } => ({
+        before: '',
+        after: `中已存在 ${count} 个同名项目，文件夹会被合并，同名文件会被替换。`
+      }),
+      replace: '替换',
+      sftpUnavailable: (host: string) => `${host} 不支持 SFTP`,
+      settingUp: (host: string) => `正在为 ${host} 准备文件面板…`,
+      filePreview: '文件预览',
+      emptyFile: '空文件。',
+      close: '关闭'
+    }
+  } as const;
+  const copy = $derived($language === 'zh-CN' ? COPY.zh : COPY.en);
 
   let backendId = $state<number | undefined>(undefined);
   let openError = $state<string | undefined>(undefined);
@@ -105,6 +212,16 @@
   let contextReturnFocus: HTMLElement | null = null;
 
   const view = $derived(backendId != null ? $sftp.get(backendId) : undefined);
+
+  // Preview, rendered per the file's own format (2026-12-02: "预览能否按照原文件格式进行
+  // 预览，比如 yml 文件就按照 yml 文件格式展开" — syntax highlighting instead of a flat
+  // text dump). `highlightPreview` pre-escapes everything itself and only ever wraps
+  // text in a hardcoded, fixed `tok-*` class (previewHighlight.ts's own module
+  // comment spells out why that makes the `{@html}` below safe); its styling lives
+  // in this component's own style block at the bottom of this file (the "style"
+  // element, `:global(.tok-*)` selectors) — since `{@html}`
+  // content bypasses Svelte's scoped-style hashing).
+  const rendered = $derived(view?.preview ? highlightPreview(view.preview.path, view.preview.content) : null);
 
   // Drive letters on Windows, where `..` stops at the drive the pane is on. A single
   // root elsewhere, and then there is nothing to switch.
@@ -807,7 +924,7 @@
         onclick={() => runContextAction('open')}
       >
         <Icon name="folder" size={14} />
-        Open
+        {copy.open}
       </button>
     {:else if menu.entry}
       <button
@@ -817,7 +934,7 @@
         onclick={() => runContextAction('preview')}
       >
         <Icon name="eye" size={14} />
-        Online view
+        {copy.onlineView}
       </button>
     {/if}
     {#if menu.side === 'local' && menu.entry}
@@ -828,7 +945,7 @@
         onclick={() => runContextAction('upload')}
       >
         <Icon name="upload" size={14} />
-        Upload
+        {copy.upload}
       </button>
     {:else if menu.side === 'remote'}
       {#if menu.entry}
@@ -839,7 +956,7 @@
           onclick={() => runContextAction('download')}
         >
           <Icon name="download" size={14} />
-          Download
+          {copy.download}
         </button>
       {/if}
       <button
@@ -849,7 +966,7 @@
         onclick={() => runContextAction('mkdir')}
       >
         <Icon name="plus" size={14} />
-        New folder
+        {copy.newFolder}
       </button>
       {#if menu.entry && menu.files.length === 1}
         <button
@@ -859,7 +976,7 @@
           onclick={() => runContextAction('rename')}
         >
           <Icon name="edit" size={14} />
-          Rename
+          {copy.rename}
         </button>
       {/if}
       {#if menu.entry}
@@ -870,7 +987,7 @@
           onclick={() => runContextAction('delete')}
         >
           <Icon name="trash" size={14} />
-          Delete
+          {copy.delete}
         </button>
       {/if}
     {/if}
@@ -878,10 +995,17 @@
 {/if}
 
 <!-- bg-surface fills the panel from the top edge. The select-none while dragging
-     keeps the drag from selecting text. -->
+     keeps the drag from selecting text. `pointer-events-auto` below is explicit,
+     not assumed (2026-12-02, "终端空白处点击后无法输入" layering fix):
+     +page.svelte's wrapper around a docked SFTP panel now sets
+     `pointer-events-none` on itself so clicks on the terminal's own 78% fall
+     through to the terminal below it (sftpPanel.ts's
+     `dockedSftpWrapperBlocksPointerEvents`) -- `pointer-events: none` is
+     inherited, so without this explicit override this panel's own, correctly
+     bounded right-hand strip would have gone unclickable right along with it. -->
 <div
   bind:this={root}
-  class="absolute inset-0 flex flex-col bg-surface
+  class="pointer-events-auto absolute inset-0 flex flex-col bg-surface
     {compact && active ? 'left-auto right-0 border-l border-default' : ''}
     {compact && active && liftToTop ? 'z-40' : ''}
     {active ? '' : 'hidden'} {drag ? 'cursor-grabbing select-none' : ''}"
@@ -893,25 +1017,43 @@
   {#if openError}
     <div class="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
       <Icon name="sftp" size={28} />
-      <p class="font-medium">SFTP unavailable on {session.hostName}</p>
+      <p class="font-medium">{copy.sftpUnavailable(session.hostName)}</p>
       <p class="font-mono text-xs text-faint">
         {session.hostName}
       </p>
     </div>
-  {:else if !view || view.status === 'connecting'}
+  {:else if !view || view.status === 'connecting' || (compact && !revealed)}
     <div class="flex flex-1 items-center justify-center p-10 text-center">
-      <p class="text-sm text-muted">Connecting to {session.hostName}…</p>
+      <!-- Its own progress, independent of the paired terminal's connect overlay: this
+           panel's SFTP subsystem negotiates separately and can still be settling after
+           the terminal is already usable. Say so, or it reads as the whole tab stalled.
+           2026-12-04 follow-up: the same placeholder now also covers the opposite
+           timing — this panel's OWN connection already finished (`view` exists and
+           isn't 'connecting') but the paired terminal (`revealed` is false while
+           `compact`) hasn't cleared its own overlay yet. Reusing this branch, rather
+           than adding a second one, keeps the panel reading as "still getting ready"
+           instead of flashing a finished file listing ahead of the terminal next to
+           it, then having to repaint once the terminal catches up. -->
+      <p class="text-sm text-muted">{copy.settingUp(session.hostName)}</p>
     </div>
   {:else}
     {#if compact && active}
-      <div class="shrink-0 border-b border-default px-3 pb-2 pt-2">
+      <!-- Extra top clearance only in zen/全屏模式 (2026-12-02): GlobalFullscreenToggle
+           floats above this exact corner, tracking the terminal/SFTP boundary via
+           `sidePanelOpen`/`sidePanelWidth` (AppShell.svelte) — but it is still a fixed-
+           position overlay, so without reserving room beneath it, that button would sit
+           directly on top of the host-info line below (the address/OS text truncating
+           further than its own `truncate` CSS already does, because the button's
+           opaque surface visually covers part of it). Unneeded outside zen mode, where
+           SessionBar's own height already clears this corner. -->
+      <div class="shrink-0 border-b border-default px-3 pb-2 {$contentFullscreen ? 'pt-9' : 'pt-2'}">
         <HostResources hostName={session.hostName} />
       </div>
     {/if}
     <div class="grid min-h-0 flex-1 {compact ? 'grid-cols-1' : 'grid-cols-2'} divide-x divide-default">
       {#if !compact}
         <SftpPane
-        title="Local"
+        title={copy.local}
         side="local"
         pane={view.local}
         dropActive={drag?.target?.side === 'local'}
@@ -928,12 +1070,12 @@
             <Select
               bind:value={selectedDrive}
               class={driveSelect}
-              aria-label="Local drive"
-              title="Switch drive"
+              aria-label={copy.localDrive}
+              title={copy.switchDrive}
               onchange={(e) => switchDrive(e.currentTarget.value)}
             >
               {#if !drive}
-                <option value="" disabled>Drive</option>
+                <option value="" disabled>{copy.drive}</option>
               {/if}
               {#each roots as root (root)}
                 <option value={root}>{root.replace(/[\\/]$/, '')}</option>
@@ -943,8 +1085,8 @@
           <button
             type="button"
             class={toolBtn}
-            title="Refresh"
-            aria-label="Refresh local"
+            title={copy.refresh}
+            aria-label={copy.refreshLocal}
             onclick={() => {
               // A drive plugged in since shows up too.
               void loadRoots();
@@ -958,7 +1100,7 @@
       {/if}
 
       <SftpPane
-        title={compact ? '文件管理器' : session.hostName}
+        title={compact ? copy.fileManager : session.hostName}
         showTitle={!compact}
         side="remote"
         pane={view.remote}
@@ -979,8 +1121,8 @@
           <button
             type="button"
             class={toolBtn}
-            title="Refresh"
-            aria-label="Refresh remote"
+            title={copy.refresh}
+            aria-label={copy.refreshRemote}
             onclick={() => refreshRemote(view.remote.path)}
           >
             <Icon name="refresh" size={13} />
@@ -994,10 +1136,10 @@
         <div class="flex items-center justify-between gap-3 text-xs text-muted">
           <span class="min-w-0 truncate">
             {transfer.preparing
-              ? 'Preparing'
+              ? copy.preparing
               : transfer.kind === 'upload'
-                ? 'Uploading'
-                : 'Downloading'}
+                ? copy.uploading
+                : copy.downloading}
             <span class="font-mono text-fg">{transfer.name}</span>{transfer.preparing ? '…' : ''}
           </span>
           <span class="flex shrink-0 items-center gap-3">
@@ -1011,12 +1153,12 @@
             <button
               type="button"
               class={toolBtn}
-              title="Cancel transfer"
-              aria-label="Cancel transfer"
+              title={copy.cancelTransfer}
+              aria-label={copy.cancelTransfer}
               onclick={cancelTransfers}
             >
               <Icon name="close" size={13} />
-              Cancel
+              {copy.cancel}
             </button>
           </span>
         </div>
@@ -1045,7 +1187,7 @@
 </div>
 
 {#if active && prompt}
-  <Modal label={prompt.kind === 'mkdir' ? 'New folder' : 'Rename'} onClose={() => (prompt = null)}>
+  <Modal label={prompt.kind === 'mkdir' ? copy.newFolder : copy.rename} onClose={() => (prompt = null)}>
     <form
       onsubmit={(e) => {
         e.preventDefault();
@@ -1054,7 +1196,7 @@
     >
       <header class="border-b border-default px-5 py-3.5">
         <h2 class="text-sm font-semibold">
-          {prompt.kind === 'mkdir' ? 'New folder' : `Rename ${prompt.target?.name ?? ''}`}
+          {prompt.kind === 'mkdir' ? copy.newFolder : copy.renameTo(prompt.target?.name ?? '')}
         </h2>
       </header>
       <div class="px-5 py-4">
@@ -1063,8 +1205,8 @@
           autofocus
           bind:value={prompt.value}
           class={field}
-          placeholder={prompt.kind === 'mkdir' ? 'Folder name' : 'New name'}
-          aria-label={prompt.kind === 'mkdir' ? 'Folder name' : 'New name'}
+          placeholder={prompt.kind === 'mkdir' ? copy.folderName : copy.newName}
+          aria-label={prompt.kind === 'mkdir' ? copy.folderName : copy.newName}
         />
       </div>
       <footer class="flex justify-end gap-2 border-t border-default px-5 py-3">
@@ -1073,14 +1215,14 @@
           class="rounded-full px-4 py-2 text-sm text-muted transition hover:bg-surface-inset hover:text-fg"
           onclick={() => (prompt = null)}
         >
-          Cancel
+          {copy.cancel}
         </button>
         <button
           type="submit"
           class="rounded-full bg-accent px-5 py-2 text-sm font-medium text-accent-fg transition hover:opacity-90 disabled:opacity-50"
           disabled={!prompt.value.trim()}
         >
-          {prompt.kind === 'mkdir' ? 'Create' : 'Rename'}
+          {prompt.kind === 'mkdir' ? copy.create : copy.rename}
         </button>
       </footer>
     </form>
@@ -1088,34 +1230,40 @@
 {/if}
 
 {#if active && overwrite}
-  <Modal label="Replace existing items" onClose={() => (overwrite = null)}>
+  {@const parts = copy.replaceParts(overwrite.count)}
+  <Modal label={copy.replaceExisting} onClose={() => (overwrite = null)}>
     <div class="space-y-3 px-5 py-4">
-      <h2 class="text-sm font-semibold">Replace existing items</h2>
+      <h2 class="text-sm font-semibold">{copy.replaceExisting}</h2>
       <p class="text-sm text-muted">
-        {overwrite.count} item(s) already exist in <span class="font-mono">{overwrite.dir}</span>.
-        Folders are merged and files with the same name are replaced.
+        {parts.before}<span class="font-mono">{overwrite.dir}</span>{parts.after}
       </p>
       <div class="flex justify-end gap-2 pt-1">
-        <Button variant="ghost" onclick={() => (overwrite = null)}>Cancel</Button>
-        <Button variant="primary" onclick={replace}>Replace</Button>
+        <Button variant="ghost" onclick={() => (overwrite = null)}>{copy.cancel}</Button>
+        <Button variant="primary" onclick={replace}>{copy.replace}</Button>
       </div>
     </div>
   </Modal>
 {/if}
 
 {#if active && view?.preview}
-  <Modal label="File preview" onClose={closePreview}>
+  <Modal label={copy.filePreview} onClose={closePreview}>
     <header class="border-b border-default px-5 py-3.5">
-      <h2 class="truncate font-mono text-xs text-muted" title={view.preview.path}>
-        {view.preview.path}
-      </h2>
+      <div class="flex min-w-0 items-center justify-between gap-3">
+        <h2 class="min-w-0 truncate font-mono text-xs text-muted" title={view.preview.path}>
+          {view.preview.path}
+        </h2>
+        {#if rendered && rendered.language !== 'text'}
+          <span class="shrink-0 rounded-full bg-surface-inset px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-faint">
+            {LANGUAGE_LABELS[rendered.language] ?? rendered.language}
+          </span>
+        {/if}
+      </div>
     </header>
     <div class="min-h-0 flex-1 overflow-auto px-5 py-4">
       {#if view.preview.content.length === 0}
-        <p class="text-sm text-faint">Empty file.</p>
+        <p class="text-sm text-faint">{copy.emptyFile}</p>
       {:else}
-        <pre class="select-text whitespace-pre-wrap break-words font-mono text-xs text-fg">{view.preview
-            .content}</pre>
+        <pre class="select-text whitespace-pre-wrap break-words font-mono text-xs text-fg">{@html rendered?.html ?? ''}</pre>
       {/if}
     </div>
     <footer class="flex justify-end border-t border-default px-5 py-3">
@@ -1124,8 +1272,29 @@
         class="rounded-full px-4 py-2 text-sm text-muted transition hover:bg-surface-inset hover:text-fg"
         onclick={closePreview}
       >
-        Close
+        {copy.close}
       </button>
     </footer>
   </Modal>
 {/if}
+
+<style>
+  /* Preview syntax-highlighting token colors (2026-12-02), reusing only the app's
+     existing semantic tokens (no raw hex — same discipline SftpPane.svelte's own
+     comment calls out: "Semantic tokens only — no colour literals"). `:global(...)`
+     is required here: `{@html}`-injected markup never receives Svelte's scoped-style
+     hash, so a plain unprefixed `.tok-comment {}` selector here would silently never
+     match anything. */
+  :global(.tok-comment) {
+    color: var(--text-faint);
+    font-style: italic;
+  }
+  :global(.tok-string) { color: var(--status-ok); }
+  :global(.tok-number) { color: var(--status-warn); }
+  :global(.tok-bool) { color: var(--status-warn); }
+  :global(.tok-keyword) { color: var(--connect-text); font-weight: 600; }
+  :global(.tok-tag) { color: var(--connect-text); font-weight: 600; }
+  :global(.tok-key) { color: var(--text); font-weight: 600; }
+  :global(.tok-attr) { color: var(--status-warn); }
+  :global(.tok-punct) { color: var(--text-muted); }
+</style>
