@@ -22,6 +22,7 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 - **持续刷日志时，Enter 和 Ctrl+C 仍能送达 SSH 服务端**。SSH 读写分离后，即使输出队列已满，输入也能继续发送。回归测试同时确认了日志和后续提示符完整、顺序正确。
 - **修复自动登录提示处理中文等多字节字符时可能崩溃的问题**。截断提示缓冲区时，现在会对齐 UTF-8 字符边界。
+- 去掉 macOS Dock 图标底边的灰蓝色阴影，更新 Apple Silicon 和 Intel 安装包。
 - 更新 Homebrew Cask 及 Apple Silicon 和 Intel macOS 安装包的 SHA-256 校验值。
 
 ---

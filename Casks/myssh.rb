@@ -34,12 +34,14 @@ end
 cask "myssh" do
   arch arm: "aarch64", intel: "x86_64"
 
-  # Bump the version and both DMG checksums together for each release.
-  version "0.6.0"
-  sha256 arm:   "0b54c2613dfb0cd721832473b97cd55edc3f0272ff8f275d4cab964db9576438",
-         intel: "aebc4f8fbc4f7e3fec0d2eec977f12b7d5386b48af35946d68816a5d004217cf"
+  # The optional second component identifies a rebuild of the same app version.
+  version "0.6.0,1"
+  sha256 arm:   "5566f95f11c5c7ac14a223a8505c2de6bd1431e5c1e475aa2e8aaba3ee49420d",
+         intel: "808a171fc68f2576e665ab003b97b5bad5d219ed6ee964638790c340a9974589"
 
-  url "https://github.com/wxg0818/MySSH/releases/download/v#{version}/MySSH-#{arch}-apple-darwin.dmg",
+  # Include the rebuild in the cache key so Homebrew fetches the updated DMG.
+  revision_query = version.csv.second ? "?revision=#{version.csv.second}" : ""
+  url "https://github.com/wxg0818/MySSH/releases/download/v#{version.csv.first}/MySSH-#{arch}-apple-darwin.dmg#{revision_query}",
       using: MySSHReleaseDownloadStrategy
   name "MySSH"
   desc "SSH and SFTP desktop client"
