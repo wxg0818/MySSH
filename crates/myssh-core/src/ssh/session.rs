@@ -979,6 +979,7 @@ fn client_config(host: &Host, allow_dss: bool) -> Arc<client::Config> {
         keepalive_interval: Some(Duration::from_secs(15)),
         keepalive_max: 3,
         channel_buffer_size: CHANNEL_QUEUE,
+        nodelay: true,
         ..Default::default()
     })
 }
@@ -1823,7 +1824,10 @@ async fn authenticate(
 
     // 1. Try the configured identity file before any agent key.
     let mut handle = handle;
+    #[cfg(unix)]
     let mut turned_down = Vec::new();
+    #[cfg(not(unix))]
+    let turned_down = Vec::new();
     let mut refused_file_keys = Vec::new();
 
     if auth_methods.publickey && publickey_allowed.load(Ordering::SeqCst) {

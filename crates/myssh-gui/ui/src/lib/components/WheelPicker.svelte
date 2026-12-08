@@ -16,10 +16,16 @@
   // (sftpPanel.ts, paneLayout.logic.ts).
   import { tick } from 'svelte';
 
+  export interface WheelOption {
+    value: number;
+    label: string;
+  }
+
   let {
     value,
-    min,
-    max,
+    min = 0,
+    max = 0,
+    options,
     onChange,
     itemWidth = 40,
     itemHeight = 32,
@@ -27,8 +33,10 @@
     label
   }: {
     value: number;
-    min: number;
-    max: number;
+    min?: number;
+    max?: number;
+    /** Optional discrete value/label pairs; when omitted, integers `min..=max` are used. */
+    options?: readonly WheelOption[];
     onChange: (value: number) => void;
     /** Width of one column. Settings.svelte measures the refresh-interval
      *  row's own selected button and passes its width here, so each column
@@ -47,7 +55,20 @@
     label?: string;
   } = $props();
 
-  const items = $derived(Array.from({ length: max - min + 1 }, (_, i) => min + i));
+  const items = $derived<WheelOption[]>(
+    options
+      ? [...options]
+      : Array.from({ length: max - min + 1 }, (_, i) => {
+          const n = min + i;
+          return { value: n, label: String(n) };
+        })
+  );
+  const selectedIndex = $derived(
+    Math.max(
+      0,
+      items.findIndex((item) => item.value === value)
+    )
+  );
   const padCols = $derived(Math.floor(visibleCols / 2));
   const containerWidth = $derived(itemWidth * visibleCols);
 
@@ -64,16 +85,22 @@
   // svelte-ignore state_referenced_locally
   let lastSyncedValue = value;
 
+  function indexForValue(v: number): number {
+    const idx = items.findIndex((item) => item.value === v);
+    return idx < 0 ? 0 : idx;
+  }
+
   function scrollToValue(v: number, smooth: boolean): void {
     if (!container) return;
+    const idx = indexForValue(v);
     programmatic = true;
     if (smooth) {
-      container.scrollTo({ left: (v - min) * itemWidth, behavior: 'smooth' });
+      container.scrollTo({ left: idx * itemWidth, behavior: 'smooth' });
     } else {
       // Direct property write, not scrollTo({behavior:'instant'}): some WebKit
       // versions (Tauri's engine on macOS) defer 'instant' scrollTo by a frame,
       // so this is what actually guarantees the position lands before paint.
-      container.scrollLeft = (v - min) * itemWidth;
+      container.scrollLeft = idx * itemWidth;
     }
   }
 
@@ -115,9 +142,12 @@
     // Debounce to "scrolling has stopped" — every intermediate position during a
     // swipe/drag is not itself a pick; only where it comes to rest is.
     settleTimer = setTimeout(() => {
-      if (!container) return;
-      const index = Math.round(container.scrollLeft / itemWidth);
-      const picked = Math.min(max, Math.max(min, min + index));
+      if (!container || items.length === 0) return;
+      const index = Math.min(
+        items.length - 1,
+        Math.max(0, Math.round(container.scrollLeft / itemWidth))
+      );
+      const picked = items[index].value;
       lastSyncedValue = picked;
       onChange(picked);
       // Snap precisely even if the browser's own scroll-snap landed a px off.
@@ -134,12 +164,15 @@
   }
 
   function onKeydown(e: KeyboardEvent): void {
+    if (items.length === 0) return;
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      void pick(Math.max(min, value - 1));
+      const prev = items[Math.max(0, selectedIndex - 1)];
+      if (prev) void pick(prev.value);
     } else if (e.key === 'ArrowRight') {
       e.preventDefault();
-      void pick(Math.min(max, value + 1));
+      const next = items[Math.min(items.length - 1, selectedIndex + 1)];
+      if (next) void pick(next.value);
     }
   }
 </script>
@@ -188,9 +221,10 @@
       : ''}"
     role="spinbutton"
     aria-label={label}
-    aria-valuemin={min}
-    aria-valuemax={max}
-    aria-valuenow={value}
+    aria-valuemin={options ? 0 : min}
+    aria-valuemax={options ? Math.max(0, items.length - 1) : max}
+    aria-valuenow={options ? selectedIndex : value}
+    aria-valuetext={items[selectedIndex]?.label}
     tabindex="0"
     onscroll={onScroll}
     onkeydown={onKeydown}
@@ -199,24 +233,25 @@
          scroll-snap to the horizontal center, the same trick a native picker
          wheel uses. -->
     <div class="shrink-0" style:width="{itemWidth * padCols}px"></div>
-    {#each items as n (n)}
+    {#each items as item, idx (item.value)}
       <!-- Per-item fade with distance from the live `value`: rows further from
            the centered selection read progressively dimmer, matching the
            reference look from the earlier vertical pass — carried over
            unchanged, just along the horizontal axis now. -->
-      {@const distance = Math.abs(n - value)}
+      {@const distance = Math.abs(idx - selectedIndex)}
+      {@const selected = item.value === value}
       <button
         type="button"
         tabindex="-1"
-        class="relative flex shrink-0 items-center justify-center snap-center text-sm tabular-nums transition {n ===
-        value
+        aria-pressed={selected}
+        class="relative flex shrink-0 items-center justify-center snap-center text-sm tabular-nums transition {selected
           ? 'font-bold text-connect'
           : 'text-muted'}"
         style:width="{itemWidth}px"
-        style:opacity={n === value ? 1 : Math.max(0.2, 1 - distance * 0.3)}
-        onclick={() => void pick(n)}
+        style:opacity={selected ? 1 : Math.max(0.2, 1 - distance * 0.3)}
+        onclick={() => void pick(item.value)}
       >
-        {n}
+        {item.label}
       </button>
     {/each}
     <div class="shrink-0" style:width="{itemWidth * padCols}px"></div>

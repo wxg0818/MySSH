@@ -14,6 +14,7 @@ mod events;
 #[cfg(target_os = "macos")]
 mod menu;
 mod state;
+mod terminal_output;
 mod tray;
 
 use commands::auth::{answer_password, unlock_identity};
@@ -33,7 +34,7 @@ use commands::terminal::{
 use commands::tray::set_tray_behavior;
 use commands::tunnels::{tunnel_start, tunnel_stop};
 use commands::update::{check_update, install_update, load_update_config, save_update_config};
-use myssh_core::event::{CoreEvent, SessionId};
+use myssh_core::event::CoreEvent;
 use myssh_core::ssh::pty::PtyManager;
 use state::GuiState;
 use tauri::webview::PageLoadEvent;
@@ -352,32 +353,21 @@ fn main() {
             });
 
             let (engine_tx, engine_rx) = tokio::sync::mpsc::channel::<CoreEvent>(256);
-            // The additive PTY raw-byte tap (§3.6): the manager mirrors each session's
-            // bytes into `raw_tx`; a forwarder demuxes them into per-tab channels.
-            let (raw_tx, raw_rx) = tokio::sync::mpsc::channel::<(SessionId, Vec<u8>)>(256);
-            let pty = PtyManager::with_raw_output(raw_tx);
-            // The bridge hands each PTY exit to that forwarder, behind the session's bytes.
-            let (exit_tx, exit_rx) = tokio::sync::mpsc::channel::<SessionId>(64);
 
             // Pre-load the shared host config so the first `list_hosts` paints
             // immediately. A load failure here is non-fatal — the frontend's
             // `reload_hosts` re-attempts and surfaces the error (tech-gui.md §3.4).
-            let gui_state = GuiState::new(engine_tx, pty);
+            let gui_state = GuiState::new(engine_tx, PtyManager::new());
             if let Ok(hosts) = myssh_core::config::load_all_hosts() {
                 gui_state.set_hosts(hosts);
             }
             app.manage(gui_state);
 
-            // Spawn the forwarders after `manage` so both can reach `GuiState` via
-            // `app.state()` (the bridge tracks tunnel statuses; the tap routes raw bytes
-            // and ends exited tabs).
-            let handle = app.handle().clone();
+            // The bridge resolves session ids and records status through `GuiState`.
             tauri::async_runtime::spawn(bridge::forward_core_events(
-                handle.clone(),
+                app.handle().clone(),
                 engine_rx,
-                exit_tx,
             ));
-            tauri::async_runtime::spawn(bridge::forward_terminal_output(handle, raw_rx, exit_rx));
 
             // The pollers and the startup update check are both started by the frontend's
             // first `reload_hosts`, once its event bridge is listening — starting them

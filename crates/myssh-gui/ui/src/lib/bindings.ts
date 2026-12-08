@@ -187,12 +187,12 @@ async executeSnippet(snippetName: string, hostNames: string[], params: Partial<{
 }
 },
 /**
- * Open a terminal for `host_name`, streaming raw output into `on_output`. Returns
- * the public session id used by the write/resize/close commands (tech-gui.md §4.2).
+ * Open a terminal for `host_name` and return its public session id together with
+ * the authenticated loopback WebSocket URL for streaming I/O.
  */
-async terminalOpen(hostName: string, cols: number, rows: number, onOutput: TAURI_CHANNEL<TerminalBytes>) : Promise<Result<number, CommandError>> {
+async terminalOpen(hostName: string, cols: number, rows: number) : Promise<Result<TerminalOpenDto, CommandError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("terminal_open", { hostName, cols, rows, onOutput }) };
+    return { status: "ok", data: await TAURI_INVOKE("terminal_open", { hostName, cols, rows }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -778,14 +778,6 @@ export type SnippetResult = { hostName: string; snippetName: string; ok: boolean
  */
 export type SnippetScopeDto = "global" | "host"
 /**
- * Raw PTY output bytes for a terminal session's per-session `Channel` (tech-gui.md
- * §3.3/§3.6). Deliberately **not** `Serialize`: that dodges the blanket
- * `Serialize -> IpcResponse` mapping (which would JSON-encode to a slow `number[]`),
- * so the bytes ride the channel as a raw `ArrayBuffer` that xterm writes directly.
- * Only ever sent, never received — the sole non-DTO on the boundary.
- */
-export type TerminalBytes = number[]
-/**
  * A terminal connection advanced through its user-visible phases.
  */
 export type TerminalConnectProgress = { sessionId: number; stage: TerminalConnectStage; message: string }
@@ -797,6 +789,11 @@ export type TerminalConnectStage = "connecting" | "authenticating" | "openingCha
  * failure panel even when the exit forwarder wins the event race.
  */
 export type TerminalExited = { sessionId: number; hadOutput: boolean; connectError: string | null }
+/**
+ * Returned by `terminal_open`: public session id and the authenticated loopback
+ * WebSocket URL used to stream terminal I/O directly to xterm.js.
+ */
+export type TerminalOpenDto = { sessionId: number; wsUrl: string }
 /**
  * Live transfer progress (tech-gui.md §4.3). The payload is `TransferProgressDto`,
  * routed to its owning session via `transfer_owner` (§3.4/§4.1).

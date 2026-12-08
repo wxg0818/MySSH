@@ -1,11 +1,11 @@
 //! Backend-managed state (tech-gui.md §3.4). Holds the host cache, the
-//! metrics/status poller, the PTY manager (with the raw-byte tap, §3.6), the
-//! per-session terminal channels, and the session registry that maps public ids to
+//! metrics/status poller, the PTY manager, the per-session terminal output controls,
+//! and the session registry that maps public ids to
 //! the core's inner handles. The shared engine channel feeds the bridge.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use myssh_core::event::{CoreEvent, SessionId, TerminalConnectStage, TransferId};
@@ -14,10 +14,10 @@ use myssh_core::ssh::pool::PollManager;
 use myssh_core::ssh::pty::PtyManager;
 use myssh_core::ssh::sftp::{SftpCommand, SftpManager};
 use myssh_core::ssh::tunnel::TunnelManager;
-use tauri::ipc::Channel;
 use tokio::sync::mpsc;
 
-use crate::dto::{HostDto, TerminalBytes, TunnelStatusDto};
+use crate::dto::{HostDto, TunnelStatusDto};
+use crate::terminal_output::{OutputControl, TerminalOutput, TerminalWsServer, RAW_OUTPUT_SLOTS};
 
 /// Metric poll cadence. Mirrors the TUI's fixed interval; a configurable refresh
 /// interval lands with settings in Stage 4.3 (tech-gui.md §4.3).
@@ -76,10 +76,12 @@ pub struct GuiState {
     hosts: RwLock<Vec<Host>>,
     /// Metrics/status/discovery poller; replaced on reload, dropped on exit.
     poll: Mutex<Option<PollManager>>,
-    /// All terminal sessions; constructed with the raw-byte tap (§3.6).
+    /// All terminal sessions.
     pty: Mutex<PtyManager>,
-    /// Terminal output routing: PTY inner id -> that tab's frontend channel.
-    term_channels: Mutex<HashMap<SessionId, Channel<TerminalBytes>>>,
+    /// PTY inner id -> that tab's exit signal.
+    terminal_output: Mutex<HashMap<SessionId, OutputControl>>,
+    /// Shared loopback WebSocket server for streaming terminal I/O.
+    terminal_ws: tokio::sync::OnceCell<Arc<TerminalWsServer>>,
     /// One SFTP manager per tab, keyed by its public session id (§3.4).
     sftp: Mutex<HashMap<SessionId, SftpManager>>,
     /// SFTP progress routing: GUI-allocated transfer id -> owning session (§3.4).
@@ -116,7 +118,8 @@ impl GuiState {
             hosts: RwLock::new(Vec::new()),
             poll: Mutex::new(None),
             pty: Mutex::new(pty),
-            term_channels: Mutex::new(HashMap::new()),
+            terminal_output: Mutex::new(HashMap::new()),
+            terminal_ws: tokio::sync::OnceCell::new(),
             sftp: Mutex::new(HashMap::new()),
             transfer_owner: Mutex::new(HashMap::new()),
             next_transfer_id: AtomicU64::new(0),
@@ -318,17 +321,14 @@ impl GuiState {
         }
     }
 
-    /// Open a terminal for `host_name`, wiring its raw-output `channel`, and return
-    /// the public session id. The PTY task is released only after both the output
-    /// channel and public-id mapping are visible, so the first progress event and
-    /// output byte have a route (§3.4). Locks are taken un-nested to stay deadlock-free.
+    /// Open a terminal with its own bounded raw-output queue. Install the output
+    /// control and public id before letting the PTY task produce events or bytes.
     pub fn open_terminal(
         &self,
         host_name: &str,
         cols: u16,
         rows: u16,
-        channel: Channel<TerminalBytes>,
-    ) -> Result<SessionId, String> {
+    ) -> Result<(SessionId, TerminalOutput), String> {
         let host = self
             .hosts
             .read()
@@ -337,23 +337,25 @@ impl GuiState {
             .find(|h| h.name == host_name)
             .cloned()
             .ok_or_else(|| format!("unknown host '{host_name}'"))?;
+        let (raw_tx, raw_rx) = mpsc::channel(RAW_OUTPUT_SLOTS);
         let inner = self
             .pty
             .lock()
             .expect("pty lock poisoned")
-            .open_pending(&host, cols, rows, self.engine_tx.clone())
+            .open_pending(&host, cols, rows, self.engine_tx.clone(), Some(raw_tx))
             .map_err(|e| e.to_string())?;
-        self.term_channels
+        let (output, control) = TerminalOutput::new(inner, raw_rx);
+        self.terminal_output
             .lock()
-            .expect("term_channels lock poisoned")
-            .insert(inner, channel);
+            .expect("terminal output lock poisoned")
+            .insert(inner, control);
         let public = self
             .sessions
             .lock()
             .expect("sessions lock poisoned")
             .register_terminal(inner);
         self.pty.lock().expect("pty lock poisoned").start(inner);
-        Ok(public)
+        Ok((public, output))
     }
 
     /// Routes a terminal progress event to its public session id.
@@ -404,6 +406,12 @@ impl GuiState {
     /// Forward keystrokes to a terminal. Unknown/closed ids are a no-op.
     pub fn write_terminal(&self, public: SessionId, data: &[u8]) {
         self.on_pty_inner(public, |pty, inner| {
+            tracing::trace!(
+                public,
+                inner,
+                len = data.len(),
+                "received terminal input over IPC"
+            );
             let _ = pty.write(inner, data);
         });
     }
@@ -415,10 +423,27 @@ impl GuiState {
         });
     }
 
+    /// Lazily start the shared loopback WebSocket server for terminal I/O.
+    pub async fn terminal_ws_server(
+        &self,
+        app: tauri::AppHandle,
+    ) -> Result<&Arc<TerminalWsServer>, String> {
+        self.terminal_ws
+            .get_or_try_init(|| async move {
+                TerminalWsServer::start(app)
+                    .await
+                    .map_err(|e| format!("failed to start terminal WebSocket bridge: {e}"))
+            })
+            .await
+    }
+
     /// User-initiated close: tear down the core session and drop its routing state,
     /// so the task's later `PtyExited` finds no mapping and emits no `terminal-exited`
     /// (the frontend already tore the tab down, §3.4).
     pub fn close_terminal(&self, public: SessionId) {
+        if let Some(ws) = self.terminal_ws.get() {
+            ws.unregister(public);
+        }
         let inner = self
             .sessions
             .lock()
@@ -426,9 +451,9 @@ impl GuiState {
             .remove_by_public(public);
         if let Some(inner) = inner {
             self.pty.lock().expect("pty lock poisoned").close(inner);
-            self.term_channels
+            self.terminal_output
                 .lock()
-                .expect("term_channels lock poisoned")
+                .expect("terminal output lock poisoned")
                 .remove(&inner);
             self.terminal_progress
                 .lock()
@@ -437,17 +462,17 @@ impl GuiState {
         }
     }
 
-    /// Route a raw PTY chunk (keyed by inner id) into its tab's channel. Called by
-    /// the raw-output forwarder; unknown/closed ids are dropped (§3.6). `true` when a
-    /// tab took it.
-    pub fn send_terminal_output(&self, inner: SessionId, bytes: Vec<u8>) -> bool {
-        let channel = self
-            .term_channels
+    /// The engine saw the exit after the terminal's final connection progress.
+    /// The forwarder will publish it once the raw output has drained.
+    pub fn terminal_pty_exited(&self, inner: SessionId) {
+        if let Some(control) = self
+            .terminal_output
             .lock()
-            .expect("term_channels lock poisoned")
-            .get(&inner)
-            .cloned();
-        channel.is_some_and(|channel| channel.send(TerminalBytes(bytes)).is_ok())
+            .expect("terminal output lock poisoned")
+            .get_mut(&inner)
+        {
+            control.exited();
+        }
     }
 
     /// Remote-side exit: map the inner id to its public id and drop all routing
@@ -471,9 +496,9 @@ impl GuiState {
             .expect("sessions lock poisoned")
             .remove_by_pty(inner);
         self.pty.lock().expect("pty lock poisoned").close(inner);
-        self.term_channels
+        self.terminal_output
             .lock()
-            .expect("term_channels lock poisoned")
+            .expect("terminal output lock poisoned")
             .remove(&inner);
         public.map(|public| (public, connect_error))
     }
@@ -663,16 +688,13 @@ mod tests {
     #[tokio::test]
     async fn remote_exit_prunes_the_pty_session() {
         let (engine_tx, _engine_rx) = mpsc::channel::<CoreEvent>(8);
-        let (raw_tx, _raw_rx) = mpsc::channel(8);
-        let state = GuiState::new(engine_tx, PtyManager::with_raw_output(raw_tx));
+        let state = GuiState::new(engine_tx, PtyManager::new());
         state.set_hosts(vec![Host {
             name: "h".to_string(),
             ..Host::default()
         }]);
 
-        // A no-op output channel is enough — this asserts lifecycle, not bytes.
-        let channel = Channel::new(|_| Ok(()));
-        let public = state.open_terminal("h", 80, 24, channel).unwrap();
+        let (public, _output) = state.open_terminal("h", 80, 24).unwrap();
         let inner = state
             .sessions
             .lock()
@@ -723,8 +745,7 @@ mod tests {
     fn open_terminal_rejects_an_unknown_host() {
         let (engine_tx, _engine_rx) = mpsc::channel::<CoreEvent>(8);
         let state = GuiState::new(engine_tx, PtyManager::new());
-        let channel = Channel::new(|_| Ok(()));
-        assert!(state.open_terminal("nope", 80, 24, channel).is_err());
+        assert!(state.open_terminal("nope", 80, 24).is_err());
     }
 
     fn tunnel_host(name: &str, autostart: bool, forwards: &[&str]) -> Host {

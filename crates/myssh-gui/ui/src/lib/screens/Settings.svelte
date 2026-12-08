@@ -278,37 +278,25 @@
     <!-- Dashboard -->
     <Surface class="p-5">
       <h2 class="mb-3 text-sm font-semibold">{copy.dashboard}</h2>
-      <div class="flex items-center justify-between gap-4">
+      <div class="relative flex items-center justify-between gap-4">
         <div>
           <p class="text-sm">{copy.refresh}</p>
           <p class="text-xs text-muted">{copy.refreshHint}</p>
         </div>
-        <div class="relative flex flex-wrap justify-end gap-1 rounded-xl bg-surface-inset p-1">
-          <!-- Invisible measuring node (2026-12-02 follow-up #3): absolutely
-               positioned so it never affects this row's own flex layout, but
-               renders with the exact same classes (padding, font, tabular-nums)
-               as one real button below, holding the *currently selected*
-               interval's own text — matching the single highlighted cell in the
-               user's reference screenshot, not the row as a whole. `bind:clientWidth`
-               stays live across reflows (window resize, a locale swap changing
-               "10s"/"10 秒"'s own width), so the max-splits wheel picker below
-               never drifts out of sync with whichever cell is selected here. -->
-          <span
-            bind:clientWidth={refreshCellWidth}
-            aria-hidden="true"
-            class="{seg} invisible absolute left-0 top-0 tabular-nums"
-          >{formatInterval($refreshInterval)}</span>
-          {#each REFRESH_OPTIONS as secs (secs)}
-            <button
-              type="button"
-              class="{seg} tabular-nums {segState($refreshInterval === secs)}"
-              aria-pressed={$refreshInterval === secs}
-              onclick={() => refreshInterval.set(secs)}
-            >
-              {formatInterval(secs)}
-            </button>
-          {/each}
-        </div>
+        <!-- Hidden measuring node matching one segmented-button cell with a fixed
+             label ("30s") so both WheelPickers keep a stable width across selections. -->
+        <span
+          bind:clientWidth={refreshCellWidth}
+          aria-hidden="true"
+          class="{seg} invisible pointer-events-none absolute left-0 top-0 tabular-nums"
+        >{formatInterval(REFRESH_OPTIONS[1])}</span>
+        <WheelPicker
+          value={$refreshInterval}
+          options={REFRESH_OPTIONS.map((secs) => ({ value: secs, label: formatInterval(secs) }))}
+          onChange={(secs) => refreshInterval.set(secs)}
+          itemWidth={refreshCellWidth || undefined}
+          label={copy.refresh}
+        />
       </div>
     </Surface>
 

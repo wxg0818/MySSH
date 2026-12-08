@@ -1,16 +1,15 @@
 <script lang="ts">
   // A live terminal tab (tech-gui.md §3.1). One instance per terminal session, kept
   // mounted for the session's whole life — hidden, not destroyed, when another entity
-  // is active — so scrollback and the byte stream survive tab switches. Raw output
-  // arrives on a per-session channel (§3.3/§3.6); keystrokes/resizes go back over the
-  // terminal commands. Subscribes to the theme store and re-themes live (§5.1).
+  // is active — so scrollback and the byte stream survive tab switches. Terminal
+  // bytes use a per-session WebSocket. Resizes use a terminal command, and the
+  // theme follows the live theme store (§5.1).
   import '@xterm/xterm/css/xterm.css';
   import { onMount, onDestroy } from 'svelte';
   import { fade } from 'svelte/transition';
   import { get } from 'svelte/store';
   import type { Terminal } from '@xterm/xterm';
   import type { FitAddon } from '@xterm/addon-fit';
-  import { Channel } from '@tauri-apps/api/core';
   import { theme } from '$lib/stores/theme';
   import { xtermTheme } from '$lib/theme/terminalTheme';
   import { sessions, type Session } from '$lib/stores/sessions';
@@ -39,7 +38,6 @@
   import { DEFAULT_PANEL_WIDTH } from './sftpPanel';
   import { chunkBytes, closesEndedTab, isCopyShortcut, layoutFallback } from './terminalInput';
   import { isMac } from '$lib/platform';
-  import type { TerminalBytes } from '$lib/bindings';
   import {
     applyCommandLineInput,
     emptyCommandLine,
@@ -326,8 +324,10 @@
   }
 
   function observeOutput(bytes: Uint8Array): void {
-    markOutputReceived();
-    const text = outputDecoder.decode(bytes, { stream: true });
+    // Only the trailing bytes can match PASSWORD_PROMPT (last 80 chars of outputTail).
+    // Skipping the rest avoids decoding/regex-scanning 32KB+ log bursts on the UI thread.
+    const tailBytes = bytes.length > 512 ? bytes.subarray(bytes.length - 512) : bytes;
+    const text = outputDecoder.decode(tailBytes, { stream: bytes.length <= 512 });
     const plain = text.replace(ANSI_OSC, '').replace(ANSI_CSI, '').replace(/[\r\n]+/g, '\n');
     outputTail = `${outputTail}${plain}`.slice(-512);
     if (PASSWORD_PROMPT.test(outputTail)) {
@@ -415,8 +415,24 @@
   // the UI thread (§9). Split into bounded chunks and await each so paint yields between
   // them; a serialization chain keeps all input strictly in order across events.
   let writeChain: Promise<void> = Promise.resolve();
+  let pendingWsInput: Uint8Array[] = [];
   function sendInput(bytes: Uint8Array): void {
     if (termId == null || bytes.length === 0 || ended()) return;
+    if (ws) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(bytes);
+        return;
+      }
+      if (ws.readyState === WebSocket.CONNECTING) {
+        pendingWsInput.push(bytes);
+        return;
+      }
+    }
+    // Fallback to Tauri command when WebSocket is absent (e.g. test stubs).
+    if (bytes.length === 1 && bytes[0] === 0x03) {
+      void terminalWrite(termId, [0x03]).catch(() => {});
+      return;
+    }
     writeChain = writeChain.then(async () => {
       for (const chunk of chunkBytes(bytes)) {
         if (destroyed || termId == null) return;
@@ -491,7 +507,11 @@
   let term: Terminal | undefined;
   let fitAddon: FitAddon | undefined;
   let termId: number | undefined;
+  let ws: WebSocket | undefined;
   let destroyed = false;
+  let pendingOutputChunks: Uint8Array[] = [];
+  let pendingOutputBytes = 0;
+  let outputFlushTimer: ReturnType<typeof setTimeout> | undefined;
   // Frontend xterm initialization complete — NOT the same thing as the backend's
   // SSH `Ready` stage (session.connectStage === 'ready'). Renamed from the old
   // `ready` (2026-12-04, 方案一) so the two can never be confused again; see
@@ -535,9 +555,10 @@
     historyKey = sessionHistoryKey();
     void hydrateCommandHistory();
     void (async () => {
-      const [{ Terminal }, { FitAddon }] = await Promise.all([
+      const [{ Terminal }, { FitAddon }, { WebglAddon }] = await Promise.all([
         import('@xterm/xterm'),
-        import('@xterm/addon-fit')
+        import('@xterm/addon-fit'),
+        import('@xterm/addon-webgl')
       ]);
       if (destroyed) return;
 
@@ -550,6 +571,15 @@
       fitAddon = new FitAddon();
       term.loadAddon(fitAddon);
       term.open(container);
+      try {
+        const webgl = new WebglAddon();
+        webgl.onContextLoss(() => {
+          webgl.dispose();
+        });
+        term.loadAddon(webgl);
+      } catch {
+        // Fallback to xterm's default renderer when WebGL is unavailable.
+      }
       term.onScroll(syncScrolled);
 
       // The #1 theme-regression guard (§5.1): push the matching xterm theme to this
@@ -559,23 +589,41 @@
         if (term) term.options.theme = xtermTheme(t);
       });
 
-      // Route raw output into xterm. The channel is typed `number[]`, but the raw path
-      // actually delivers an `ArrayBuffer` (§3.3); `Uint8Array` wraps either.
-      const channel = new Channel<TerminalBytes>();
-      channel.onmessage = (msg) => {
-        if (!term) return;
-        const bytes = new Uint8Array(msg as unknown as ArrayBuffer);
-        observeOutput(bytes);
-        term.write(bytes, () => {
+      function flushOutput(): void {
+        if (outputFlushTimer !== undefined) {
+          clearTimeout(outputFlushTimer);
+          outputFlushTimer = undefined;
+        }
+        if (!term || destroyed || pendingOutputChunks.length === 0) {
+          pendingOutputChunks = [];
+          pendingOutputBytes = 0;
+          return;
+        }
+        let merged: Uint8Array;
+        if (pendingOutputChunks.length === 1) {
+          merged = pendingOutputChunks[0];
+        } else {
+          merged = new Uint8Array(pendingOutputBytes);
+          let offset = 0;
+          for (const chunk of pendingOutputChunks) {
+            merged.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+        }
+        pendingOutputChunks = [];
+        pendingOutputBytes = 0;
+        observeOutput(merged);
+        term.write(merged, () => {
           if (destroyed) return;
           syncScrolled();
           scheduleSuggestionPosition();
         });
-      };
+      }
 
       // Fit before opening so the remote PTY starts at the visible size.
       safeFit();
-      const id = await terminalOpen(session.hostName, term.cols || 80, term.rows || 24, channel);
+      const opened = await terminalOpen(session.hostName, term.cols || 80, term.rows || 24);
+      const id = opened.sessionId;
       terminalConnectProgressDidMap(id, session.id);
       if (destroyed) {
         void terminalClose(id).catch(() => {});
@@ -583,6 +631,55 @@
       }
       termId = id;
       sessions.setTermId(session.id, id);
+
+      if (opened.wsUrl) {
+        const socket = new WebSocket(opened.wsUrl);
+        socket.binaryType = 'arraybuffer';
+        ws = socket;
+        let socketOpened = false;
+        socket.onopen = () => {
+          if (destroyed || ws !== socket) {
+            socket.close();
+            return;
+          }
+          socketOpened = true;
+          if (pendingWsInput.length > 0) {
+            for (const chunk of pendingWsInput) {
+              socket.send(chunk);
+            }
+            pendingWsInput = [];
+          }
+        };
+        socket.onmessage = (event) => {
+          if (!term || destroyed || !(event.data instanceof ArrayBuffer)) return;
+          const bytes = new Uint8Array(event.data);
+          markOutputReceived();
+          pendingOutputChunks.push(bytes);
+          pendingOutputBytes += bytes.byteLength;
+          // Small interactive echoes flush immediately for zero typing latency;
+          // high-throughput bursts coalesce up to 16ms / 128KB to keep the UI responsive.
+          if (
+            (pendingOutputChunks.length === 1 && bytes.byteLength <= 1024) ||
+            pendingOutputBytes >= 128 * 1024
+          ) {
+            flushOutput();
+          } else if (outputFlushTimer === undefined) {
+            outputFlushTimer = setTimeout(flushOutput, 16);
+          }
+        };
+        socket.onclose = () => {
+          if (ws !== socket) return;
+          ws = undefined;
+          pendingWsInput = [];
+          flushOutput();
+          if (!socketOpened && !destroyed) {
+            void terminalClose(id).catch(() => {});
+            const message = '无法建立本机终端连接';
+            lastError.set(message);
+            sessions.setConnectProgress(session.id, 'failed', message);
+          }
+        };
+      }
       // The remote may have already exited before this id was recorded (fast-fail
       // connect race): terminal-exited couldn't match the tab, so settle it now.
       const exited = terminalDidExit(id);
@@ -710,8 +807,8 @@
       // receive keystrokes until the user clicks another (doc §7, M3).
       if (focused && keyboardFree()) term.focus();
     })().catch((err) => {
-      // `terminal_open` itself failed (e.g. the session could not be spawned): no
-      // PtyExited follows, so mark the tab failed here instead of leaving it hung.
+      if (destroyed) return;
+      if (termId != null) void terminalClose(termId).catch(() => {});
       const message = err instanceof Error ? err.message : String(err);
       lastError.set(message);
       sessions.setConnectProgress(session.id, 'failed', message);
@@ -723,15 +820,25 @@
     if (stageAdvanceTimer) clearTimeout(stageAdvanceTimer);
     if (overlayGraceTimer) clearTimeout(overlayGraceTimer);
     if (suggestionFrame) cancelAnimationFrame(suggestionFrame);
+    if (outputFlushTimer !== undefined) clearTimeout(outputFlushTimer);
+    pendingOutputChunks = [];
+    pendingOutputBytes = 0;
+    pendingWsInput = [];
+    const socket = ws;
+    ws = undefined;
     suggestionDisposables.forEach((disposable) => disposable.dispose());
     suggestionDisposables = [];
     themeUnsub?.();
     resizeObserver?.disconnect();
     // Idempotent: a remote-exit teardown already dropped this id backend-side (§3.4).
-    if (termId != null) void terminalClose(termId).catch(() => {});
+    if (termId != null) {
+      void terminalClose(termId).catch(() => {}).finally(() => socket?.close());
+    } else {
+      socket?.close();
+    }
     term?.dispose();
     // Null it so a byte still in flight (destroyed-before-open race) can't write to
-    // a disposed terminal — the channel callback's `if (!term)` guard then bails.
+    // a disposed terminal.
     term = undefined;
   });
 
