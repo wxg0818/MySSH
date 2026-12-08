@@ -1,36 +1,42 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 
-// Terminal streaming vertical (tech-gui.md §3.1). e2e runs against the static SPA with
-// Tauri absent, so we stub `__TAURI_INTERNALS__` at the boundary (§6.4). The stub is
-// channel-aware: `terminal_open` captures the per-session output Channel and streams a
-// prompt through it (proving raw output renders); `terminal_write` echoes a canned line
-// on Enter (proving input round-trips). The host-first path (a Dashboard card's quick connect,
-// no picker) is the load-bearing flow the stage requires.
+// Stub Tauri's control commands and route terminal bytes through binary WebSocket frames.
+// Use the DOM renderer so tests can inspect terminal rows and select visible text.
+test.use({ launchOptions: { args: ['--disable-webgl'] } });
+
 const HOSTS = [
   { name: 'web-1', hostname: 'web-1.example.com', user: 'deploy', port: 22, tags: ['prod'], source: 'manual', hasKey: true, monitoring: 'ssh', localForwards: [], tunnelAutostart: false, forwardAgent: false },
   { name: 'db-1', hostname: 'db-1.example.com', user: 'root', port: 22, tags: [], source: 'manual', hasKey: false, monitoring: 'ssh', localForwards: [], tunnelAutostart: false, forwardAgent: false }
 ];
 
-async function boot(page: Page): Promise<void> {
+const TERMINAL_WS_ORIGIN = 'ws://127.0.0.1:45123';
+const terminalState = new WeakMap<Page, { sockets: Map<number, WebSocketRoute>; writes: number[][] }>();
+
+async function boot(page: Page, options: { silent?: boolean; initialOutput?: string } = {}): Promise<void> {
+  const sockets = new Map<number, WebSocketRoute>();
+  const writes: number[][] = [];
+  terminalState.set(page, { sockets, writes });
+  await page.routeWebSocket((url) => url.origin === TERMINAL_WS_ORIGIN, (socket) => {
+    const sessionId = Number(new URL(socket.url()).searchParams.get('session'));
+    sockets.set(sessionId, socket);
+    socket.onClose(() => sockets.delete(sessionId));
+    socket.onMessage((data) => {
+      expect(Buffer.isBuffer(data)).toBe(true);
+      const bytes = [...Buffer.from(data)];
+      writes.push(bytes);
+      if (bytes.includes(13)) socket.send(Buffer.from('\r\nRESULT-OK\r\n'));
+    });
+    if (options.initialOutput) socket.send(Buffer.from(options.initialOutput));
+    if (!options.silent) socket.send(Buffer.from('myssh-ready> '));
+  });
+
   await page.addInitScript(
-    ({ hosts }) => {
+    ({ hosts, wsOrigin }) => {
       let cbid = 0;
       const win = window as unknown as Record<string, unknown>;
       const listeners: Record<string, number[]> = {};
-      // Per-channel outgoing index — the real Channel enforces message ordering.
-      const chIndex: Record<number, number> = {};
-      // Backend session id -> its output channel id, so terminal_write can echo.
-      const sessionChannel: Record<number, number> = {};
       let nextSession = 0;
       let nextSftp = 0;
-
-      function sendToChannel(chId: number, text: string): void {
-        const cb = win[`__cb${chId}`] as ((m: unknown) => void) | undefined;
-        const index = chIndex[chId] ?? 0;
-        chIndex[chId] = index + 1;
-        // The raw path delivers an ArrayBuffer; mirror that so xterm's Uint8Array wrap works.
-        cb?.({ message: new TextEncoder().encode(text).buffer, index });
-      }
 
       function fireEvent(event: string, payload: unknown): void {
         for (const id of listeners[event] ?? []) {
@@ -43,15 +49,6 @@ async function boot(page: Page): Promise<void> {
       // Lets a test simulate the remote shell exiting for a given backend session id.
       win.__fireTerminalExited = (sessionId: number, hadOutput: boolean) =>
         fireEvent('terminal-exited', { sessionId, hadOutput });
-      // ...and output the backend streams to it (the end line, a late chunk); `false`
-      // while the session is not open yet.
-      win.__sendOutput = (sessionId: number, text: string) => {
-        const chId = sessionChannel[sessionId];
-        if (chId == null) return false;
-        sendToChannel(chId, text);
-        return true;
-      };
-
       (win as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
         invoke: (cmd: string, args: Record<string, unknown>) => {
           switch (cmd) {
@@ -62,10 +59,8 @@ async function boot(page: Page): Promise<void> {
             case 'reload_hosts':
               return Promise.resolve(null);
             case 'terminal_open': {
-              const chId = (args.onOutput as { id: number }).id;
               const sid = ++nextSession;
-              sessionChannel[sid] = chId;
-              const open = (): number => {
+              const open = (): { sessionId: number; wsUrl: string } => {
                 setTimeout(
                   () =>
                     fireEvent('terminal-connect-progress', {
@@ -75,25 +70,14 @@ async function boot(page: Page): Promise<void> {
                     }),
                   0
                 );
-                // A shell prompt proves the streamed output renders.
-                if (!win.__silent) setTimeout(() => sendToChannel(chId, 'myssh-ready> '), 0);
-                return sid;
+                return { sessionId: sid, wsUrl: `${wsOrigin}/?session=${sid}&token=test` };
               };
               // A test can hold the open, as a slow connect does, until it calls __release.
               if (win.__holdOpen) return new Promise((resolve) => (win.__release = () => resolve(open())));
               return Promise.resolve(open());
             }
-            case 'terminal_write': {
-              const { sessionId, data } = args as { sessionId: number; data: number[] };
-              // Every byte the shell would get, for tests that assert what a key sent.
-              ((win.__writes ??= []) as number[][]).push(data);
-              const chId = sessionChannel[sessionId];
-              // Echo a canned result once Enter (\r == 13) arrives, so output is assertable.
-              if (chId != null && data.includes(13)) {
-                setTimeout(() => sendToChannel(chId, '\r\nRESULT-OK\r\n'), 0);
-              }
-              return Promise.resolve(null);
-            }
+            case 'terminal_write':
+              return Promise.reject(new Error('Terminal input should use WebSocket'));
             case 'terminal_paste':
               win.__pasted = ((win.__pasted as number | undefined) ?? 0) + 1;
               return Promise.resolve(null);
@@ -148,7 +132,7 @@ async function boot(page: Page): Promise<void> {
         }
       };
     },
-    { hosts: HOSTS }
+    { hosts: HOSTS, wsOrigin: TERMINAL_WS_ORIGIN }
   );
 
   await page.goto('/');
@@ -207,12 +191,12 @@ test('host-first: spawn a terminal from a card, run a command, see output, then 
   await expect(page.getByRole('button', { name: 'web-1 · terminal', exact: true })).toBeVisible();
   await expect(page.locator('.xterm')).toBeVisible();
   await expect(page.locator('.xterm-rows')).toContainText('myssh-ready');
-  await expect(page.getByRole('region', { name: '文件管理器' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'File manager' })).toBeVisible();
   await page.locator('[data-sftp-divider]').hover();
   await page.getByRole('button', { name: 'Hide directory panel' }).click();
-  await expect(page.getByRole('region', { name: '文件管理器' })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'File manager' })).toHaveCount(0);
   await page.getByRole('button', { name: 'Show directory panel' }).click();
-  await expect(page.getByRole('region', { name: '文件管理器' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'File manager' })).toBeVisible();
 
   // Run a command: focus the terminal input, type, press Enter -> canned output streams back.
   await page.locator('.xterm-helper-textarea').focus();
@@ -224,7 +208,7 @@ test('host-first: spawn a terminal from a card, run a command, see output, then 
   await page.getByRole('button', { name: 'Close web-1' }).click();
   await expect(page.locator('.xterm')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'web-1 · terminal', exact: true })).toHaveCount(0);
-  await expect(page.getByRole('region', { name: '文件管理器' })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'File manager' })).toHaveCount(0);
 });
 
 test('shows open connection details above the terminal', async ({ page }) => {
@@ -237,7 +221,7 @@ test('shows open connection details above the terminal', async ({ page }) => {
   const connection = connections.getByRole('button', { name: 'web-1 · terminal', exact: true });
   await expect(connection).toBeVisible();
   await expect(connections.getByText('deploy@web-1.example.com:22', { exact: true })).toHaveCount(0);
-  await expect(connections.getByText('web-1', { exact: true })).toHaveCount(0);
+  await expect(connection).toHaveText('web-1.example.com');
   await connection.hover();
   const tooltip = page.getByRole('tooltip');
   await expect(tooltip).toBeVisible();
@@ -269,8 +253,7 @@ test('history suggestions require an arrow before Enter completes a command', as
   await expect(page.locator('.xterm-rows')).toContainText('myssh-ready');
 
   const input = page.locator('.xterm-helper-textarea');
-  const getWrites = () =>
-    page.evaluate(() => (window as unknown as { __writes?: number[][] }).__writes ?? []);
+  const getWrites = () => writes(page);
   await input.focus();
   await page.keyboard.type('ll');
   const history = page.getByRole('listbox', { name: '历史命令提示' });
@@ -280,30 +263,29 @@ test('history suggestions require an arrow before Enter completes a command', as
   // Enter without history navigation goes straight to the remote shell.
   await page.keyboard.press('Enter');
   await expect(page.locator('.xterm-rows')).toContainText('RESULT-OK');
-  expect((await getWrites()).flat()).not.toContain(21);
+  expect(getWrites().flat()).not.toContain(21);
 
   // Arrow navigation selects a history row. Its first Enter only replaces the line.
   await page.keyboard.type('ll -');
   await expect(history).toBeVisible();
   await page.keyboard.press('ArrowUp');
   await expect(history.getByRole('option', { name: 'll -la' })).toHaveAttribute('aria-selected', 'true');
-  const beforeCompletion = (await getWrites()).length;
+  const beforeCompletion = getWrites().length;
   await page.keyboard.press('Enter');
-  await expect.poll(async () => (await getWrites()).length).toBeGreaterThan(beforeCompletion);
-  const afterCompletion = await getWrites();
-  expect(afterCompletion.slice(beforeCompletion).flat()).toEqual([21, 108, 108, 32, 45, 108, 97]);
+  await expect.poll(() => getWrites().slice(beforeCompletion).flat())
+    .toEqual([21, 108, 108, 32, 45, 108, 97]);
 
   // The next Enter is the actual shell submission.
   await page.keyboard.press('Enter');
   await expect(page.locator('.xterm-rows')).toContainText('RESULT-OK');
-  expect((await getWrites()).slice(-1)[0]).toEqual([13]);
+  await expect.poll(() => getWrites().slice(-1)[0]).toEqual([13]);
 });
 
 test('the collapsed sidebar closes only the requested session and its paired SFTP', async ({ page }) => {
   await boot(page);
   await page.getByRole('button', { name: '快速连接 web-1' }).click();
   await expect(page.locator('.xterm-rows')).toContainText('myssh-ready');
-  await expect(page.getByRole('region', { name: '文件管理器' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'File manager' })).toBeVisible();
   await page.getByRole('button', { name: 'Dashboard' }).click();
   await page.getByRole('button', { name: '快速连接 db-1' }).click();
   await page.getByRole('button', { name: 'Collapse sidebar' }).click();
@@ -333,7 +315,7 @@ test('the paired file browser starts at 22% and its divider clamps drags to 18�
   await page.getByRole('button', { name: '快速连接 web-1' }).click();
   await expect(page.locator('.xterm')).toBeVisible();
   const divider = page.locator('[data-sftp-divider]');
-  const panel = page.getByRole('region', { name: '文件管理器' });
+  const panel = page.getByRole('region', { name: 'File manager' });
   await expect(panel).toBeVisible();
   await expect(divider).toHaveAttribute('style', /right:\s*22%/);
   await expect(divider).toHaveAttribute('style', /top:/);
@@ -367,7 +349,7 @@ test('resource cards share the width and the selectable path follows the disk ca
   );
   await page.getByRole('button', { name: '快速连接 web-1' }).click();
 
-  const fileManager = page.getByRole('region', { name: '文件管理器' });
+  const fileManager = page.getByRole('region', { name: 'File manager' });
   const panel = page.getByRole('region', { name: '服务器资源' });
   const cpu = panel.getByRole('region', { name: 'CPU利用率' });
   const memory = panel.getByRole('region', { name: '内存利用率' });
@@ -375,7 +357,7 @@ test('resource cards share the width and the selectable path follows the disk ca
   const path = fileManager.getByRole('button', { name: '编辑目录路径' });
   const divider = page.getByRole('button', { name: '调整文件浏览器宽度' });
   await expect(panel).toBeVisible();
-  await expect(fileManager.getByRole('heading', { name: '文件管理器' })).toHaveCount(0);
+  await expect(fileManager.getByRole('heading', { name: 'File manager' })).toHaveCount(0);
   await expect(path.locator('..').getByRole('button', { name: 'Refresh remote' })).toBeVisible();
   await expect(fileManager.getByRole('button', { name: 'Upload files' })).toHaveCount(0);
   await expect(fileManager.getByRole('button', { name: 'New folder' })).toHaveCount(0);
@@ -437,7 +419,7 @@ test('the narrow terminal file manager refreshes beside the path and uploads a c
   await boot(page);
   await page.getByRole('button', { name: '快速连接 web-1' }).click();
   await page.getByRole('button', { name: '调整文件浏览器宽度' }).press('End');
-  const fileManager = page.getByRole('region', { name: '文件管理器' });
+  const fileManager = page.getByRole('region', { name: 'File manager' });
   await expect(fileManager).toHaveAttribute('aria-busy', 'false');
 
   await page.evaluate(() => {
@@ -486,7 +468,7 @@ test('the narrow terminal file manager refreshes beside the path and uploads a c
 test('the terminal file manager downloads to a chosen local folder', async ({ page }) => {
   await boot(page);
   await page.getByRole('button', { name: '快速连接 web-1' }).click();
-  const fileManager = page.getByRole('region', { name: '文件管理器' });
+  const fileManager = page.getByRole('region', { name: 'File manager' });
   await expect(fileManager).toHaveAttribute('aria-busy', 'false');
   await page.evaluate(() => {
     const win = window as unknown as {
@@ -509,7 +491,7 @@ test('the terminal file manager downloads to a chosen local folder', async ({ pa
   });
 
   await fileManager.getByTitle('install.sh', { exact: true }).click({ button: 'right' });
-  await page.getByRole('menuitem', { name: 'Download', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Download', exact: true }).press('Enter');
   await expect.poll(() => page.evaluate(() =>
     (window as unknown as { __chosenDownloads: Array<Record<string, unknown>> }).__chosenDownloads
   )).toEqual([expect.objectContaining({ local: '/tmp/my-downloads/install.sh', remote: '/install.sh' })]);
@@ -526,7 +508,7 @@ test('the file manager always shows live resource cards for its connected host',
   await page.getByRole('button', { name: '快速连接 web-1' }).click();
   await page.getByRole('button', { name: '调整文件浏览器宽度' }).press('End');
   await expect(page.locator('[data-sftp-divider]')).toHaveAttribute('style', /right:\s*18%/);
-  const fileManager = page.getByRole('region', { name: '文件管理器' });
+  const fileManager = page.getByRole('region', { name: 'File manager' });
   const panel = page.getByRole('region', { name: '服务器资源' });
   await expect(panel).toBeVisible();
   await expect(fileManager.getByRole('button', { name: '服务器资源', exact: true })).toHaveCount(0);
@@ -661,7 +643,10 @@ test('a terminal that opens under the palette leaves the keyboard to it', async 
   await boot(page);
   await page.evaluate(() => ((window as unknown as Record<string, unknown>).__holdOpen = true));
   await page.getByRole('button', { name: '快速连接 web-1' }).click();
-  await page.getByTitle('Command palette (⌘K)').click();
+  await page.waitForFunction(
+    () => typeof (window as unknown as Record<string, unknown>).__release === 'function'
+  );
+  await page.keyboard.press('Control+k');
   const query = page.getByRole('dialog', { name: 'Command palette' }).getByRole('textbox');
   await expect(query).toBeFocused();
 
@@ -673,7 +658,7 @@ test('a terminal that opens under the palette leaves the keyboard to it', async 
   await page.keyboard.type('db');
   await expect(query).toBeFocused();
   await expect(query).toHaveValue('db');
-  expect(await page.evaluate(() => (window as unknown as { __writes?: unknown }).__writes)).toBeUndefined();
+  expect(writes(page)).toEqual([]);
 });
 
 test('toggling the theme re-themes a live terminal (§5.1)', async ({ page }) => {
@@ -701,7 +686,6 @@ test('toggling the theme re-themes a live terminal (§5.1)', async ({ page }) =>
 
 type ExitStub = {
   __fireTerminalExited: (id: number, hadOutput: boolean) => void;
-  __sendOutput: (id: number, text: string) => boolean;
   __resizes?: number;
 };
 
@@ -709,22 +693,32 @@ const fireExited = (page: Page, id: number, hadOutput: boolean) =>
   page.evaluate(([id, hadOutput]) => {
     (window as unknown as ExitStub).__fireTerminalExited(id, hadOutput);
   }, [id, hadOutput] as const);
-const sendOutput = (page: Page, id: number, text: string) =>
-  page.evaluate(
-    ([id, text]) => (window as unknown as ExitStub).__sendOutput(id, text),
-    [id, text] as const
-  );
+function sendOutput(page: Page, id: number, text: string): boolean {
+  const socket = terminalState.get(page)!.sockets.get(id);
+  if (!socket) return false;
+  socket.send(Buffer.from(text));
+  return true;
+}
 const resizes = (page: Page) =>
   page.evaluate(() => (window as unknown as ExitStub).__resizes ?? 0);
 const terminalTab = (page: Page) =>
   page.getByRole('button', { name: 'web-1 · terminal', exact: true });
+
+test('renders the first binary output sent as soon as the WebSocket opens', async ({ page }) => {
+  await boot(page, { initialOutput: 'early output 日志\r\n' });
+  await page.getByRole('button', { name: '快速连接 web-1' }).click();
+
+  const rows = page.locator('.xterm-rows > div');
+  await expect(rows.nth(0)).toHaveText('early output 日志');
+  await expect(rows.nth(1)).toHaveText('myssh-ready>');
+});
 
 // What the backend writes under a session's last output when it ends.
 const END_LINE =
   '\r\n\x1b[2m[Connection closed. Press Enter to close this tab.]\x1b[0m\x1b[?25l\x1b[?9;1000;1002;1003l';
 
 test('a remote exit before any output (terminal-exited) tears the tab down', async ({ page }) => {
-  await boot(page);
+  await boot(page, { silent: true });
   await page.getByRole('button', { name: '快速连接 web-1' }).click();
   await expect(terminalTab(page)).toBeVisible();
   await expect(page.locator('.xterm')).toBeVisible();
@@ -743,8 +737,8 @@ test('a remote exit after output keeps the tab, takes no input, and Enter closes
 }) => {
   await bootWithClipboard(page);
   // The session also left mouse reporting on, as htop or tmux would when cut off.
-  await sendOutput(page, 1, '\x1b[?1000h\r\nPermission denied, please try again.');
-  await sendOutput(page, 1, END_LINE);
+  expect(sendOutput(page, 1, '\x1b[?1000h\r\nPermission denied, please try again.')).toBe(true);
+  expect(sendOutput(page, 1, END_LINE)).toBe(true);
   await fireExited(page, 1, true);
 
   await expect(page.locator('.xterm-rows')).toContainText('Permission denied, please try again.');
@@ -766,7 +760,7 @@ test('a remote exit after output keeps the tab, takes no input, and Enter closes
     () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))
   );
   expect(await resizes(page)).toBe(before);
-  expect(await writes(page)).toEqual([]);
+  expect(writes(page)).toEqual([]);
 
   // What the screen shows can still be copied.
   await selectPrompt(page);
@@ -782,20 +776,18 @@ test('a remote exit after output keeps the tab, takes no input, and Enter closes
   await page.keyboard.press('Enter');
   await expect(terminalTab(page)).toHaveCount(0);
   await expect(page.locator('.xterm')).toHaveCount(0);
-  expect(await writes(page)).toEqual([]);
+  expect(writes(page)).toEqual([]);
 });
 
-// A large chunk crosses the IPC asynchronously, so the first output can land after the
+// WebSocket output crosses a separate transport, so the first output can land after the
 // exit event: it still renders, and does not bring the tab back to life.
 test('output arriving after the exit renders without reviving the tab; Esc closes it', async ({
   page
 }) => {
-  await page.addInitScript(() => {
-    (window as unknown as { __silent: boolean }).__silent = true;
-  });
-  await boot(page);
+  await boot(page, { silent: true });
   await page.getByRole('button', { name: '快速连接 web-1' }).click();
   await expect(terminalTab(page)).toBeVisible();
+  await expect(terminalTab(page).locator('[role="img"]')).toHaveAttribute('aria-label', 'ok');
 
   await fireExited(page, 1, true);
   await expect.poll(() => sendOutput(page, 1, 'Permission denied, please try again.')).toBe(true);
@@ -806,7 +798,7 @@ test('output arriving after the exit renders without reviving the tab; Esc close
   await page.locator('.xterm-helper-textarea').focus();
   await page.keyboard.press('Escape');
   await expect(terminalTab(page)).toHaveCount(0);
-  expect(await writes(page)).toEqual([]);
+  expect(writes(page)).toEqual([]);
 });
 
 // Windows and Linux copy with Ctrl+Shift+C. The Desktop Chrome device reports a Windows
@@ -824,12 +816,12 @@ async function bootWithClipboard(page: Page): Promise<void> {
   await boot(page);
   await page.getByRole('button', { name: '快速连接 web-1' }).click();
   await expect(page.locator('.xterm-rows')).toContainText('myssh-ready');
+  await expect(page.getByRole('dialog', { name: 'SSH connection progress' })).toBeHidden();
 }
 
 const copied = (page: Page) =>
   page.evaluate(() => (window as unknown as { __copied: string[] }).__copied);
-const writes = (page: Page) =>
-  page.evaluate(() => (window as unknown as { __writes?: number[][] }).__writes ?? []);
+const writes = (page: Page) => [...terminalState.get(page)!.writes];
 
 /** Double-clicks the first word of the first row, as a user selects it. */
 async function selectPrompt(page: Page): Promise<void> {
@@ -843,7 +835,7 @@ test('Ctrl+Shift+C copies the selection and sends the shell nothing', async ({ p
 
   await page.keyboard.press('Control+Shift+C');
   await expect.poll(() => copied(page)).toEqual(['myssh-ready>']);
-  expect(await writes(page)).toEqual([]);
+  expect(writes(page)).toEqual([]);
 
   // Bare Ctrl+C stays the interrupt, selection or not.
   await page.keyboard.press('Control+C');
@@ -852,7 +844,7 @@ test('Ctrl+Shift+C copies the selection and sends the shell nothing', async ({ p
 
   // Ctrl+Shift+V is the webview's own paste; xterm must not turn it into ^V or a V.
   await page.keyboard.press('Control+Shift+V');
-  expect(await writes(page)).toEqual([[3]]);
+  expect(writes(page)).toEqual([[3]]);
 });
 
 test('Ctrl+Shift+C with nothing selected copies nothing', async ({ page }) => {
@@ -861,7 +853,7 @@ test('Ctrl+Shift+C with nothing selected copies nothing', async ({ page }) => {
 
   await page.keyboard.press('Control+Shift+C');
   expect(await copied(page)).toEqual([]);
-  expect(await writes(page)).toEqual([]);
+  expect(writes(page)).toEqual([]);
 });
 
 test('Ctrl+Shift+S toggles streamer mode and sends the shell no ^S', async ({ page }) => {
@@ -872,7 +864,7 @@ test('Ctrl+Shift+S toggles streamer mode and sends the shell no ^S', async ({ pa
   await expect
     .poll(() => page.evaluate(() => localStorage.getItem('myssh-streamer-mode')))
     .toBe('true');
-  expect(await writes(page)).toEqual([]);
+  expect(writes(page)).toEqual([]);
 });
 
 // WebKitGTK under a Russian layout reports keyCode 0 for letter keys, which is also
@@ -902,7 +894,7 @@ test('under a non-Latin layout Ctrl+C still interrupts and Ctrl+Shift+V still pa
   await expect
     .poll(() => page.evaluate(() => (window as unknown as { __pasted?: number }).__pasted))
     .toBe(1);
-  expect(await writes(page)).toEqual([[3], [3]]);
+  expect(writes(page)).toEqual([[3], [3]]);
 });
 
 test.describe('on macOS', () => {

@@ -1,5 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 
+// The tests inspect the terminal prompt through the DOM renderer.
+test.use({ launchOptions: { args: ['--disable-webgl'] } });
+
 // Quitting with live work asks first (tech-gui.md §4.3). Tauri is stubbed at
 // `__TAURI_INTERNALS__` (§6.4): the window's close, and the tray's or app menu's Quit,
 // arrive as `tauri://close-requested`, and the stub records every command so a test can
@@ -10,9 +13,15 @@ const HOSTS = [
 
 type Call = { cmd: string; args: Record<string, unknown> };
 
+const TERMINAL_WS_URL = 'ws://127.0.0.1:45123/?session=1&token=test';
+
 async function boot(page: Page, options: { tunnel?: boolean; visible?: boolean } = {}): Promise<void> {
+  await page.routeWebSocket((url) => url.href === TERMINAL_WS_URL, (socket) => {
+    socket.send(Buffer.from('ready> '));
+  });
+
   await page.addInitScript(
-    ({ hosts, tunnel, visible }) => {
+    ({ hosts, tunnel, visible, wsUrl }) => {
       let cbid = 0;
       const listeners: Record<string, number[]> = {};
       const win = window as unknown as Record<string, unknown>;
@@ -44,14 +53,8 @@ async function boot(page: Page, options: { tunnel?: boolean; visible?: boolean }
               return Promise.resolve(null);
             case 'set_tray_behavior':
               return Promise.resolve({ available: true, minimize: true });
-            case 'terminal_open': {
-              const chId = (args.onOutput as { id: number }).id;
-              setTimeout(() => {
-                const cb = win[`__cb${chId}`] as ((m: unknown) => void) | undefined;
-                cb?.({ message: new TextEncoder().encode('ready> ').buffer, index: 0 });
-              }, 0);
-              return Promise.resolve(1);
-            }
+            case 'terminal_open':
+              return Promise.resolve({ sessionId: 1, wsUrl });
             case 'plugin:window|is_visible':
               return Promise.resolve(visible);
             case 'plugin:event|listen': {
@@ -73,7 +76,7 @@ async function boot(page: Page, options: { tunnel?: boolean; visible?: boolean }
         }
       };
     },
-    { hosts: HOSTS, tunnel: options.tunnel ?? false, visible: options.visible ?? true }
+    { hosts: HOSTS, tunnel: options.tunnel ?? false, visible: options.visible ?? true, wsUrl: TERMINAL_WS_URL }
   );
   await page.goto('/');
   await expect(page.getByText('web-1', { exact: true })).toBeVisible();

@@ -158,28 +158,41 @@ struct TerminalAutoLogin {
     username: String,
     password: Option<String>,
     tail: String,
+    seen_bytes: usize,
     username_sent: bool,
     password_sent: bool,
 }
 
 impl TerminalAutoLogin {
+    /// Switch login banners appear at the start of the session; stop scanning
+    /// once enough output has passed so long-lived `tail` streams incur zero cost.
+    const MAX_SCAN_BYTES: usize = 16 * 1024;
+
     fn new(host: &Host) -> Self {
         Self {
             username: host.user.clone(),
             password: host.password.clone(),
             tail: String::new(),
+            seen_bytes: 0,
             username_sent: false,
             password_sent: false,
         }
     }
 
     fn response(&mut self, data: &[u8]) -> Option<Vec<u8>> {
-        if self.password.is_none() || (self.username_sent && self.password_sent) {
+        if self.password.is_none()
+            || (self.username_sent && self.password_sent)
+            || self.seen_bytes >= Self::MAX_SCAN_BYTES
+        {
             return None;
         }
+        self.seen_bytes = self.seen_bytes.saturating_add(data.len());
         self.tail.push_str(&String::from_utf8_lossy(data));
         if self.tail.len() > 512 {
-            let keep_from = self.tail.len().saturating_sub(256);
+            let mut keep_from = self.tail.len().saturating_sub(256);
+            while keep_from < self.tail.len() && !self.tail.is_char_boundary(keep_from) {
+                keep_from += 1;
+            }
             self.tail = self.tail[keep_from..].to_string();
         }
         let prompt = strip_terminal_escape_sequences(&self.tail)
@@ -278,7 +291,7 @@ async fn open_shell(
 }
 
 /// Owns the russh channel for one session and multiplexes I/O until close/EOF.
-#[allow(clippy::too_many_arguments)] // additive raw-output sink (§3.6) is the 8th
+#[allow(clippy::too_many_arguments)]
 async fn session_task(
     id: SessionId,
     host: Host,
@@ -288,7 +301,7 @@ async fn session_task(
     mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>,
     mut cancel_rx: watch::Receiver<bool>,
     tx: mpsc::Sender<CoreEvent>,
-    raw_output: Option<mpsc::Sender<(SessionId, Vec<u8>)>>,
+    raw_output: Option<mpsc::Sender<Vec<u8>>>,
 ) {
     // Phase A/B: connect, authenticate — asking for a password in the tab when
     // the keys do not get in — and open the remote shell. Failures are reported
@@ -390,12 +403,13 @@ async fn session_task(
         }
         Err(e) => Err(e),
     };
-    let (_handle, mut channel) = match result {
+    let (_handle, channel) = match result {
         Ok(pair) => pair,
         Err(e) => {
             progress.report(crate::event::TerminalConnectStage::Failed, e.to_string());
             // The tab goes first: the TUI reports a closed tab in the status bar,
             // and the reason has to be the message that stays there.
+            drop(raw_output);
             let _ = tx.send(CoreEvent::PtyExited(id)).await;
             // A tab closed at the password prompt needs no error.
             if !closed {
@@ -408,6 +422,7 @@ async fn session_task(
         }
     };
 
+    let (mut read_half, write_half) = channel.split();
     let mut auto_login = TerminalAutoLogin::new(&host);
     let mut first_output = true;
     let mut ready_reported = false;
@@ -418,71 +433,92 @@ async fn session_task(
     let ready_timeout = tokio::time::sleep(Duration::from_millis(900));
     tokio::pin!(ready_timeout);
 
-    // Phase C: pump loop (official russh interactive idiom). `wait` is the only
-    // &mut method, so a single owning task can select over it and the control
-    // receiver without aliasing.
-    loop {
-        tokio::select! {
-            msg = channel.wait() => match msg {
-                // stdout and remote stderr both render in a real terminal.
-                Some(ChannelMsg::Data { data })
-                | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    if first_output {
-                        first_output = false;
-                        tracing::debug!(
-                            host = %host.name,
-                            bytes = data.len(),
-                            "terminal first output received"
-                        );
+    // Split SSH read and write into independent tasks so output backpressure can
+    // never block Ctrl::Input (Enter, Ctrl+C, resize) from reaching the server.
+    let reader = async {
+        loop {
+            tokio::select! {
+                msg = read_half.wait() => match msg {
+                    // stdout and remote stderr both render in a real terminal.
+                    Some(ChannelMsg::Data { data })
+                    | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        if first_output {
+                            first_output = false;
+                            tracing::debug!(
+                                host = %host.name,
+                                bytes = data.len(),
+                                "terminal first output received"
+                            );
+                        }
+                        if !ready_reported {
+                            ready_reported = true;
+                            progress.report(
+                                crate::event::TerminalConnectStage::Ready,
+                                String::from("SSH 终端已就绪"),
+                            );
+                        }
+                        if let Some(raw) = &raw_output {
+                            if raw.send(data.to_vec()).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            feed_parser(&parser, &data);
+                            let _ = tx.send(CoreEvent::PtyOutput(id)).await;
+                        }
+                        if let Some(response) = auto_login.response(&data) {
+                            tracing::debug!(
+                                host = %host.name,
+                                configured_user = %auto_login.username,
+                                username_sent = auto_login.username_sent,
+                                password_sent = auto_login.password_sent,
+                                "auto-filled terminal login prompt"
+                            );
+                            let _ = write_half.data(response.as_slice()).await;
+                        }
                     }
-                    if !ready_reported {
-                        ready_reported = true;
-                        progress.report(
-                            crate::event::TerminalConnectStage::Ready,
-                            String::from("SSH 终端已就绪"),
-                        );
-                    }
-                    feed_parser(&parser, &data);
-                    let _ = tx.send(CoreEvent::PtyOutput(id)).await;
-                    // Additive GUI tap (tech-gui.md §3.6): mirror the raw bytes to
-                    // the frontend channel. Absent for the TUI → no behaviour change.
-                    if let Some(raw) = &raw_output {
-                        let _ = raw.send((id, data.to_vec())).await;
-                    }
-                    if let Some(response) = auto_login.response(&data) {
-                        tracing::debug!(
-                            host = %host.name,
-                            configured_user = %auto_login.username,
-                            username_sent = auto_login.username_sent,
-                            password_sent = auto_login.password_sent,
-                            "auto-filled terminal login prompt"
-                        );
-                        let _ = channel.data(response.as_slice()).await;
-                    }
+                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                    _ => {} // ExitStatus etc.: ignore, wait for Close.
+                },
+                () = &mut ready_timeout, if !ready_reported => {
+                    ready_reported = true;
+                    progress.report(
+                        crate::event::TerminalConnectStage::Ready,
+                        String::from("SSH 终端已就绪"),
+                    );
                 }
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-                _ => {} // ExitStatus etc.: ignore, wait for Close.
-            },
-            () = &mut ready_timeout, if !ready_reported => {
-                ready_reported = true;
-                progress.report(
-                    crate::event::TerminalConnectStage::Ready,
-                    String::from("SSH 终端已就绪"),
-                );
             }
-            cmd = ctrl_rx.recv() => match cmd {
-                Some(Ctrl::Input(bytes)) => {
-                    let _ = channel.data(&bytes[..]).await;
-                }
-                Some(Ctrl::Resize { cols, rows }) => {
-                    let _ = channel.window_change(cols as u32, rows as u32, 0, 0).await;
-                }
-                Some(Ctrl::Close) | None => break,
-            },
         }
-    }
+    };
 
-    let _ = channel.eof().await;
+    let writer = async {
+        while let Some(cmd) = ctrl_rx.recv().await {
+            match cmd {
+                Ctrl::Input(bytes) => {
+                    if let Err(error) = write_half.data(&bytes[..]).await {
+                        tracing::warn!(id, %error, "terminal SSH input write failed");
+                        break;
+                    }
+                }
+                Ctrl::Resize { cols, rows } => {
+                    if let Err(error) = write_half
+                        .window_change(cols as u32, rows as u32, 0, 0)
+                        .await
+                    {
+                        tracing::warn!(id, %error, "terminal SSH resize failed");
+                    }
+                }
+                Ctrl::Close => break,
+            }
+        }
+        let _ = write_half.eof().await;
+    };
+
+    tokio::select! {
+        _ = reader => {}
+        _ = writer => {}
+        _ = cancel_rx.changed() => {}
+    }
+    drop(raw_output);
     let _ = tx.send(CoreEvent::PtyExited(id)).await;
     // _handle drops here → russh closes the TCP connection.
 }
@@ -494,7 +530,7 @@ struct InlinePrompt<'a> {
     id: SessionId,
     parser: &'a Arc<Mutex<vt100::Parser>>,
     tx: &'a mpsc::Sender<CoreEvent>,
-    raw_output: Option<&'a mpsc::Sender<(SessionId, Vec<u8>)>>,
+    raw_output: Option<&'a mpsc::Sender<Vec<u8>>>,
     ctrl_rx: &'a mut mpsc::UnboundedReceiver<Ctrl>,
     /// The latest window size, for the shell opened once the login is done.
     size: (u16, u16),
@@ -518,10 +554,11 @@ impl InlinePrompt<'_> {
     }
 
     async fn print(&self, text: &str) {
-        feed_parser(self.parser, text.as_bytes());
-        let _ = self.tx.send(CoreEvent::PtyOutput(self.id)).await;
         if let Some(raw) = self.raw_output {
-            let _ = raw.send((self.id, text.as_bytes().to_vec())).await;
+            let _ = raw.send(text.as_bytes().to_vec()).await;
+        } else {
+            feed_parser(self.parser, text.as_bytes());
+            let _ = self.tx.send(CoreEvent::PtyOutput(self.id)).await;
         }
     }
 }
@@ -638,32 +675,14 @@ impl PasswordLine {
 pub struct PtyManager {
     sessions: Vec<PtySession>,
     next_id: u64,
-    /// Optional raw-output tap (GUI only). When set, each session task ALSO
-    /// forwards every data chunk here, tagged by its [`SessionId`], alongside the
-    /// existing parser feed + `PtyOutput` nudge. `None` for the TUI, whose path is
-    /// byte-for-byte unchanged.
-    raw_output: Option<mpsc::Sender<(SessionId, Vec<u8>)>>,
 }
 
 impl PtyManager {
-    /// Creates an empty manager with no raw-output tap (the TUI path).
+    /// Creates an empty manager.
     pub fn new() -> Self {
         Self {
             sessions: Vec::new(),
             next_id: 1,
-            raw_output: None,
-        }
-    }
-
-    /// Creates an empty manager that also mirrors every session's raw bytes into
-    /// `raw_output`, keyed by [`SessionId`] (the GUI terminal tap). Sessions and
-    /// the id space are identical to [`PtyManager::new`]; only the extra sink
-    /// differs, so the TUI construction path is unaffected.
-    pub fn with_raw_output(raw_output: mpsc::Sender<(SessionId, Vec<u8>)>) -> Self {
-        Self {
-            sessions: Vec::new(),
-            next_id: 1,
-            raw_output: Some(raw_output),
         }
     }
 
@@ -682,7 +701,7 @@ impl PtyManager {
         rows: u16,
         tx: mpsc::Sender<CoreEvent>,
     ) -> Result<SessionId> {
-        let id = self.open_pending(host, cols, rows, tx)?;
+        let id = self.open_pending(host, cols, rows, tx, None)?;
         self.start(id);
         Ok(id)
     }
@@ -690,13 +709,14 @@ impl PtyManager {
     /// Creates a session task that waits until the caller has installed any
     /// external routing for the inner id. This is used by the GUI to make the
     /// channel and public-id mapping visible before the first progress event
-    /// or output byte can be produced.
+    /// or output byte can be produced. With a raw sink the GUI parses the stream.
     pub fn open_pending(
         &mut self,
         host: &Host,
         cols: u16,
         rows: u16,
         tx: mpsc::Sender<CoreEvent>,
+        raw_output: Option<mpsc::Sender<Vec<u8>>>,
     ) -> Result<SessionId> {
         let id = self.next_id;
         self.next_id += 1;
@@ -704,7 +724,6 @@ impl PtyManager {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let (start_tx, start_rx) = oneshot::channel();
-        let raw_output = self.raw_output.clone();
         let host_name = host.name.clone();
         let task_host = host.clone();
         let task_parser = Arc::clone(&parser);
@@ -882,14 +901,6 @@ mod tests {
     }
 
     #[test]
-    fn default_construction_has_no_raw_tap() {
-        // The TUI path must be byte-for-byte unchanged (tech-gui.md §3.6): the
-        // additive sink is absent unless a GUI opts in via `with_raw_output`.
-        assert!(PtyManager::new().raw_output.is_none());
-        assert!(PtyManager::default().raw_output.is_none());
-    }
-
-    #[test]
     fn terminal_auto_login_fills_switch_prompts_from_the_host() {
         let host = Host {
             user: "admin".into(),
@@ -914,9 +925,20 @@ mod tests {
     }
 
     #[test]
-    fn with_raw_output_installs_the_tap() {
-        let (raw_tx, _raw_rx) = mpsc::channel::<(SessionId, Vec<u8>)>(1);
-        assert!(PtyManager::with_raw_output(raw_tx).raw_output.is_some());
+    fn terminal_auto_login_handles_multibyte_utf8_across_tail_truncation() {
+        let host = Host {
+            user: "admin".into(),
+            password: Some("secret".into()),
+            ..Host::default()
+        };
+        let mut login = TerminalAutoLogin::new(&host);
+        // 3-byte UTF-8 chars ('：') straddling the 256-byte truncation boundary.
+        let chunk = format!("{}：\n", "a".repeat(250));
+        for _ in 0..4 {
+            assert_eq!(login.response(chunk.as_bytes()), None);
+        }
+        let odd_offset_chunk = format!("{}：\n", "专".repeat(180));
+        assert_eq!(login.response(odd_offset_chunk.as_bytes()), None);
     }
 
     #[tokio::test]

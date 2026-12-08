@@ -336,19 +336,13 @@ pub struct KeySetupStepDto {
     pub description: String,
 }
 
-/// Raw PTY output bytes for a terminal session's per-session `Channel` (tech-gui.md
-/// §3.3/§3.6). Deliberately **not** `Serialize`: that dodges the blanket
-/// `Serialize -> IpcResponse` mapping (which would JSON-encode to a slow `number[]`),
-/// so the bytes ride the channel as a raw `ArrayBuffer` that xterm writes directly.
-/// Only ever sent, never received — the sole non-DTO on the boundary.
-#[derive(specta::Type)]
-#[specta(transparent)]
-pub struct TerminalBytes(pub Vec<u8>);
-
-impl tauri::ipc::IpcResponse for TerminalBytes {
-    fn body(self) -> tauri::Result<tauri::ipc::InvokeResponseBody> {
-        Ok(tauri::ipc::InvokeResponseBody::Raw(self.0))
-    }
+/// Returned by `terminal_open`: public session id and the authenticated loopback
+/// WebSocket URL used to stream terminal I/O directly to xterm.js.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOpenDto {
+    pub session_id: u64,
+    pub ws_url: String,
 }
 
 impl From<&HostSource> for HostSourceDto {

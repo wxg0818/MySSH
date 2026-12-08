@@ -15,12 +15,20 @@ type Unlock = { keyPath: string; passphrase: string };
 
 type Terminal = 'locked' | 'slow' | 'ok';
 
+const TERMINAL_WS_ORIGIN = 'ws://127.0.0.1:45123';
+
 async function boot(
   page: Page,
   opts: { lockedAtLaunch: boolean; terminal?: Terminal; unlockDelay?: number }
 ): Promise<void> {
+  await page.routeWebSocket((url) => url.origin === TERMINAL_WS_ORIGIN, (socket) => {
+    if (opts.terminal === 'ok' || opts.terminal === 'slow') {
+      socket.send(Buffer.from('ready> '));
+    }
+  });
+
   await page.addInitScript(
-    ({ hosts, key, other, lockedAtLaunch, terminal, unlockDelay }) => {
+    ({ hosts, key, other, lockedAtLaunch, terminal, unlockDelay, wsOrigin }) => {
       let cbid = 0;
       const win = window as unknown as Record<string, unknown>;
       const listeners: Record<string, number[]> = {};
@@ -61,14 +69,26 @@ async function boot(
               );
             }
             case 'terminal_open': {
-              if (terminal === 'ok') return Promise.resolve(7);
+              const opened = (sessionId: number) => ({
+                sessionId,
+                wsUrl: `${wsOrigin}/?session=${sessionId}&token=test`
+              });
+              const ready = () => {
+                setTimeout(() => fire('terminal-connect-progress', {
+                  sessionId: 7,
+                  stage: 'ready',
+                  message: 'SSH terminal ready'
+                }), 0);
+                return opened(7);
+              };
+              if (terminal === 'ok') return Promise.resolve(ready());
               if (terminal === 'slow') {
                 // The key locks another tab while this one is still opening.
                 setTimeout(() => fire('key-passphrase-required', { hostName: 'web-2', keyPath: key }), 0);
                 return new Promise((resolve) =>
                   setTimeout(() => {
                     win.__opened = true;
-                    resolve(7);
+                    resolve(ready());
                   }, 600)
                 );
               }
@@ -78,7 +98,7 @@ async function boot(
                 fire('key-passphrase-required', { hostName: 'web-1', keyPath: key });
               }, 30);
               setTimeout(() => fire('terminal-exited', { sessionId: 1, hadOutput: false }), 400);
-              return Promise.resolve(1);
+              return Promise.resolve(opened(1));
             }
             case 'plugin:event|listen': {
               const { event, handler } = args as { event: string; handler: number };
@@ -105,7 +125,8 @@ async function boot(
       other: OTHER,
       lockedAtLaunch: opts.lockedAtLaunch,
       terminal: opts.terminal ?? 'locked',
-      unlockDelay: opts.unlockDelay ?? 0
+      unlockDelay: opts.unlockDelay ?? 0,
+      wsOrigin: TERMINAL_WS_ORIGIN
     }
   );
   await page.goto('/');
@@ -214,7 +235,7 @@ test('closing the dialog hands the keyboard back to the terminal it covered', as
   await expect(page.getByRole('dialog', { name: 'Unlock SSH key' }).getByLabel('Passphrase')).toBeFocused();
 
   await page.keyboard.press('Escape');
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.getByRole('dialog', { name: 'Unlock SSH key' })).toHaveCount(0);
   await expect(terminalInput).toBeFocused();
 });
 
@@ -261,7 +282,7 @@ test('Escape on the prompt closes only the prompt, not the form under it', async
 
   await page.getByRole('button', { name: 'Add host' }).click();
   const editor = page.getByRole('dialog', { name: 'Add host' });
-  const name = editor.getByLabel('Name', { exact: true });
+  const name = editor.getByLabel('主机别名');
   await name.fill('db-9');
 
   await page.evaluate((key) => {

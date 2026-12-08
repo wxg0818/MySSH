@@ -3,30 +3,32 @@
 //! raw `Channel` (§3.3/§3.6) — never as a command return or a global event; the
 //! frontend-facing ids are the registry's public ids.
 
-use tauri::ipc::Channel;
-use tauri::State;
+use tauri::{AppHandle, State};
 
-use crate::dto::TerminalBytes;
+use crate::dto::TerminalOpenDto;
 use crate::error::CommandError;
 use crate::state::GuiState;
 
-/// Open a terminal for `host_name`, streaming raw output into `on_output`. Returns
-/// the public session id used by the write/resize/close commands (tech-gui.md §4.2).
+/// Open a terminal for `host_name` and return its public session id together with
+/// the authenticated loopback WebSocket URL for streaming I/O.
 #[tauri::command]
 #[specta::specta]
 pub async fn terminal_open(
+    app: AppHandle,
     state: State<'_, GuiState>,
     host_name: String,
     cols: u16,
     rows: u16,
-    on_output: Channel<TerminalBytes>,
-) -> Result<u64, CommandError> {
-    // Async so this runs on the Tauri async runtime: `PtyManager::open` spawns the
-    // session task with `tokio::spawn`, which panics ("no reactor running") from a
-    // sync command on the main thread. Mirrors async `sftp_open`/`reload_hosts`.
-    state
-        .open_terminal(&host_name, cols, rows, on_output)
-        .map_err(|message| CommandError { message })
+) -> Result<TerminalOpenDto, CommandError> {
+    let ws = state
+        .terminal_ws_server(app)
+        .await
+        .map_err(|message| CommandError { message })?;
+    let (session_id, output) = state
+        .open_terminal(&host_name, cols, rows)
+        .map_err(|message| CommandError { message })?;
+    let ws_url = ws.register(session_id, output);
+    Ok(TerminalOpenDto { session_id, ws_url })
 }
 
 /// Send keystrokes / pasted bytes to a terminal (tech-gui.md §4.2). Input is

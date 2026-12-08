@@ -1,7 +1,6 @@
 // Thin typed wrappers over the generated command bindings (tech-gui.md §3.5).
 // Components call these, never `invoke` directly.
 
-import type { Channel } from '@tauri-apps/api/core';
 import { commands } from '$lib/bindings';
 import type {
   FileEntryDto,
@@ -9,7 +8,7 @@ import type {
   HostGroupDto,
   HostInputDto,
   SnippetDto,
-  TerminalBytes,
+  TerminalOpenDto,
   TraySupportDto,
   UpdateConfigDto,
   UpdateInfoDto
@@ -105,15 +104,13 @@ export async function executeSnippet(
   if (res.status === 'error') throw new Error(res.error.message);
 }
 
-/** Open a terminal for `hostName`, streaming raw output into `onOutput`; returns the
- *  public session id used by the write/resize/close wrappers (tech-gui.md §3.3/§4.2). */
+/** Open a terminal for `hostName` and return its session id and loopback WS URL. */
 export async function terminalOpen(
   hostName: string,
   cols: number,
-  rows: number,
-  onOutput: Channel<TerminalBytes>
-): Promise<number> {
-  const res = await commands.terminalOpen(hostName, cols, rows, onOutput);
+  rows: number
+): Promise<TerminalOpenDto> {
+  const res = await commands.terminalOpen(hostName, cols, rows);
   if (res.status === 'error') throw new Error(res.error.message);
   return res.data;
 }

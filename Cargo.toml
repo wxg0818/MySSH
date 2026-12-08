@@ -6,7 +6,7 @@ members = ["crates/myssh-core", "crates/myssh-tui", "crates/myssh-gui"]
 default-members = ["crates/myssh-core", "crates/myssh-tui"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -14,7 +14,7 @@ repository = "https://github.com/wxg0818/MySSH"
 
 [workspace.dependencies]
 # Async runtime — explicit features only; avoids pulling in unused tokio subsystems.
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "process", "fs", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "process", "fs", "io-util", "net"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 anyhow = "1"
