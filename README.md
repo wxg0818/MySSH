@@ -4,9 +4,9 @@
 
 ### Every server you manage, in one window. Dashboard, terminal, SFTP, snippets.
 
-<img src="assets/gui.webp" alt="MySSH GUI dashboard" width="900">
+<img src="assets/gui.webp" alt="MySSH desktop dashboard with host groups, status and quick-connect buttons" width="900">
 
-<sub>Example hosts and data.</sub>
+<sub>MySSH v0.6.0 with example hosts and data.</sub>
 
 [![Downloads](https://img.shields.io/github/downloads/wxg0818/MySSH/total?label=total%20installs&color=2ea44f)](https://github.com/wxg0818/MySSH/releases)
 [![Latest release](https://img.shields.io/github/v/release/wxg0818/MySSH?label=latest)](https://github.com/wxg0818/MySSH/releases/latest)
@@ -60,15 +60,17 @@ MySSH itself runs without an account and reads your existing `~/.ssh/config`, in
 Add a server once and see its connection status, address, uptime and system on the dashboard. Quick connect opens a PTY terminal with a resizable remote file browser and live CPU, memory and disk usage. The card menu also provides editing, cloning and file management.
 
 ### Live dashboard
-Cards show each host's connection status, address, uptime and operating system. Group the grid by tag, sort it, or drag a server name to set your own order. CPU, memory and disk usage appear beside the terminal after connecting.
+Cards show each host's connection status, address, uptime and operating system. Use the sidebar to filter by a saved host group. In View options, group the grid by tag or change its sort order. Drag a server name to set your own order. CPU, memory and disk usage appear beside the terminal after connecting.
 
 ### Real terminals
-Full PTY sessions in tabs. Open as many servers as you need, switch between them from the sidebar, and keep them running while you work in the dashboard.
+Switch between open PTY sessions in the Connections bar at the top of the workspace. A session stays open while you work in the dashboard. Follow the SSH connection progress, inspect its logs, cancel a pending connection or retry after a failure.
 
-<img src="assets/terminal.webp" alt="MySSH terminal with resource usage and remote file browser" width="900">
+Split a tab side by side or top to bottom, drag the divider to resize panes, or use the terminal's full-screen view. Press Esc to leave full-screen view. The split limit is under **Settings → Terminal panes → Max splits per tab**.
+
+<img src="assets/terminal.webp" alt="MySSH Connections bar above a live SSH terminal and its remote file browser and resource cards" width="900">
 
 ### Two panel SFTP
-Local on the left, remote on the right. Tick the files and folders you want and move them across, or just drag them from one side to the other, or straight from your file manager onto the server. Watch the progress bar, select many at once, see when each file was last changed. Nobody remembers `scp -r` syntax anyway.
+Open file management from the host card's menu to see local files on the left and remote files on the right. Select files and folders to transfer, drag them between panels, or drop local files from your file manager onto the remote panel. The transfer view shows progress, and each file row shows when it was last modified.
 
 You can browse remote directories while a file downloads. Large files use concurrent SFTP reads. To tune a new SFTP session, add these values to `config.toml` in your MySSH config directory:
 
@@ -84,13 +86,13 @@ The chunk size is clamped to 32–256 KiB and further reduced to the server's re
 Save the commands you paste every week. Pick a snippet, tick the hosts to send it to, and it runs on all of them at once. Snippets take parameters, so `sudo systemctl restart {{service}}` asks you for the name.
 
 ### Search everything
-Hit ⌘K and start typing. Every host you have, plus every session already open. Enter drops you into a terminal on the host you picked, or back into the session you left.
+Press ⌘K on macOS or Ctrl+K on Windows and Linux to find hosts and open sessions. Press Enter to open the selected host or switch to the selected session.
 
 ### Streamer mode
-Swaps every real IP on screen for a fake one. Record a demo or share your screen without leaking client infrastructure.
+Press ⌘⇧S on macOS or Ctrl+Shift+S on Windows and Linux to mask host addresses displayed by the app. Remote command output is displayed as received.
 
-### Light and dark themes
-Both ship in the app. Switch from the sidebar.
+### Themes and settings
+Switch between light and dark themes from the sidebar. Settings includes English and Simplified Chinese, a wheel picker for the dashboard auto-refresh interval, and a hidden-files toggle for the file browser.
 
 ### Small
 An earlier M4 Mac comparison reported around 130 MB of RAM for MySSH and 649 MB for Termius. These figures have not been remeasured for the current version; see the [comparison](#comparison).
@@ -101,9 +103,9 @@ An earlier M4 Mac comparison reported around 130 MB of RAM for MySSH and 649 MB 
 
 Password auth on a fresh VPS is the thing you always mean to fix and never do. MySSH does it in one click.
 
-Pick a host you added yourself that has no key configured, hit **Set up SSH key**, and the app generates an Ed25519 key, appends the public half to `authorized_keys`, and switches the host over to key auth. It then opens a fresh connection with the new key to prove the key works, and only after that does it turn password login off. There is no confirmation step in between: starting the flow means going through with it.
+Open the key setup action from the menu of a host you added, review the changes, and confirm with **Set up key login**. MySSH generates or reuses an Ed25519 key, adds its public key to `authorized_keys`, and verifies key authentication with a fresh connection. It then attempts to disable SSH password login for the server when the account has passwordless `sudo`.
 
-Before touching `sshd_config` it saves a backup on the server. If any step fails, it restores the backup and leaves your access exactly as it was. Your private key never leaves your machine, and nothing gets sent anywhere except the server you chose.
+Before editing `sshd_config`, MySSH saves a backup on the server. If the server configuration change fails, MySSH attempts to restore the backup and reports the outcome in the setup dialog. Your private key stays on your machine.
 
 The code lives in [`crates/myssh-core/src/ssh/key_setup.rs`](crates/myssh-core/src/ssh/key_setup.rs). Read it before you point this at production. That is the whole point of shipping it open source.
 
