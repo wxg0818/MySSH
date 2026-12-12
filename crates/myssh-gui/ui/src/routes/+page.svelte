@@ -9,13 +9,17 @@
   import type { HostGroupDto } from '$lib/bindings';
   import { deleteHostGroup, listHostGroups, listHosts, reloadHosts, saveHostGroup } from '$lib/ipc/commands';
   import { hosts } from '$lib/stores/hosts';
+  import { hostGroups } from '$lib/stores/hostGroups';
   import { lastError } from '$lib/stores/notifications';
   import { activeEntity } from '$lib/stores/activeEntity';
   import { sessions } from '$lib/stores/sessions';
   import { hiddenHosts } from '$lib/stores/hiddenHosts';
+  import { hiddenAccess } from '$lib/stores/settings';
+  import { shellCopy } from '$lib/components/shellCopy';
   import { Icon } from '$lib/theme';
   import AppShell from '$lib/components/AppShell.svelte';
   import PaneToolbar from '$lib/components/PaneToolbar.svelte';
+  import PaneHeader from '$lib/components/PaneHeader.svelte';
   import SplitDivider from '$lib/components/SplitDivider.svelte';
   import Dashboard from '$lib/screens/Dashboard.svelte';
   import TerminalHome from '$lib/screens/TerminalHome.svelte';
@@ -38,14 +42,13 @@
   import { workspaceSize } from '$lib/stores/ui';
   import { collectDividers, groupIdForSession, listLeaves, paneLayouts, rectFor, sessionIdForLeaf } from '$lib/stores/paneLayout';
 
-  let hostGroups = $state<HostGroupDto[]>([]);
   let selectedGroupId = $state<string | null>(null);
   let groupManagerOpen = $state(false);
   let groupManagerTrigger: HTMLElement | null = null;
   let loadingGroups: Promise<void> | undefined;
 
   const dashboardActive = $derived($activeEntity.kind === 'dashboard');
-  const selectedGroup = $derived(hostGroups.find((group) => group.id === selectedGroupId));
+  const selectedGroup = $derived($hostGroups.find((group) => group.id === selectedGroupId));
   const visibleHosts = $derived.by(() => {
     const hidden = new Set($hiddenHosts.map((host) => host.name));
     return $hosts.filter((host) => !hidden.has(host.name));
@@ -68,7 +71,7 @@
     void listHosts().then(hosts.set).catch(reportError);
     loadingGroups = listHostGroups()
       .then((groups) => {
-        hostGroups = groups;
+        hostGroups.set(groups);
       })
       .catch(reportError);
   });
@@ -93,24 +96,17 @@
 
   async function persistGroup(group: HostGroupDto): Promise<void> {
     await loadingGroups;
-    hostGroups = await saveHostGroup(group);
+    hostGroups.set(await saveHostGroup(group));
   }
 
   async function removeGroup(id: string): Promise<void> {
     await loadingGroups;
-    hostGroups = await deleteHostGroup(id);
+    hostGroups.set(await deleteHostGroup(id));
     if (selectedGroupId === id) selectedGroupId = null;
     await reloadHosts().catch(reportError);
   }
 
   const activeSessionId = $derived($activeEntity.kind === 'session' ? $activeEntity.id : null);
-
-  // The pane toolbar (doc §6, M4) mounts once for the single active unsplit
-  // session — a group's own per-leaf toolbar is rendered inside the split
-  // branch below instead, since each leaf needs its own sessionId/hostName.
-  const activeUnsplitSession = $derived(
-    activeSessionId == null ? undefined : $sessions.find((s) => s.id === activeSessionId)
-  );
 
   // Split-pane integration (doc §7, M3). If the active session belongs to a split
   // group — whether it's the group's anchor or some other pane in it — the whole
@@ -233,6 +229,11 @@
   /** A pane gained focus (click, or tabbing into it): make it the group's focused
    *  leaf and the app's active entity, so split-again/close/⌘W all target the pane
    *  the user is actually looking at (doc §7). */
+  // 隐藏主机 switched off in Settings while its page is open: back to the Dashboard.
+  $effect(() => {
+    if (!$hiddenAccess && $activeEntity.kind === 'hidden') activeEntity.selectDashboard();
+  });
+
   function focusPane(groupId: string, leafId: string, sessionId: number): void {
     paneLayouts.setFocus(groupId, leafId);
     activeEntity.activateSession(sessionId);
@@ -244,13 +245,16 @@
      above -- the *focused* leaf inside a split group, or the lone active
      session outside one. GlobalFullscreenToggle's split button acts on this pane. -->
 <AppShell
-  summaryHosts={dashboardActive ? dashboardHosts : visibleHosts}
   sidePanelOpen={activeTerminal != null && sidePanelOpen}
   sidePanelWidth={sidePanelPercent}
   splitSessionId={focusedSessionId}
 >
 
-  <div bind:this={workspace} class="relative h-full {dividerDragging ? 'select-none' : ''}">
+  <!-- A split shows its panes as inset cards on the inset surface (2026-12-11). -->
+  <div
+    bind:this={workspace}
+    class="relative h-full {dividerDragging ? 'select-none' : ''} {activeGroupLayout ? 'bg-surface-inset' : ''}"
+  >
     <!-- Every session renders from this ONE loop, always, whatever its state —
          unsplit, a split leaf, or hidden entirely. Position/size is driven
          purely by the wrapper's inline style (full-bleed, or a percentage rect
@@ -296,13 +300,25 @@
         onpointerdown={leaf ? () => focusPane(activeGroupId!, leaf.id, s.id) : undefined}
       >
         {#if s.kind === 'terminal'}
+          <!-- The pane header (2026-12-11) replaces the floating pane toolbar for
+               terminals: who this pane is connected to, plus its actions. -->
           <TerminalView
             session={s}
             active={visible}
             focused={leaf ? focusedInGroup : visible}
             sidePanelOpen={isActiveSingle && sidePanelOpen}
             sidePanelWidth={sidePanelPercent}
-          />
+            framed={leaf != null}
+          >
+            {#snippet header()}
+              <PaneHeader
+                session={s}
+                split={leaf != null}
+                focused={focusedInGroup}
+                onClose={leaf ? () => closePane(activeGroupId!, leaf.id, s.id) : undefined}
+              />
+            {/snippet}
+          </TerminalView>
         {:else}
           <SftpView
             session={s}
@@ -313,32 +329,19 @@
             revealed={sidePanelRevealed}
           />
         {/if}
-        {#if leaf}
-          <!-- Per-pane toolbar + close (doc §5/§6/§9): this pane has no
-               tab-strip entry of its own once it's inside a split, so it needs
-               its own quick-launch toolbar and its own way to close just
-               itself, distinct from "关闭标签" closing the whole group. The
-               toolbar stays always visible (discoverable); the close
-               affordance stays subtle (hover-reveal) since the toolbar's own
-               buttons already crowd this corner. -->
+        {#if leaf && s.kind !== 'terminal'}
+          <!-- Per-pane split + close controls (an SFTP pane; a terminal pane has them
+               in its header). Original note: (doc §5/§6/§9): split panes omit
+               the global "+" and snippet triggers and keep only split + close
+               inline so each pane stays uncluttered and closing just this pane
+               remains immediately accessible. -->
           <div class="pointer-events-none absolute right-2 top-2 z-20 flex items-center gap-1.5">
-            <PaneToolbar sessionId={s.id} hostName={s.hostName} />
-            <button
-              type="button"
-              class="pointer-events-auto grid h-6 w-6 place-items-center rounded-md
-                border border-default bg-surface text-muted opacity-0 shadow-soft transition
-                hover:bg-surface-inset hover:text-fg focus-visible:opacity-100
-                focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus
-                group-hover:opacity-100"
-              title="关闭此面板"
-              aria-label="关闭此面板"
-              onclick={(e) => {
-                e.stopPropagation();
-                closePane(activeGroupId!, leaf.id, s.id);
-              }}
-            >
-              <Icon name="close" size={13} />
-            </button>
+            <PaneToolbar
+              sessionId={s.id}
+              hostName={s.hostName}
+              showQuickActions={false}
+              onClose={() => closePane(activeGroupId!, leaf.id, s.id)}
+            />
           </div>
         {/if}
       </div>
@@ -364,23 +367,11 @@
       </div>
     {/each}
 
-    {#if activeUnsplitSession && activeGroupLayout == null}
-      <!-- Positioned independently of TerminalView/SftpView's own `absolute
-           inset-y-0 left-0 right-0` — a sibling overlay, not a child, so it never
-           competes with that component's own layout math (padding, fit, etc). -->
-      <div class="pointer-events-none absolute right-2 top-2 z-20">
-        <PaneToolbar
-          sessionId={activeUnsplitSession.id}
-          hostName={activeUnsplitSession.hostName}
-        />
-      </div>
-    {/if}
-
     {#if activeTerminal && pairedSftpId != null}
       {#if sidePanelOpen}
         <div
           data-sftp-divider
-          class="group absolute z-50 w-4 translate-x-1/2"
+          class="group absolute z-[45] w-4 translate-x-1/2"
           style:right={`${sidePanelPercent}%`}
           style:top={sidePanelOpen ? 'calc(-1 * var(--sessionbar-h))' : '0'}
           style:bottom={sidePanelOpen ? 'auto' : '0'}
@@ -400,8 +391,8 @@
             <!-- `border-l`, not `bg-default` (not a real Tailwind class here,
                  see SplitDivider.svelte's comment) — invisible at rest too. -->
             <span
-              class="pointer-events-none absolute inset-y-0 left-1/2 w-0 -translate-x-1/2 border-l-2 border-strong transition-colors group-hover:border-accent"
-              class:border-accent={dividerDragging}
+              class="pointer-events-none absolute inset-y-0 left-1/2 w-0 -translate-x-1/2 border-l-2 border-strong transition-colors group-hover:border-primary"
+              class:border-primary={dividerDragging}
             ></span>
           </button>
           <button
@@ -409,8 +400,8 @@
             class="pointer-events-none absolute left-1/2 top-1/2 grid h-8 w-8 -translate-x-1/2 -translate-y-1/2
               place-items-center rounded-full border border-default bg-surface text-muted opacity-0 shadow-soft
               transition-opacity hover:bg-surface-inset hover:text-fg group-hover:pointer-events-auto group-hover:opacity-100"
-            title="Hide directory panel"
-            aria-label="Hide directory panel"
+            title={$shellCopy.hidePanel}
+            aria-label={$shellCopy.hidePanel}
             onpointerdown={(e) => e.stopPropagation()}
             onclick={() => (sidePanelVisible = false)}
           >
@@ -420,10 +411,10 @@
       {:else}
         <button
           type="button"
-          class="absolute right-2 top-1/2 z-50 grid h-8 w-8 -translate-y-1/2 place-items-center rounded-full
+          class="absolute right-2 top-1/2 z-[45] grid h-8 w-8 -translate-y-1/2 place-items-center rounded-full
             border border-default bg-surface text-muted shadow-soft transition hover:bg-surface-inset hover:text-fg"
-          title="Show directory panel"
-          aria-label="Show directory panel"
+          title={$shellCopy.showPanel}
+          aria-label={$shellCopy.showPanel}
           onclick={() => (sidePanelVisible = true)}
         >
           <Icon name="collapse" size={15} />
@@ -437,7 +428,7 @@
         {#if dashboardActive}
           <div class="grid h-full grid-cols-[clamp(8rem,26%,14rem)_minmax(0,1fr)]">
             <HostGroupNav
-              groups={hostGroups}
+              groups={$hostGroups}
               counts={groupCounts}
               total={visibleHosts.length}
               selected={selectedGroupId}
@@ -446,7 +437,7 @@
             />
             <div class="min-h-0 min-w-0 overflow-auto overscroll-contain">
               <Dashboard
-                {hostGroups}
+                hostGroups={$hostGroups}
                 {selectedGroup}
                 scopedHosts={dashboardHosts}
                 onSaveGroup={persistGroup}
@@ -471,7 +462,7 @@
   </div>
   {#if dashboardActive && groupManagerOpen}
     <HostGroupManager
-      groups={hostGroups}
+      groups={$hostGroups}
       onSave={persistGroup}
       onDelete={removeGroup}
       onClose={() => void closeGroupManager()}

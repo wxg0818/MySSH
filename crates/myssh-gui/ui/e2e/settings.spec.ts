@@ -270,3 +270,52 @@ test.describe('on macOS', () => {
     await expect(page.getByRole('switch', { name: 'Minimize to tray' })).toHaveCount(0);
   });
 });
+
+// Output highlight rules (2026-12-11, 第二期): add one through the editor, which
+// refuses a broken expression, and it lands in the list, persisted.
+test('a highlight rule is added from Settings, after the editor refuses a broken one', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('myssh-language', 'zh-CN'));
+  await boot(page, { fireUpdateOnBoot: false });
+  await page.getByRole('button', { name: '设置', exact: true }).click();
+
+  const mine = page.getByRole('region', { name: '我的规则' });
+  await expect(mine).toContainText('还没有自己的规则');
+  await mine.getByRole('button', { name: '添加规则' }).click();
+
+  const editor = page.getByRole('dialog', { name: '添加规则' });
+  await editor.getByPlaceholder('例如：拨测任务', { exact: true }).fill('拨测');
+  const pattern = editor.getByPlaceholder('例如：拨测任务:[0-9a-f-]+');
+  await pattern.fill('(abc');
+  await expect(editor.getByRole('alert')).toContainText('正则有误');
+  await expect(editor.getByRole('button', { name: '保存' })).toBeDisabled();
+  await pattern.fill('a*');
+  await expect(editor.getByRole('alert')).toContainText('匹配空字符串');
+
+  await pattern.fill('拨测任务:[0-9a-f-]+');
+  await editor.getByRole('radio', { name: '黄' }).click();
+  await expect(editor.getByLabel('预览').locator('span.text-hl-yellow').first()).toContainText('拨测任务:');
+  await editor.getByRole('button', { name: '保存' }).click();
+
+  await expect(editor).toHaveCount(0);
+  await expect(mine).toContainText('拨测任务:[0-9a-f-]+');
+  await expect(mine.getByRole('switch', { name: '启用 拨测' })).toHaveAttribute('aria-checked', 'true');
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('myssh-highlight-rules') ?? '[]'));
+  expect(stored).toEqual([expect.objectContaining({ name: '拨测', pattern: '拨测任务:[0-9a-f-]+', color: 'yellow' })]);
+
+  // A built-in group switches off on its own.
+  const levels = page.getByRole('switch', { name: '内置规则：日志级别' });
+  await levels.click();
+  await expect(levels).toHaveAttribute('aria-checked', 'false');
+});
+
+// The update banner follows the interface language (2026-12-11).
+test('the update banner reads in Chinese under the Chinese interface', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('myssh-language', 'zh-CN'));
+  await boot(page, { fireUpdateOnBoot: true });
+  const banner = page.getByRole('status').filter({ hasText: '有新版本 v2.0.0' });
+  await expect(banner).toBeVisible();
+  await expect(banner.getByRole('button', { name: '下载' })).toBeVisible();
+  await expect(banner.getByRole('button', { name: '跳过此版本' })).toBeVisible();
+  await banner.getByRole('button', { name: '关闭更新提示' }).click();
+  await expect(banner).toHaveCount(0);
+});

@@ -130,7 +130,7 @@ async function boot(
     }
   );
   await page.goto('/');
-  await expect(page.getByText('2 hosts')).toBeVisible();
+  await expect(page.getByLabel('主机统计')).toContainText('全部主机: 2');
 }
 
 const unlocks = (page: Page): Promise<Unlock[]> =>
@@ -280,7 +280,7 @@ test('cancelling while an unlock is running leaves the next key alone', async ({
 test('Escape on the prompt closes only the prompt, not the form under it', async ({ page }) => {
   await boot(page, { lockedAtLaunch: false });
 
-  await page.getByRole('button', { name: 'Add host' }).click();
+  await page.getByRole('button', { name: '添加主机' }).click();
   const editor = page.getByRole('dialog', { name: 'Add host' });
   const name = editor.getByLabel('主机别名');
   await name.fill('db-9');

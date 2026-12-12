@@ -94,7 +94,7 @@ async function boot(page: Page): Promise<void> {
     { hosts: HOSTS }
   );
   await page.goto('/');
-  await expect(page.getByText('1 host')).toBeVisible();
+  await expect(page.getByLabel('主机统计')).toContainText('全部主机: 1');
 }
 
 const answers = (page: Page): Promise<Answer[]> =>
