@@ -1,6 +1,8 @@
 <script lang="ts">
   import { activeEntity } from '$lib/stores/activeEntity';
+  import { hostPassword } from '$lib/ipc/commands';
   import { hosts } from '$lib/stores/hosts';
+  import { lastError } from '$lib/stores/notifications';
   import {
     canSplit,
     closeAllTabs,
@@ -20,15 +22,21 @@
   } from '$lib/stores/paneLayout';
   import {
     sessions,
+    sessionLabel,
     sessionStatusDot,
-    sessionTitle
+    type Session
   } from '$lib/stores/sessions';
+  import { hostGroups } from '$lib/stores/hostGroups';
+  import { metrics } from '$lib/stores/metrics';
+  import { formatUptime } from '$lib/screens/cardFormat';
   import { displayHostname, streamerMode } from '$lib/stores/streamer';
   import { Icon, StatusDot } from '$lib/theme';
   import { contentFullscreen } from '$lib/stores/ui';
   import { availableTrackWidthPx, shouldUseCompactTabs } from './sessionBarLayout';
   import GlobalFullscreenToggle from './GlobalFullscreenToggle.svelte';
+  import { shellCopy } from './shellCopy';
   import TabContextMenu from './TabContextMenu.svelte';
+  import PasswordCopyConfirm from '$lib/screens/PasswordCopyConfirm.svelte';
 
   const TOOLTIP_DELAY_MS = 300;
 
@@ -89,6 +97,7 @@
   let tooltip = $state<{ id: number; left: number; top: number } | null>(null);
   let tooltipTimer: ReturnType<typeof setTimeout> | undefined;
   let tabMenu = $state<{ sessionId: number; x: number; y: number } | null>(null);
+  let copyPasswordHost = $state<string | null>(null);
   // Same predicate as `tabSessions()` in the navigation store: a paired SFTP session
   // rides along inside its terminal's tab, and a pane absorbed into another tab's
   // split (doc §5/§9, M3) rides along inside that tab's tree — neither gets a
@@ -222,23 +231,35 @@
     }
   });
 
+  /** How many panes the tab at `id` holds: its split group's leaves, or 1. */
+  function paneCount(id: number): number {
+    const layout = $paneLayouts.get(String(id));
+    return layout ? listLeaves(layout.root).length : 1;
+  }
+
+  /** The tooltip's second line: the host's group and, once known, its uptime. */
+  function hostContext(hostName: string): string {
+    const host = $hosts.find((entry) => entry.name === hostName);
+    if (!host) return '';
+    const group = host.groupId ? $hostGroups.find((g) => g.id === host.groupId)?.name : undefined;
+    const uptime = $metrics.get(hostName)?.uptime;
+    return `分组：${group ?? '未分组'}${uptime ? ` · 运行：${formatUptime(uptime)}` : ''}`;
+  }
+
+  /** A tab's accessible title, `web-1 · terminal` / `web-1 · 终端`, in the interface language. */
+  function tabTitle(s: Session): string {
+    return `${sessionLabel(s)} · ${$shellCopy.kinds[s.kind]}`;
+  }
+
   function connectionSummary(hostName: string): string {
     const host = $hosts.find((entry) => entry.name === hostName);
     if (!host) return '';
     return `${host.user}@${displayHostname(host.hostname, $streamerMode)}:${host.port}`;
   }
 
-  // Pane-size review follow-up (2026-12-02, "连接栏默认显示IP信息"): the tab itself
-  // used to show only a status dot + a generic kind icon (terminal vs sftp), with
-  // no indication of WHICH host — that only ever appeared in the hover tooltip
-  // below. Showing the bare IP/address at rest (hover still escalates to the full
-  // "alias + user@host:port" combo via the existing tooltip, unchanged) means a
-  // user scanning several open tabs doesn't need to hover each one just to tell
-  // them apart. Same masking in streamer mode as the full summary above.
-  function tabIpLabel(hostName: string): string {
-    const host = $hosts.find((entry) => entry.name === hostName);
-    return host ? displayHostname(host.hostname, $streamerMode) : hostName;
-  }
+  // 2026-12-10 ("还是只显示名称吧，根据名称决定连接栏的长度"): a tab shows its host
+  // name at rest and sizes to it; the address (masked in streamer mode) and user
+  // stay in the hover tooltip's full "alias + user@host:port" summary.
 
   function scheduleTooltip(id: number, event: MouseEvent): void {
     if (tooltipTimer !== undefined) clearTimeout(tooltipTimer);
@@ -298,6 +319,22 @@
     const target = $sessions.find((s) => s.id === sessionId);
     if (!target) return;
     reconnectSession(sessionId, target.kind, target.hostName);
+  }
+
+  function requestCopyPassword(sessionId: number): void {
+    const target = $sessions.find((s) => s.id === sessionId);
+    if (!target) return;
+    copyPasswordHost = target.hostName;
+  }
+
+  async function copyTabPassword(name: string): Promise<void> {
+    copyPasswordHost = null;
+    try {
+      const password = await hostPassword(name);
+      await navigator.clipboard.writeText(password);
+    } catch (e) {
+      lastError.set(e instanceof Error ? e.message : String(e));
+    }
   }
 
   /** Double-clicking blank bar background toggles the native window's maximized
@@ -378,7 +415,7 @@
        scrolling the tabs. -->
   <div
     bind:clientWidth={barWidth}
-    class="relative z-30 flex h-[var(--sessionbar-h)] min-h-6 shrink-0 items-stretch bg-surface
+    class="relative z-30 flex h-[var(--sessionbar-h)] min-h-6 shrink-0 items-stretch bg-bg
       {$contentFullscreen ? 'justify-end' : ''}
       {$sessions.length > 0 && !$contentFullscreen ? 'border-b border-default' : ''}"
     style:width={sidePanelOpen ? `calc(100% - ${sidePanelWidth}%)` : undefined}
@@ -402,7 +439,7 @@
     {#if !$contentFullscreen}
       <nav
         bind:this={navEl}
-        aria-label="Connections"
+        aria-label={$shellCopy.connections}
         class="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto px-2 py-0"
         style={trackMaskStyle}
         onscroll={updateScrollAffordances}
@@ -412,10 +449,11 @@
         {#each tabs as s (s.id)}
           {@const active = tabIsActive(s)}
           {@const summary = connectionSummary(s.hostName)}
+          {@const panes = paneCount(s.id)}
           <!-- Two widths, not one fixed box: `compact` (driven by the live,
                REAL measured widths below, via sessionBarLayout.ts's
                `shouldUseCompactTabs`) picks between normal mode's wider
-               icon+IP box and a narrower icon+short-name one — never a fixed
+               name box and a narrower icon+name one — never a fixed
                size regardless of tab count, and never an icon-only/blank tab
                even at its narrowest. Both still rely on `w-fit` to size to
                their own content and the nav's own `overflow-x-auto` to
@@ -423,20 +461,26 @@
           <div
             bind:this={tabElements[s.id]}
             role="group"
-            aria-label={sessionTitle(s)}
-            class="relative flex h-9 w-fit shrink-0 items-center rounded-lg border transition
-              {compact ? 'min-w-[3rem] max-w-[6.75rem]' : 'min-w-[3.5rem] max-w-[11rem]'}
+            aria-label={tabTitle(s)}
+            class="relative flex h-9 w-fit shrink-0 items-center rounded-lg border border-transparent transition
+              {compact ? 'min-w-[3rem] max-w-[6.75rem]' : 'min-w-[3.5rem] max-w-[14rem]'}
               {active
-              ? 'border-transparent bg-accent text-accent-fg'
-              : 'border-default bg-surface-inset text-muted hover:border-strong hover:text-fg'}"
+              ? 'bg-surface font-medium text-fg shadow-soft'
+              : 'text-muted hover:bg-surface-inset hover:text-fg'}"
+            data-active={active ? 'true' : undefined}
             onmouseenter={(event) => scheduleTooltip(s.id, event)}
             onmouseleave={hideTooltip}
             oncontextmenu={(event) => openTabMenu(s.id, event)}
           >
+            {#if active}
+              <!-- The active tab: a white card with a 2px blue line on top (2026-12-11),
+                   instead of the black accent block. -->
+              <span class="pointer-events-none absolute inset-x-2 top-0 h-0.5 rounded-b bg-primary" aria-hidden="true"></span>
+            {/if}
             <button
               type="button"
               class="flex h-full min-w-0 flex-1 items-center gap-2 rounded-l-lg px-2 py-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
-              aria-label={sessionTitle(s)}
+              aria-label={tabTitle(s)}
               aria-current={active ? 'true' : undefined}
               onclick={() => activateTab(s)}
             >
@@ -447,22 +491,29 @@
                      alias + user@host:port combo. -->
                 <Icon name={s.kind} size={12} />
                 <span class="min-w-0 flex-1 truncate text-[11px] leading-none">
-                  {s.hostName}
+                  {sessionLabel(s)}
                 </span>
+                {#if panes > 1}
+                  <span class="shrink-0 rounded-full px-1 py-0.5 text-[10px] font-semibold leading-none bg-primary-soft text-primary" title="分屏 {panes} 个窗格">{panes}</span>
+                {/if}
               {:else}
-                <!-- Normal mode: IP/address at rest, not the generic kind icon --
-                     the hover tooltip below still escalates to the full alias +
-                     user@host:port combo. -->
-                <span class="min-w-0 flex-1 truncate font-mono text-[10px] leading-none">
-                  {tabIpLabel(s.hostName)}
+                <!-- Normal mode: the host name alone, the tab as wide as it needs
+                     (up to its cap); the hover tooltip below still escalates to
+                     the full alias + user@host:port combo. -->
+                <span class="min-w-0 flex-1 truncate text-[11px] leading-none">
+                  {sessionLabel(s)}
                 </span>
+                {#if panes > 1}
+                  <!-- 分屏 N (2026-12-11): this tab holds a split of N panes. -->
+                  <span class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none bg-primary-soft text-primary">分屏 {panes}</span>
+                {/if}
               {/if}
             </button>
             <button
               type="button"
               class="grid h-full w-7 shrink-0 place-items-center rounded-r-lg opacity-70 transition hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
-              title="Close {sessionTitle(s)}"
-              aria-label="Close {sessionTitle(s)}"
+              title={$shellCopy.closeTab(tabTitle(s))}
+              aria-label={$shellCopy.closeTab(tabTitle(s))}
               onclick={() => closeSession(s.id)}
             >
               <Icon name="close" size={14} />
@@ -473,7 +524,7 @@
         <!-- Hidden measurement clones, BOTH modes, for every tab: real DOM,
              real font metrics, `max-w-none` so each reports what it actually
              wants to be rather than a pre-clamped width — this is what lets
-             the compact-mode decision react to a genuinely long IP/hostname
+             the compact-mode decision react to a genuinely long host name
              instead of a guessed constant. Positioned off-screen (not just
              `invisible`, which would still occupy layout space) so they
              affect nothing visually or in the track's own flow, and kept
@@ -486,7 +537,8 @@
               class="flex h-9 w-fit min-w-[3.5rem] max-w-none items-center gap-2 rounded-lg border border-default px-2"
             >
               <StatusDot status={sessionStatusDot[s.status]} size={8} />
-              <span class="whitespace-nowrap font-mono text-[10px] leading-none">{tabIpLabel(s.hostName)}</span>
+              <span class="whitespace-nowrap text-[11px] leading-none">{sessionLabel(s)}</span>
+              {#if paneCount(s.id) > 1}<span class="shrink-0 px-1.5 text-[10px] leading-none">分屏 {paneCount(s.id)}</span>{/if}
               <span class="h-full w-7 shrink-0"></span>
             </div>
             <div
@@ -495,7 +547,8 @@
             >
               <StatusDot status={sessionStatusDot[s.status]} size={8} />
               <Icon name={s.kind} size={12} />
-              <span class="whitespace-nowrap text-[11px] leading-none">{s.hostName}</span>
+              <span class="whitespace-nowrap text-[11px] leading-none">{sessionLabel(s)}</span>
+              {#if paneCount(s.id) > 1}<span class="shrink-0 px-1 text-[10px] leading-none">{paneCount(s.id)}</span>{/if}
               <span class="h-full w-7 shrink-0"></span>
             </div>
           {/each}
@@ -526,15 +579,22 @@
     {@const tooltipSession = $sessions.find((session) => session.id === tooltip?.id)}
     {#if tooltipSession}
       {@const tooltipSummary = connectionSummary(tooltipSession.hostName)}
+      {@const tooltipContext = hostContext(tooltipSession.hostName)}
+      {@const tooltipPanes = paneCount(tooltipSession.id)}
       <div
         role="tooltip"
         class="pointer-events-none fixed z-[70] max-w-[min(28rem,calc(100vw-1rem))] rounded-lg border border-default bg-surface-raised px-3 py-2 text-xs text-fg shadow-soft"
         style:left={`${tooltip.left}px`}
         style:top={`${tooltip.top}px`}
       >
-        <div class="font-medium">{sessionTitle(tooltipSession)}</div>
+        <div class="font-medium">
+          {tabTitle(tooltipSession)}{tooltipPanes > 1 ? ` · 分屏 ${tooltipPanes}` : ''}
+        </div>
         {#if tooltipSummary}
           <div class="mt-0.5 break-all font-mono text-muted">{tooltipSummary}</div>
+        {/if}
+        {#if tooltipContext}
+          <div class="mt-0.5 text-faint">{tooltipContext}</div>
         {/if}
       </div>
     {/if}
@@ -562,6 +622,7 @@
       canSplitRow={canSplit(sessionId, 'row')}
       canSplitColumn={canSplit(sessionId, 'column')}
       onRetry={() => retryTabConnection(sessionId)}
+      onCopyPassword={() => requestCopyPassword(sessionId)}
       onCloseTab={() => closeSession(sessionId)}
       onCloseRight={() => closeTabsAfter(sessionId)}
       onCloseLeft={() => closeTabsBefore(sessionId)}
@@ -571,4 +632,13 @@
       onRequestClose={closeTabMenu}
     />
   {/if}
+{/if}
+
+{#if copyPasswordHost}
+  {@const hostName = copyPasswordHost}
+  <PasswordCopyConfirm
+    {hostName}
+    onConfirm={() => void copyTabPassword(hostName)}
+    onCancel={() => (copyPasswordHost = null)}
+  />
 {/if}

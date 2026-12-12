@@ -28,10 +28,26 @@ export default {
       'status-warn': 'var(--status-warn)',
       'status-crit': 'var(--status-crit)',
       'status-off': 'var(--status-off)',
+      'status-ok-soft': 'var(--status-ok-soft)',
+      'status-warn-soft': 'var(--status-warn-soft)',
+      'status-crit-soft': 'var(--status-crit-soft)',
+      primary: 'var(--primary)',
+      'primary-fg': 'var(--primary-fg)',
+      'primary-soft': 'var(--primary-soft)',
+      'primary-hl': 'var(--primary-hl)',
+      'primary-border': 'var(--primary-border)',
       connect: 'var(--connect-text)',
       'connect-border': 'var(--connect-border)',
       'connect-surface': 'var(--connect-surface)',
-      'connect-hover': 'var(--connect-hover)'
+      'connect-hover': 'var(--connect-hover)',
+      'hl-red': 'var(--hl-red)',
+      'hl-green': 'var(--hl-green)',
+      'hl-yellow': 'var(--hl-yellow)',
+      'hl-blue': 'var(--hl-blue)',
+      'hl-magenta': 'var(--hl-magenta)',
+      'hl-cyan': 'var(--hl-cyan)',
+      'hl-gray': 'var(--hl-gray)',
+      'hl-pink': 'var(--hl-pink)'
     },
     extend: {
       fontFamily: {

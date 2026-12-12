@@ -81,7 +81,7 @@
     class="sftp-drop-zone flex w-full flex-col items-center justify-center gap-1 rounded-xl border border-dashed
       px-4 py-4 text-center text-xs text-faint transition hover:border-strong hover:text-fg
       focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus
-      {dropActive ? 'border-accent bg-surface-inset text-fg ring-2 ring-accent/30' : 'border-strong'}"
+      {dropActive ? 'border-primary bg-primary-soft text-primary ring-2 ring-primary/30' : 'border-strong'}"
     onclick={() => void toggle()}
   >
     <Icon name="upload" size={18} />

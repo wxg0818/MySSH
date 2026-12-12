@@ -3,6 +3,7 @@
   import { hosts } from '$lib/stores/hosts';
   import { statuses } from '$lib/stores/statuses';
   import { Chip, Icon, StatusDot, Surface } from '$lib/theme';
+  import { shellCopy } from '$lib/components/shellCopy';
 
   type HiddenRow = {
     record: HiddenHostRecord;
@@ -26,14 +27,14 @@
 
   const item =
     'flex items-center gap-3 rounded-full border border-default px-3 py-1.5 text-xs font-medium ' +
-    'text-muted transition hover:border-strong hover:bg-accent hover:text-accent-fg ' +
+    'text-muted transition hover:border-primary-border hover:bg-primary-soft hover:text-primary ' +
     'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
 </script>
 
 <section class="flex h-full flex-col px-6 pb-6 pt-3">
   <div class="mb-5 flex items-center gap-3">
     <div>
-      <h1 class="text-lg font-semibold tracking-tight">HidenAccess</h1>
+      <h1 class="text-lg font-semibold tracking-tight">{$shellCopy.nav.hidden}</h1>
       <p class="mt-1 text-xs text-muted">隐藏的 SSH 别名和最近一次连接信息</p>
     </div>
     <span class="ml-auto text-xs text-faint">{$hiddenHosts.length} 个</span>
