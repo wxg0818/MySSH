@@ -5,7 +5,7 @@
 //! values over an `mpsc` channel. Frontends wrap these into their own event
 //! type alongside input events.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::snippets::Snippet;
 use crate::ssh::client::{ConnectionStatus, Host};
@@ -81,6 +81,9 @@ pub enum CoreEvent {
     MetricsUpdate(HostId, Metrics),
     /// Connection status changed for a host (reported by metrics poller).
     HostStatusChanged(HostId, ConnectionStatus),
+    /// Round-trip latency measured by the host's poller, sent every cycle.
+    /// `None`: the last probe got no answer, or there is no live session.
+    HostLatency(HostId, Option<Duration>),
     /// File transfer progress: (transfer_id, bytes_done, bytes_total).
     FileTransferProgress(TransferId, u64, u64),
     /// An error message surfaced to the user.

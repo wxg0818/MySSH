@@ -234,7 +234,7 @@ fn render_list(frame: &mut Frame, area: Rect, state: &AppState, view: &ViewState
             );
             let host_span = if s.scope == SnippetScope::Host {
                 Span::styled(
-                    format!(":{}]  ", s.host.as_deref().unwrap_or("?")),
+                    format!(":{}]  ", s.targets_label()),
                     Style::default().fg(view.theme.text_warning),
                 )
             } else {

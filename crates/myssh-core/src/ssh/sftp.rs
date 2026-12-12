@@ -17,9 +17,9 @@ use futures_util::{stream, StreamExt};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits;
 use russh_sftp::client::{RawSftpSession, SftpSession};
-use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, Packet, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, watch, Notify, OnceCell};
+use tokio::sync::{mpsc, oneshot, watch, Notify, OnceCell};
 use tokio::time;
 
 use crate::config::app_config::SftpConfig;
@@ -32,6 +32,10 @@ use crate::ssh::session::{Passwords, SshSession};
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Keep requests conservative when the server cannot advertise its limits.
 const COMPATIBLE_READ_BYTES: u32 = 64 * 1024;
+/// Upper bound for loading and saving a file in the inline text editor (1 MiB).
+pub const MAX_EDIT_FILE_BYTES: usize = 1024 * 1024;
+const POSIX_RENAME: &str = "posix-rename@openssh.com";
+static EDIT_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // FileEntry — represents one file or directory in a panel listing
@@ -107,6 +111,17 @@ pub enum SftpCommand {
     Rename { from: String, to: String },
     /// Read the first 4 096 bytes of a remote file for preview.
     ReadPreview(String),
+    /// Read a full UTF-8 text file (up to `MAX_EDIT_FILE_BYTES`) for inline editing.
+    ReadText {
+        path: String,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    /// Overwrite a remote UTF-8 text file from inline editing, preserving existing mode.
+    WriteText {
+        path: String,
+        content: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Shut down the task gracefully.
     Disconnect,
 }
@@ -243,6 +258,23 @@ impl SftpManager {
         }
     }
 
+    /// Enqueues a command, reporting back if the SFTP task is closed or its queue is full.
+    pub fn try_send(&self, cmd: SftpCommand) -> Result<(), &'static str> {
+        match cmd {
+            SftpCommand::ListDir(path) => self
+                .list_tx
+                .send(Some(path))
+                .map_err(|_| "SFTP session is closed"),
+            cmd => self
+                .cmd_tx
+                .try_send((self.cancels.count(), cmd))
+                .map_err(|err| match err {
+                    mpsc::error::TrySendError::Full(_) => "SFTP command queue is busy",
+                    mpsc::error::TrySendError::Closed(_) => "SFTP session is closed",
+                }),
+        }
+    }
+
     /// Cancels every transfer sent so far. The running one stops at its next step and
     /// removes the file it was part way through; files it finished stay. Queued ones
     /// stop before they start. Each still ends with its [`CoreEvent::SftpOpDone`],
@@ -361,6 +393,24 @@ async fn sftp_task_loop(
                         .send(CoreEvent::FilePreviewReady { path, content })
                         .await;
                 }
+            }
+
+            SftpCommand::ReadText { path, reply } => {
+                let result = do_read_text(sftp, &path)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = reply.send(result);
+            }
+
+            SftpCommand::WriteText {
+                path,
+                content,
+                reply,
+            } => {
+                let result = do_write_text(sftp, download_options.ssh, &path, &content)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = reply.send(result);
             }
 
             SftpCommand::Disconnect => break,
@@ -1312,6 +1362,159 @@ async fn do_read_preview(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+fn decode_editable_text(bytes: Vec<u8>) -> anyhow::Result<String> {
+    if bytes.len() > MAX_EDIT_FILE_BYTES {
+        anyhow::bail!("File exceeds the 1 MiB online editing limit");
+    }
+    if bytes.contains(&0) {
+        anyhow::bail!("Binary files cannot be edited online");
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("File is not valid UTF-8 and cannot be edited online"))
+}
+
+async fn do_read_text(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+) -> anyhow::Result<String> {
+    let mut file = sftp
+        .open(path)
+        .await
+        .context("open remote file for editing")?;
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 32 * 1024];
+    loop {
+        let n = file.read(&mut chunk).await.context("read remote file")?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > MAX_EDIT_FILE_BYTES {
+            anyhow::bail!("File exceeds the 1 MiB online editing limit");
+        }
+    }
+    decode_editable_text(buf)
+}
+
+async fn do_write_text(
+    sftp: &SftpSession,
+    ssh: Option<&SshSession>,
+    path: &str,
+    content: &str,
+) -> anyhow::Result<()> {
+    let bytes = content.as_bytes();
+    anyhow::ensure!(
+        bytes.len() <= MAX_EDIT_FILE_BYTES,
+        "File exceeds the 1 MiB online editing limit"
+    );
+    let ssh = ssh.context("Atomic remote saving requires an SSH connection")?;
+    let raw = time::timeout(OPEN_TIMEOUT, async {
+        let raw = RawSftpSession::new(ssh.open_sftp_channel().await?);
+        let version = raw.init().await.context("initialize SFTP for saving")?;
+        anyhow::ensure!(
+            version
+                .extensions
+                .get(POSIX_RENAME)
+                .is_some_and(|v| v == "1"),
+            "This SFTP server does not support atomic file replacement"
+        );
+        Ok::<_, anyhow::Error>(raw)
+    })
+    .await
+    .context("open SFTP save channel timed out")??;
+    write_remote_text_atomically(sftp, &raw, path, bytes).await
+}
+
+async fn write_remote_text_atomically(
+    sftp: &SftpSession,
+    raw: &RawSftpSession,
+    path: &str,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    // Resolve symlinks so replacing the target keeps the link itself in place.
+    let target = sftp
+        .canonicalize(path)
+        .await
+        .context("resolve remote file")?;
+    let original = sftp.metadata(&target).await.context("stat remote file")?;
+    anyhow::ensure!(
+        original.is_regular(),
+        "Only regular files can be edited online"
+    );
+    // Require the same permission to modify the file as an in-place write.
+    sftp.open_with_flags(&target, OpenFlags::WRITE)
+        .await
+        .context("check remote file is writable")?
+        .shutdown()
+        .await
+        .context("close remote file")?;
+    let (directory, _) = target
+        .rsplit_once('/')
+        .context("remote file has no parent")?;
+    let sequence = EDIT_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staged = format!(
+        "{directory}/.myssh-edit-{}-{stamp:x}-{sequence:x}",
+        std::process::id()
+    );
+    let mut attributes = FileAttributes::empty();
+    attributes.permissions = Some(0o600);
+    let mut file = sftp
+        .open_with_flags_and_attributes(
+            &staged,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            attributes,
+        )
+        .await
+        .context("create temporary remote file")?;
+    let result = async {
+        file.write_all(bytes)
+            .await
+            .context("write temporary remote file")?;
+        file.flush().await.context("flush temporary remote file")?;
+        let staged_attributes = file
+            .metadata()
+            .await
+            .context("stat temporary remote file")?;
+        let mut attributes = FileAttributes::empty();
+        if (original.uid, original.gid) != (staged_attributes.uid, staged_attributes.gid) {
+            attributes.uid = original.uid;
+            attributes.gid = original.gid;
+        }
+        attributes.permissions = original.permissions.map(|mode| mode & 0o7777);
+        file.set_metadata(attributes)
+            .await
+            .context("preserve remote file permissions")?;
+        file.shutdown()
+            .await
+            .context("close temporary remote file")?;
+        let mut payload = Vec::new();
+        for path in [&staged, &target] {
+            let len = u32::try_from(path.len()).context("remote path is too long")?;
+            payload.extend(len.to_be_bytes());
+            payload.extend(path.as_bytes());
+        }
+        let reply = raw
+            .extended(POSIX_RENAME, payload)
+            .await
+            .context("replace remote file")?;
+        match reply {
+            Packet::Status(status) if status.status_code == StatusCode::Ok => Ok(()),
+            Packet::Status(status) => Err(SftpError::from(status)).context("replace remote file"),
+            _ => anyhow::bail!("Unexpected response to remote file replacement"),
+        }
+    }
+    .await;
+    if result.is_err() {
+        drop(file);
+        let _ = sftp.remove_file(staged).await;
+    }
+    result
+}
+
 // ---------------------------------------------------------------------------
 // Local filesystem helpers (called via inline tokio::spawn in App)
 // ---------------------------------------------------------------------------
@@ -1422,6 +1625,86 @@ pub async fn preview_local_file(path: &str) -> anyhow::Result<String> {
         .context("read local preview bytes")?;
     buf.truncate(n);
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Reads a full local UTF-8 text file (up to `MAX_EDIT_FILE_BYTES`) for inline editing.
+///
+/// # Errors
+/// Returns an error if the file cannot be read, exceeds 1 MiB, contains NUL bytes,
+/// or is not valid UTF-8.
+pub async fn read_local_text_file(path: &str) -> anyhow::Result<String> {
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .context("open local file for editing")?;
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 32 * 1024];
+    loop {
+        let n = file.read(&mut chunk).await.context("read local file")?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > MAX_EDIT_FILE_BYTES {
+            anyhow::bail!("File exceeds the 1 MiB online editing limit");
+        }
+    }
+    decode_editable_text(buf)
+}
+
+/// Overwrites a local UTF-8 text file from inline editing (up to `MAX_EDIT_FILE_BYTES`).
+///
+/// # Errors
+/// Returns an error if `content` exceeds 1 MiB or cannot be written.
+pub async fn write_local_text_file(path: &str, content: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        content.len() <= MAX_EDIT_FILE_BYTES,
+        "File exceeds the 1 MiB online editing limit"
+    );
+    let path = PathBuf::from(path);
+    let content = content.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+
+        let (target, permissions) = match std::fs::canonicalize(&path) {
+            Ok(target) => {
+                let metadata = target.metadata().context("stat local file")?;
+                anyhow::ensure!(
+                    metadata.is_file(),
+                    "Only regular files can be edited online"
+                );
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&target)
+                    .context("check local file is writable")?;
+                (target, Some(metadata.permissions()))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (path, None),
+            Err(error) => return Err(error).context("resolve local file"),
+        };
+        let directory = target
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut staged =
+            tempfile::NamedTempFile::new_in(directory).context("create temporary local file")?;
+        staged
+            .write_all(content.as_bytes())
+            .context("write temporary local file")?;
+        if let Some(permissions) = permissions {
+            staged
+                .as_file()
+                .set_permissions(permissions)
+                .context("preserve local file permissions")?;
+        }
+        staged
+            .as_file()
+            .sync_all()
+            .context("flush temporary local file")?;
+        staged.persist(target).context("replace local file")?;
+        Ok(())
+    })
+    .await
+    .context("local file save task failed")?
 }
 
 #[cfg(test)]
@@ -2238,6 +2521,15 @@ mod tests {
     /// with `args`, where one is installed.
     #[cfg(unix)]
     async fn local_sftp(args: &[&str]) -> Option<russh_sftp::client::SftpSession> {
+        russh_sftp::client::SftpSession::new(local_sftp_pipes(args)?)
+            .await
+            .ok()
+    }
+
+    #[cfg(unix)]
+    fn local_sftp_pipes(
+        args: &[&str],
+    ) -> Option<impl AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> {
         let server = [
             "/usr/lib/openssh/sftp-server",
             "/usr/libexec/openssh/sftp-server",
@@ -2252,8 +2544,59 @@ mod tests {
             .spawn()
             .ok()?;
         // The server exits once the session drops its end of the pipes.
-        let pipes = tokio::io::join(child.stdout.take()?, child.stdin.take()?);
-        russh_sftp::client::SftpSession::new(pipes).await.ok()
+        Some(tokio::io::join(child.stdout.take()?, child.stdin.take()?))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_edit_replaces_content_and_preserves_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let (Some(sftp), Some(pipes)) = (local_sftp(&[]).await, local_sftp_pipes(&[])) else {
+            eprintln!("no sftp-server on this machine; skipped");
+            return;
+        };
+        let raw = RawSftpSession::new(pipes);
+        let version = raw.init().await.expect("open SFTP save channel");
+        assert_eq!(
+            version.extensions.get(POSIX_RENAME).map(String::as_str),
+            Some("1")
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("app.yml");
+        std::fs::write(&target, "old").expect("write target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o751))
+            .expect("set target mode");
+        write_remote_text_atomically(&sftp, &raw, target.to_str().unwrap(), b"new")
+            .await
+            .expect("save edited text");
+        assert_eq!(std::fs::read(&target).expect("read target"), b"new");
+        assert_eq!(mode_of(&target), 0o751);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_edit_preserves_original_if_replacement_is_rejected() {
+        let (Some(sftp), Some(pipes)) = (
+            local_sftp(&[]).await,
+            local_sftp_pipes(&["-P", "posix-rename"]),
+        ) else {
+            eprintln!("no sftp-server on this machine; skipped");
+            return;
+        };
+        let raw = RawSftpSession::new(pipes);
+        raw.init().await.expect("open SFTP save channel");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("app.yml");
+        std::fs::write(&target, "old").expect("write target");
+        let result =
+            write_remote_text_atomically(&sftp, &raw, target.to_str().unwrap(), b"new").await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("replace remote file"));
+        assert_eq!(std::fs::read(&target).expect("read target"), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[cfg(unix)]
@@ -2601,5 +2944,39 @@ mod tests {
     fn the_system_drive_is_a_root() {
         let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
         assert!(local_roots().contains(&format!("{}\\", system.to_uppercase())));
+    }
+
+    #[test]
+    fn decode_editable_text_accepts_utf8_and_rejects_binary_or_oversize() {
+        assert_eq!(
+            decode_editable_text(b"key: value\n".to_vec()).unwrap(),
+            "key: value\n"
+        );
+        assert!(decode_editable_text(vec![0, 1, 2]).is_err());
+        assert!(decode_editable_text(vec![0xff, 0xfe]).is_err());
+        assert!(decode_editable_text(vec![b'a'; MAX_EDIT_FILE_BYTES + 1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn local_text_file_round_trips_and_enforces_limits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("app.yml");
+        let path_str = path.to_string_lossy().into_owned();
+
+        write_local_text_file(&path_str, "server:\n  port: 8080\n")
+            .await
+            .expect("write");
+        assert_eq!(
+            read_local_text_file(&path_str).await.expect("read"),
+            "server:\n  port: 8080\n"
+        );
+
+        let bin = dir.path().join("bin.dat");
+        std::fs::write(&bin, [0x89, b'P', b'N', b'G', 0x00]).expect("write bin");
+        assert!(read_local_text_file(&bin.to_string_lossy()).await.is_err());
+
+        let huge = dir.path().join("huge.txt");
+        std::fs::write(&huge, vec![b'x'; MAX_EDIT_FILE_BYTES + 1]).expect("write huge");
+        assert!(read_local_text_file(&huge.to_string_lossy()).await.is_err());
     }
 }

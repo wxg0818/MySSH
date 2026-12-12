@@ -5,7 +5,7 @@
 //! emits `LocalDirListed` (§4.3).
 
 use tauri::{AppHandle, State};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use myssh_core::config::app_config::load_app_config;
 use myssh_core::event::CoreEvent;
@@ -13,7 +13,9 @@ use myssh_core::ssh::identity;
 use myssh_core::ssh::password::Prompter;
 use myssh_core::ssh::sftp::{
     list_local_dir as core_list_local_dir, local_roots,
-    preview_local_file as core_preview_local_file, SftpCommand, SftpManager,
+    preview_local_file as core_preview_local_file,
+    read_local_text_file as core_read_local_text_file,
+    write_local_text_file as core_write_local_text_file, SftpCommand, SftpManager,
 };
 
 use crate::bridge;
@@ -173,6 +175,52 @@ pub fn sftp_preview(
     Ok(())
 }
 
+/// Read a full remote UTF-8 text file (up to 1 MiB) for inline editing.
+#[tauri::command]
+#[specta::specta]
+pub async fn sftp_read_file(
+    state: State<'_, GuiState>,
+    session_id: u64,
+    path: String,
+) -> Result<String, CommandError> {
+    let (reply, rx) = oneshot::channel();
+    state
+        .try_send_sftp(session_id, SftpCommand::ReadText { path, reply })
+        .map_err(|message| CommandError { message })?;
+    rx.await
+        .map_err(|_| CommandError {
+            message: "SFTP session closed before reading file".to_string(),
+        })?
+        .map_err(|message| CommandError { message })
+}
+
+/// Overwrite a remote UTF-8 text file from inline editing (up to 1 MiB).
+#[tauri::command]
+#[specta::specta]
+pub async fn sftp_write_file(
+    state: State<'_, GuiState>,
+    session_id: u64,
+    path: String,
+    content: String,
+) -> Result<(), CommandError> {
+    let (reply, rx) = oneshot::channel();
+    state
+        .try_send_sftp(
+            session_id,
+            SftpCommand::WriteText {
+                path,
+                content,
+                reply,
+            },
+        )
+        .map_err(|message| CommandError { message })?;
+    rx.await
+        .map_err(|_| CommandError {
+            message: "SFTP session closed before saving file".to_string(),
+        })?
+        .map_err(|message| CommandError { message })
+}
+
 /// Cancel the transfer this session is running (tech-gui.md §4.2). It stops at its
 /// next step, and its `sftp-op-done` says it was cancelled.
 #[tauri::command]
@@ -219,5 +267,27 @@ pub async fn preview_local_file(path: String) -> Result<String, CommandError> {
         .await
         .map_err(|e| CommandError {
             message: e.to_string(),
+        })
+}
+
+/// Read a full local UTF-8 text file (up to 1 MiB) for inline editing.
+#[tauri::command]
+#[specta::specta]
+pub async fn read_local_file(path: String) -> Result<String, CommandError> {
+    core_read_local_text_file(&path)
+        .await
+        .map_err(|e| CommandError {
+            message: format!("{e:#}"),
+        })
+}
+
+/// Overwrite a local UTF-8 text file from inline editing (up to 1 MiB).
+#[tauri::command]
+#[specta::specta]
+pub async fn write_local_file(path: String, content: String) -> Result<(), CommandError> {
+    core_write_local_text_file(&path, &content)
+        .await
+        .map_err(|e| CommandError {
+            message: format!("{e:#}"),
         })
 }

@@ -1,0 +1,339 @@
+# Built-in snippet templates, compiled into MySSH (include_str!).
+#
+# Read-only in the app. To change them, edit this file by hand and rebuild;
+# `cargo test -p myssh-core` checks it (ids, params, `sudo -n`, run_mode).
+#
+#   id        "<group>.<name>": lowercase letters, digits and `_`; `builtin:<id>` is
+#             the key a run uses, so keep it stable once shipped
+#   category  system | service | logs | network | container
+#   run_mode  exec (one-shot, the default) | terminal (typed into a terminal tab,
+#             for commands that keep running, such as `-f`)
+#   mutating  true: the run dialog warns first, and a non-zero exit is a failure
+#   params    each `{{name}}` the command uses; no `default` makes it required
+#
+# A one-shot command runs under `sh -c` with every value single-quoted. A
+# `{{token}}` that is not a declared param (docker's `{{.Names}}`) is kept as is.
+
+[[templates]]
+id = "sys.overview"
+category = "system"
+name = "系统概览"
+name_en = "System overview"
+description = "内核、发行版与运行时间"
+description_en = "Kernel, distribution and uptime"
+command = "uname -a; head -4 /etc/os-release 2>/dev/null; uptime"
+
+[[templates]]
+id = "sys.disk"
+category = "system"
+name = "磁盘使用"
+name_en = "Disk usage"
+description = "各挂载点容量（忽略 tmpfs）"
+description_en = "Capacity per mount point (tmpfs excluded)"
+command = "df -hT -x tmpfs -x devtmpfs 2>/dev/null || df -h"
+
+[[templates]]
+id = "sys.memory"
+category = "system"
+name = "内存使用"
+name_en = "Memory usage"
+description = "内存与 swap 占用"
+description_en = "Memory and swap in use"
+command = "free -h 2>/dev/null || vm_stat"
+
+[[templates]]
+id = "sys.top_cpu"
+category = "system"
+name = "CPU 占用前 10"
+name_en = "Top 10 by CPU"
+description = "按 CPU 排序的进程"
+description_en = "Processes sorted by CPU"
+command = "ps aux --sort=-%cpu | head -11"
+
+[[templates]]
+id = "sys.top_mem"
+category = "system"
+name = "内存占用前 10"
+name_en = "Top 10 by memory"
+description = "按内存排序的进程"
+description_en = "Processes sorted by memory"
+command = "ps aux --sort=-%mem | head -11"
+
+[[templates]]
+id = "svc.running"
+category = "service"
+name = "运行中的服务"
+name_en = "Running services"
+description = "systemd 正在运行的服务"
+description_en = "Services systemd is running"
+command = "systemctl list-units --type=service --state=running --no-pager --no-legend"
+
+[[templates]]
+id = "svc.failed"
+category = "service"
+name = "失败的服务"
+name_en = "Failed services"
+description = "启动失败或异常退出的服务"
+description_en = "Services that failed to start or exited"
+command = "systemctl --failed --no-pager"
+
+[[templates]]
+id = "svc.status"
+category = "service"
+name = "服务状态"
+name_en = "Service status"
+description = "systemctl status 详情"
+description_en = "systemctl status details"
+command = "systemctl status {{service}} --no-pager -l 2>&1"
+
+[[templates.params]]
+name = "service"
+label = "服务名"
+label_en = "Service"
+
+[[templates]]
+id = "svc.enabled"
+category = "service"
+name = "自启与运行状态"
+name_en = "Enabled and active"
+description = "是否开机自启、是否运行中"
+description_en = "Whether it starts at boot and is running"
+command = 'echo "enabled: $(systemctl is-enabled {{service}} 2>&1)"; echo "active: $(systemctl is-active {{service}} 2>&1)"'
+
+[[templates.params]]
+name = "service"
+label = "服务名"
+label_en = "Service"
+
+[[templates]]
+id = "svc.start"
+category = "service"
+name = "启动服务"
+name_en = "Start service"
+description = "systemctl start"
+description_en = "systemctl start"
+command = '$([ "$(id -u)" -eq 0 ] || echo sudo -n) systemctl start {{service}} 2>&1'
+mutating = true
+
+[[templates.params]]
+name = "service"
+label = "服务名"
+label_en = "Service"
+
+[[templates]]
+id = "svc.stop"
+category = "service"
+name = "停止服务"
+name_en = "Stop service"
+description = "systemctl stop"
+description_en = "systemctl stop"
+command = '$([ "$(id -u)" -eq 0 ] || echo sudo -n) systemctl stop {{service}} 2>&1'
+mutating = true
+
+[[templates.params]]
+name = "service"
+label = "服务名"
+label_en = "Service"
+
+[[templates]]
+id = "svc.restart"
+category = "service"
+name = "重启服务"
+name_en = "Restart service"
+description = "systemctl restart"
+description_en = "systemctl restart"
+command = '$([ "$(id -u)" -eq 0 ] || echo sudo -n) systemctl restart {{service}} 2>&1'
+mutating = true
+
+[[templates.params]]
+name = "service"
+label = "服务名"
+label_en = "Service"
+
+[[templates]]
+id = "svc.1"
+category = "service"
+name = "定位服务运行目录"
+name_en = "location service operation directory"
+description = "根据进程确定服务所在目录"
+description_en = "determine the directory where the service is located based on the process"
+command = "ls -l /proc/{{pid}}/cwd"
+
+[[templates.params]]
+name = "pid"
+label = "进程ID"
+label_en = "process id"
+
+[[templates]]
+id = "log.service"
+category = "logs"
+name = "服务日志"
+name_en = "Service logs"
+description = "journalctl 最近若干行"
+description_en = "Latest journalctl lines"
+command = "journalctl -u {{service}} -n {{lines}} --no-pager 2>&1"
+
+[[templates.params]]
+name = "service"
+label = "服务名"
+label_en = "Service"
+
+[[templates.params]]
+name = "lines"
+label = "行数"
+label_en = "Lines"
+default = "100"
+
+[[templates]]
+id = "log.errors"
+category = "logs"
+name = "本次启动的错误日志"
+name_en = "Errors since boot"
+description = "优先级 err 及以上"
+description_en = "Priority err and above"
+command = "journalctl -p err -b -n {{lines}} --no-pager 2>&1"
+
+[[templates.params]]
+name = "lines"
+label = "行数"
+label_en = "Lines"
+default = "100"
+
+[[templates]]
+id = "log.tail"
+category = "logs"
+name = "文件末尾"
+name_en = "End of a file"
+description = "查看日志文件的最后若干行"
+description_en = "Last lines of a log file"
+command = "tail -n {{lines}} {{path}} 2>&1"
+
+[[templates.params]]
+name = "lines"
+label = "行数"
+label_en = "Lines"
+default = "100"
+
+[[templates.params]]
+name = "path"
+label = "文件路径"
+label_en = "File path"
+default = "/var/log/syslog"
+
+[[templates]]
+id = "net.listen"
+category = "network"
+name = "监听端口"
+name_en = "Listening ports"
+description = "TCP 监听端口与进程"
+description_en = "TCP listeners and their processes"
+command = "ss -tlnp 2>/dev/null || netstat -tlnp 2>&1"
+
+[[templates]]
+id = "net.addr"
+category = "network"
+name = "网卡与 IP"
+name_en = "Interfaces and IPs"
+description = "各网卡地址"
+description_en = "Address of each interface"
+command = "ip -brief addr 2>/dev/null || ifconfig"
+
+[[templates]]
+id = "net.ping"
+category = "network"
+name = "连通性测试"
+name_en = "Reachability test"
+description = "从这台主机 ping 目标 4 次"
+description_en = "Ping the target 4 times from this host"
+command = "ping -c 4 {{target}} 2>&1"
+
+[[templates.params]]
+name = "target"
+label = "目标地址"
+label_en = "Target host"
+
+[[templates]]
+id = "net.port"
+category = "network"
+name = "端口占用"
+name_en = "Port owner"
+description = "哪个进程在监听该端口"
+description_en = "Which process listens on the port"
+command = "ss -tlnp sport = :{{port}} 2>&1"
+
+[[templates.params]]
+name = "port"
+label = "端口"
+label_en = "Port"
+
+[[templates]]
+id = "net.1"
+category = "network"
+name = "端口占用情况"
+name_en = "port occupancy status"
+description = "展示本机所使用的端口列表"
+description_en = "display the list of ports used by the local machine"
+command = "ss -tulnp"
+
+[[templates]]
+id = "ctr.ps"
+category = "container"
+name = "运行中的容器"
+name_en = "Running containers"
+description = "名称、状态与镜像"
+description_en = "Name, status and image"
+command = '''docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' 2>&1'''
+
+[[templates]]
+id = "ctr.stats"
+category = "container"
+name = "容器资源占用"
+name_en = "Container resources"
+description = "CPU、内存快照"
+description_en = "CPU and memory snapshot"
+command = "docker stats --no-stream 2>&1"
+
+[[templates]]
+id = "ctr.follow"
+category = "container"
+name = "容器滚动日志"
+name_en = "Follow container logs"
+description = "持续输出最新日志"
+description_en = "Keeps printing new lines; Ctrl+C stops it"
+command = "docker logs -f --tail {{lines}} {{container}}"
+run_mode = "terminal"
+
+[[templates.params]]
+name = "lines"
+label = "行数"
+label_en = "Lines"
+default = "500"
+
+[[templates.params]]
+name = "container"
+label = "容器名或 ID"
+label_en = "Container name or ID"
+
+[[templates]]
+id = "ctr.restart"
+category = "container"
+name = "重启容器"
+name_en = "Restart container"
+description = "docker restart"
+description_en = "docker restart"
+command = "docker restart {{container}} 2>&1"
+mutating = true
+
+[[templates.params]]
+name = "container"
+label = "容器名或 ID"
+label_en = "Container name or ID"
+
+[[templates]]
+id = "ctr.df"
+category = "container"
+name = "Docker 磁盘占用"
+name_en = "Docker disk usage"
+description = "镜像、容器、卷占用"
+description_en = "Images, containers and volumes"
+command = "docker system df 2>&1"

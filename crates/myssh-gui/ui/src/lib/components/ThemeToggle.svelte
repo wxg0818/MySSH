@@ -3,11 +3,12 @@
   // dark (press → light), moon while light. Icon-only, so it survives collapse.
   import { theme } from '$lib/stores/theme';
   import { Button, Icon } from '$lib/theme';
+  import { shellCopy } from './shellCopy';
 </script>
 
 <Button
   variant="icon"
-  title={$theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+  title={$theme === 'dark' ? $shellCopy.toLight : $shellCopy.toDark}
   onclick={() => theme.toggle()}
 >
   <Icon name={$theme === 'dark' ? 'sun' : 'moon'} />

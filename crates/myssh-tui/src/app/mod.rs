@@ -1007,6 +1007,9 @@ impl App {
             // existing inline prompt and terminal status flow.
             CoreEvent::PtyConnectProgress(..) => {}
 
+            // The latency readout is a desktop dashboard feature for now.
+            CoreEvent::HostLatency(..) => {}
+
             CoreEvent::PtyExited(session_id) => {
                 // Remove the session from the manager.
                 if let Some(mgr) = &mut self.pty_manager {

@@ -51,6 +51,8 @@ async function boot(
               return Promise.resolve([...state.hosts]);
             case 'list_host_groups':
               return Promise.resolve([...state.groups]);
+            case 'set_tray_behavior':
+              return Promise.resolve({ available: true, minimize: true });
             case 'save_host_group': {
               const group = args.group as Group;
               const index = state.groups.findIndex(({ id }) => id === group.id);
@@ -116,7 +118,18 @@ async function boot(
               persist();
               return Promise.resolve(null);
             case 'list_snippets':
-              return Promise.resolve([]);
+              return Promise.resolve((win.__snippets as unknown[] | undefined) ?? []);
+            case 'set_host_meta': {
+              const { name, groupId, tags } = args as { name: string; groupId: string | null; tags: string[] };
+              const host = state.hosts.find((x) => (x as { name: string }).name === name);
+              if (host) {
+                if (groupId) host.groupId = groupId;
+                else delete host.groupId;
+                host.tags = tags;
+              }
+              persist();
+              return Promise.resolve(null);
+            }
             case 'plugin:event|listen': {
               const { event, handler } = args as { event: string; handler: number };
               (listeners[event] ||= []).push(handler);
@@ -143,11 +156,11 @@ async function boot(
 test('adds a host and it appears as a card', async ({ page }) => {
   await boot(page);
 
-  await page.getByRole('button', { name: 'Add host' }).click();
+  await page.getByRole('button', { name: '添加主机' }).click();
   const editor = page.getByRole('dialog', { name: 'Add host' });
   await expect(editor).toBeVisible();
 
-  await editor.getByLabel('Name', { exact: true }).fill('db-1');
+  await editor.getByLabel('主机别名', { exact: true }).fill('db-1');
   await editor.getByLabel('Hostname / IP').fill('db-1.example.com');
   await editor.getByLabel('User').fill('postgres');
   await editor.getByRole('button', { name: 'Add host' }).click();
@@ -171,8 +184,7 @@ test('lays out the toolbar, groups, and hosts in separate columns and filters by
   if (!toolbarBounds || !groupBounds || !cardBounds) throw new Error('Missing Dashboard column');
   expect(toolbarBounds.x + toolbarBounds.width).toBeLessThanOrEqual(groupBounds.x);
   expect(groupBounds.x + groupBounds.width).toBeLessThan(cardBounds.x);
-  await page.getByRole('button', { name: 'Search hosts', exact: true }).click();
-  const search = page.getByRole('textbox', { name: 'Search hosts', exact: true });
+  const search = page.getByRole('textbox', { name: '搜索主机', exact: true });
   await expect(search).toBeInViewport({ ratio: 1 });
   await search.press('Escape');
 
@@ -204,7 +216,7 @@ test('lays out the toolbar, groups, and hosts in separate columns and filters by
   await expect(page.locator('[data-card]')).toHaveCount(1);
 });
 
-test('the status bar counts only the visible hosts in the selected group', async ({ page }) => {
+test('the dashboard header counts only the visible hosts in the selected group', async ({ page }) => {
   const prod = { id: 'prod', name: '生产环境', icon: 'shield', color: 'green' };
   const staging = { id: 'staging', name: '预发布', icon: 'terminal', color: 'blue' };
   await boot(page, [
@@ -224,35 +236,37 @@ test('the status bar counts only the visible hosts in the selected group', async
     win.__fireHostStatus('retired', { kind: 'failed', message: 'Connection refused' });
   });
 
-  const status = page.getByRole('contentinfo');
+  // The header counts the scope shown; online includes the hosts in alert.
+  const status = page.getByLabel('主机统计');
   const nav = page.getByRole('navigation', { name: '主机分组' });
   const all = nav.getByRole('button', { name: '全部主机', exact: true });
   const production = nav.getByRole('button', { name: prod.name, exact: true });
   const preprod = nav.getByRole('button', { name: staging.name, exact: true });
-  await expect(status).toContainText(/4 hosts\s+1 online\s+1 alert\s+2 offline/);
+  await expect(status).toContainText(/全部主机: 4\s*\|\s*在线: 2\s*\|\s*告警: 1\s*\|\s*离线: 2/);
   await production.click();
-  await expect(status).toContainText(/3 hosts\s+1 online\s+1 alert\s+1 offline/);
+  await expect(status).toContainText(/全部主机: 3\s*\|\s*在线: 2\s*\|\s*告警: 1\s*\|\s*离线: 1/);
 
   await selectHostAction(page, 'retired', '隐藏');
   await expect(production).toContainText('2');
-  await expect(status).toContainText(/2 hosts\s+1 online\s+1 alert\s+0 offline/);
+  await expect(status).toContainText(/全部主机: 2\s*\|\s*在线: 2\s*\|\s*告警: 1\s*\|\s*离线: 0/);
   await preprod.click();
-  await expect(status).toContainText(/1 host\s+0 online\s+0 alert\s+1 offline/);
+  await expect(status).toContainText(/全部主机: 1\s*\|\s*在线: 0\s*\|\s*离线: 1/);
   await all.click();
-  await expect(status).toContainText(/3 hosts\s+1 online\s+1 alert\s+1 offline/);
+  await expect(status).toContainText(/全部主机: 3\s*\|\s*在线: 2\s*\|\s*告警: 1\s*\|\s*离线: 1/);
 
-  await page.getByRole('button', { name: 'HidenAccess', exact: true }).click();
+  await page.getByRole('button', { name: 'Hidden hosts', exact: true }).click();
   await expect(nav).toHaveCount(0);
   await page.getByRole('button', { name: 'Restore retired' }).click();
-  await expect(status).toContainText(/4 hosts\s+1 online\s+1 alert\s+2 offline/);
+  await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
+  await expect(status).toContainText(/全部主机: 4\s*\|\s*在线: 2\s*\|\s*告警: 1\s*\|\s*离线: 2/);
 });
 
 test('creates a styled group from Add host, renames it, and unassigns its hosts when deleted', async ({ page }) => {
   await boot(page);
   const nav = page.getByRole('navigation', { name: '主机分组' });
-  await page.getByRole('button', { name: 'Add host', exact: true }).click();
+  await page.getByRole('button', { name: '添加主机', exact: true }).click();
   const hostEditor = page.getByRole('dialog', { name: 'Add host' });
-  await hostEditor.getByLabel('Name', { exact: true }).fill('db-1');
+  await hostEditor.getByLabel('主机别名', { exact: true }).fill('db-1');
   await hostEditor.getByLabel('Hostname / IP').fill('db-1.example.com');
   await hostEditor.getByRole('button', { name: '新建分组' }).click();
   const create = page.getByRole('dialog', { name: '新建分组' });
@@ -261,7 +275,7 @@ test('creates a styled group from Add host, renames it, and unassigns its hosts 
   await create.getByRole('button', { name: '紫色', exact: true }).click();
   await create.getByRole('button', { name: '保存分组' }).click();
   await expect(create).toHaveCount(0);
-  await expect(hostEditor.getByLabel('Name', { exact: true })).toHaveValue('db-1');
+  await expect(hostEditor.getByLabel('主机别名', { exact: true })).toHaveValue('db-1');
   await expect(hostEditor.getByRole('option', { name: '数据库' })).toHaveJSProperty('selected', true);
   await hostEditor.getByRole('button', { name: 'Add host' }).click();
   await expect(hostEditor).toHaveCount(0);
@@ -269,7 +283,7 @@ test('creates a styled group from Add host, renames it, and unassigns its hosts 
   await expect(page.locator('[data-card]')).toHaveCount(1);
   await expect(page.getByRole('button', { name: 'Move db-1' })).toBeVisible();
 
-  await page.getByRole('button', { name: 'Add host', exact: true }).click();
+  await page.getByRole('button', { name: '添加主机', exact: true }).click();
   await expect(hostEditor.getByRole('option', { name: '数据库' })).toHaveJSProperty('selected', true);
   await hostEditor.getByRole('button', { name: 'Cancel' }).click();
   await nav.getByRole('button', { name: '管理分组' }).click();
@@ -297,9 +311,9 @@ test('creates a styled group from Add host, renames it, and unassigns its hosts 
 test('tests an unsaved host and reports success or failure in the editor', async ({ page }) => {
   await boot(page);
 
-  await page.getByRole('button', { name: 'Add host' }).click();
+  await page.getByRole('button', { name: '添加主机' }).click();
   const editor = page.getByRole('dialog', { name: 'Add host' });
-  await editor.getByLabel('Name', { exact: true }).fill('probe-1');
+  await editor.getByLabel('主机别名', { exact: true }).fill('probe-1');
   await editor.getByLabel('Hostname / IP').fill('probe.example.com');
 
   await editor.getByRole('button', { name: 'Test Connection' }).click();
@@ -340,13 +354,92 @@ test('hides a failed host and restores it from the hidden-host page', async ({ p
   await card.getByRole('menuitem', { name: '隐藏' }).click();
   await expect(page.locator('[data-card]').filter({ hasText: 'web-1' })).toHaveCount(0);
 
-  await page.getByRole('button', { name: 'HidenAccess', exact: true }).click();
+  await page.getByRole('button', { name: 'Hidden hosts', exact: true }).click();
   await expect(page.getByText('web-1', { exact: true })).toBeVisible();
   await expect(page.getByText('SSH connection failed: Connection refused')).toBeVisible();
   await page.getByRole('button', { name: 'Restore web-1' }).click();
 
   await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
   await expect(page.getByText('web-1', { exact: true })).toBeVisible();
+});
+
+// The 隐藏主机 switch (2026-12-11): on by default. Off hides the sidebar page and the
+// card's 隐藏 action, while a host already hidden stays hidden; back on restores both.
+test('the hidden-hosts switch hides the page and the hide action, keeping hidden hosts hidden', async ({ page }) => {
+  await boot(page);
+  await page.evaluate(() => {
+    (window as unknown as { __fireHostStatus: (name: string, status: unknown) => void }).__fireHostStatus(
+      'web-1',
+      { kind: 'failed', message: 'SSH connection failed: Connection refused' }
+    );
+  });
+  const sidebarEntry = page.getByRole('button', { name: 'Hidden hosts', exact: true });
+  await expect(sidebarEntry).toBeVisible();
+  await selectHostAction(page, 'web-1', '隐藏');
+  await expect(page.locator('[data-card]').filter({ hasText: 'web-1' })).toHaveCount(0);
+
+  // The header's 已隐藏 N 台 leads to the page.
+  const hiddenButton = page.getByRole('button', { name: /^已隐藏 1 台主机/ });
+  await expect(hiddenButton).toHaveText(/已隐藏\s*1\s*台/);
+  await hiddenButton.click();
+  await expect(page.getByRole('heading', { name: 'Hidden hosts' })).toBeVisible();
+
+  // On the page itself when it is switched off: back to the Dashboard.
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const toggle = page.getByRole('switch', { name: /^(显示「隐藏主机」|Show "Hidden hosts")$/ });
+  await expect(toggle).toHaveAttribute('aria-checked', 'true');
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-checked', 'false');
+  await expect(page.getByRole('status').filter({ hasText: /1/ })).toBeVisible();
+  await expect(sidebarEntry).toHaveCount(0);
+  // Only Dashboard, Snippets and Terminal remain in the sidebar's entries.
+  for (const name of ['Dashboard', 'Snippets', 'Terminal']) {
+    await expect(page.getByRole('button', { name, exact: true })).toBeVisible();
+  }
+
+  await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
+  await expect(page.locator('[data-card]').filter({ hasText: 'web-1' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^已隐藏 \d+ 台主机/ })).toHaveCount(0);
+  await page.evaluate(() => {
+    (window as unknown as { __fireHostStatus: (name: string, status: unknown) => void }).__fireHostStatus(
+      'api-1',
+      { kind: 'failed', message: 'SSH connection failed: Connection refused' }
+    );
+  });
+  const api = page.locator('[data-card]').filter({ hasText: 'api-1' });
+  await openHostActions(page, 'api-1');
+  await expect(api.getByRole('menuitem', { name: '隐藏' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // Back on: the page returns with web-1 still in it.
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await toggle.click();
+  await sidebarEntry.click();
+  await expect(page.getByText('web-1', { exact: true })).toBeVisible();
+});
+
+// The shell follows the interface language (2026-12-11): sidebar, page titles, theme
+// toggle, support dialog.
+test('the sidebar and shell read in Chinese under the Chinese interface', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('myssh-language', 'zh-CN'));
+  await boot(page);
+  await expect(page.getByRole('heading', { name: '主机总览' })).toBeVisible();
+  for (const name of ['主机总览', '命令片段', '隐藏主机', '终端', '设置']) {
+    await expect(page.getByRole('button', { name, exact: true })).toBeVisible();
+  }
+  await expect(page.getByRole('button', { name: 'Dashboard', exact: true })).toHaveCount(0);
+  await expect(page.getByTitle(/^切换到(浅色|深色)主题$/)).toBeVisible();
+  await expect(page.getByTitle(/^收起侧边栏/)).toBeVisible();
+
+  await page.getByRole('button', { name: '隐藏主机', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '隐藏主机' })).toBeVisible();
+
+  await page.getByTitle('支持 MySSH').click();
+  const about = page.getByRole('dialog', { name: '支持 MySSH' });
+  await expect(about).toContainText('两件小事能帮它成长');
+  await expect(about.getByRole('button', { name: /在 GitHub 上点个 Star/ })).toBeVisible();
+  await about.getByRole('button', { name: '关闭', exact: true }).click();
+  await expect(about).toHaveCount(0);
 });
 
 test('edits a manual host in place', async ({ page }) => {
@@ -357,7 +450,7 @@ test('edits a manual host in place', async ({ page }) => {
   await expect(editor).toBeVisible();
   await expect(editor.getByRole('button', { name: 'Test Connection' })).toBeVisible();
 
-  const name = editor.getByLabel('Name', { exact: true });
+  const name = editor.getByLabel('主机别名', { exact: true });
   await expect(name).not.toHaveAttribute('readonly', '');
   await name.fill('web-renamed');
 
@@ -409,9 +502,9 @@ test('deletes a manual host after confirmation', async ({ page }) => {
   await expect(page.getByText('web-1', { exact: true })).toBeVisible();
 
   await selectHostAction(page, 'web-1', '删除');
-  const confirm = page.getByRole('dialog', { name: 'Delete host' });
+  const confirm = page.getByRole('dialog', { name: '删除主机' });
   await expect(confirm).toBeVisible();
-  await confirm.getByRole('button', { name: 'Delete', exact: true }).click();
+  await confirm.getByRole('button', { name: '删除', exact: true }).click();
 
   await expect(page.getByText('web-1', { exact: true })).toHaveCount(0);
 });
@@ -440,29 +533,29 @@ test('an SSH-config host is adopted by editing it', async ({ page }) => {
 
 test('View options groups hosts under their first tag', async ({ page }) => {
   await boot(page);
-  const trigger = page.getByRole('button', { name: 'View options' });
-  const dot = trigger.locator('span.bg-accent');
+  const trigger = page.getByRole('button', { name: '视图选项' });
+  const dot = trigger.locator('span.bg-primary');
   await expect(dot).toHaveCount(0);
 
   await trigger.focus();
   await page.keyboard.press('Enter');
-  const panel = page.getByRole('dialog', { name: 'View options' });
+  const panel = page.getByRole('dialog', { name: '视图选项' });
   // Opaque: with no scrim, cards behind must not show through where blur isn't drawn.
   expect(await panel.evaluate((el) => getComputedStyle(el).backgroundColor)).toMatch(/^rgb\(/);
-  const grouping = panel.getByRole('switch', { name: 'Group by tag' });
+  const grouping = panel.getByRole('switch', { name: '按标签分组' });
   await expect(grouping).toBeFocused();
   await page.keyboard.press('Space');
   await expect(grouping).toHaveAttribute('aria-checked', 'true');
   await expect(dot).toHaveCount(1);
 
   // api-1 is tagged "prod, api": one card, under its first tag only.
-  const prod = page.getByRole('region', { name: 'prod hosts' });
+  const prod = page.getByRole('region', { name: 'prod 主机' });
   await expect(prod.getByText('api-1', { exact: true })).toBeVisible();
   await expect(prod.getByText('web-1', { exact: true })).toBeVisible();
-  await expect(page.getByRole('region', { name: 'api hosts' })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'api 主机' })).toHaveCount(0);
   await expect(page.getByText('api-1', { exact: true })).toHaveCount(1);
-  const tagSections = page.getByRole('region', { name: / hosts$/ });
-  await expect(tagSections.getByRole('heading', { level: 2 })).toHaveText([/prod/, /Untagged/]);
+  const tagSections = page.getByRole('region', { name: / 主机$/ });
+  await expect(tagSections.getByRole('heading', { level: 2 })).toHaveText([/prod/, /无标签/]);
 
   await page.keyboard.press('Escape');
   await expect(panel).toHaveCount(0);
@@ -484,7 +577,7 @@ test('folded sections stay folded across navigation and reload', async ({ page }
   await boot(page);
   await page.keyboard.press('g');
   const header = () =>
-    page.getByRole('region', { name: 'prod hosts' }).getByRole('button', { name: /^prod/ });
+    page.getByRole('region', { name: 'prod 主机' }).getByRole('button', { name: /^prod/ });
 
   await header().click();
   await expect(header()).toHaveAttribute('aria-expanded', 'false');
@@ -501,8 +594,7 @@ test('folded sections stay folded across navigation and reload', async ({ page }
   await expect(page.getByText('web-1', { exact: true })).toBeHidden();
 
   // A search shows matches inside a folded section, and the fold returns once it clears.
-  await page.getByRole('button', { name: 'Search hosts' }).click();
-  const search = page.getByRole('textbox', { name: 'Search hosts' });
+  const search = page.getByRole('textbox', { name: '搜索主机' });
   await search.fill('web');
   await expect(page.getByText('web-1', { exact: true })).toBeVisible();
   await expect(header()).toBeDisabled();
@@ -528,7 +620,7 @@ test('a host with a repeated tag renders once', async ({ page }) => {
   await expect(page.getByRole('dialog')).toHaveCount(0);
 
   await page.keyboard.press('g');
-  const prod = page.getByRole('region', { name: 'prod hosts' });
+  const prod = page.getByRole('region', { name: 'prod 主机' });
   await expect(prod.getByText('web-1', { exact: true })).toHaveCount(1);
   await expect(prod.getByText('api-1', { exact: true })).toBeVisible();
   expect(errors).toEqual([]);
@@ -536,7 +628,7 @@ test('a host with a repeated tag renders once', async ({ page }) => {
 
 test('g is ignored under a modal and while typing', async ({ page }) => {
   await boot(page);
-  const grouped = page.getByRole('region', { name: 'Untagged hosts' });
+  const grouped = page.getByRole('region', { name: '无标签 主机' });
 
   // The Support dialog is not the dashboard's own: g must not regroup the grid behind it.
   await page.getByRole('button', { name: 'Support MySSH' }).click();
@@ -554,13 +646,12 @@ test('g is ignored under a modal and while typing', async ({ page }) => {
   await page.keyboard.press('Escape');
   await expect(palette).toHaveCount(0);
 
-  await page.getByRole('button', { name: 'Search hosts' }).click();
-  await page.getByRole('textbox', { name: 'Search hosts' }).press('g');
-  await expect(page.getByRole('textbox', { name: 'Search hosts' })).toHaveValue('g');
+  await page.getByRole('textbox', { name: '搜索主机' }).press('g');
+  await expect(page.getByRole('textbox', { name: '搜索主机' })).toHaveValue('g');
   await expect(grouped).toHaveCount(0);
 
   // Away from both, the same key groups.
-  await page.getByRole('textbox', { name: 'Search hosts' }).press('Escape');
+  await page.getByRole('textbox', { name: '搜索主机' }).press('Escape');
   await page.keyboard.press('g');
   await expect(grouped).toBeVisible();
 });
@@ -589,20 +680,20 @@ test('View options sorts by name and status with the arrow keys', async ({ page 
   await boot(page);
   await expect.poll(() => cardOrder(page)).toEqual(['web-1', 'imported', 'api-1']);
 
-  await page.getByRole('button', { name: 'View options' }).click();
-  const sort = page.getByRole('radiogroup', { name: 'Sort' });
-  await expect(sort.getByRole('radio', { name: 'Custom' })).toHaveAttribute('aria-checked', 'true');
-  await sort.getByRole('radio', { name: 'Custom' }).focus();
+  await page.getByRole('button', { name: '视图选项' }).click();
+  const sort = page.getByRole('radiogroup', { name: '排序' });
+  await expect(sort.getByRole('radio', { name: '自定义' })).toHaveAttribute('aria-checked', 'true');
+  await sort.getByRole('radio', { name: '自定义' }).focus();
   await page.keyboard.press('ArrowRight');
-  const byName = sort.getByRole('radio', { name: 'Name' });
+  const byName = sort.getByRole('radio', { name: '名称' });
   await expect(byName).toHaveAttribute('aria-checked', 'true');
   await expect(byName).toBeFocused();
   await expect.poll(() => cardOrder(page)).toEqual(['api-1', 'imported', 'web-1']);
 
   await page.keyboard.press('ArrowRight');
-  await expect(sort.getByRole('radio', { name: 'Status' })).toHaveAttribute('aria-checked', 'true');
+  await expect(sort.getByRole('radio', { name: '状态' })).toHaveAttribute('aria-checked', 'true');
   await page.keyboard.press('ArrowRight');
-  await expect(sort.getByRole('radio', { name: 'Custom' })).toHaveAttribute('aria-checked', 'true');
+  await expect(sort.getByRole('radio', { name: '自定义' })).toHaveAttribute('aria-checked', 'true');
 
   await byName.click();
   await page.reload();
@@ -635,9 +726,9 @@ test('dragging a card by its name reorders the grid and persists', async ({ page
 
 test('a drag while sorted by name starts from the name order', async ({ page }) => {
   await boot(page);
-  const options = page.getByRole('button', { name: 'View options' });
+  const options = page.getByRole('button', { name: '视图选项' });
   await options.click();
-  await page.getByRole('radio', { name: 'Name' }).click();
+  await page.getByRole('radio', { name: '名称' }).click();
   await page.keyboard.press('Escape');
   await expect.poll(() => cardOrder(page)).toEqual(['api-1', 'imported', 'web-1']);
 
@@ -650,13 +741,13 @@ test('a drag while sorted by name starts from the name order', async ({ page }) 
   await page.keyboard.press('Escape');
   await page.mouse.up();
   await options.click();
-  await expect(page.getByRole('radio', { name: 'Name' })).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByRole('radio', { name: '名称' })).toHaveAttribute('aria-checked', 'true');
   await page.keyboard.press('Escape');
 
   await dragOnto(page, 'web-1', 'imported');
   await expect.poll(() => cardOrder(page)).toEqual(['api-1', 'web-1', 'imported']);
   await options.click();
-  await expect(page.getByRole('radio', { name: 'Custom' })).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByRole('radio', { name: '自定义' })).toHaveAttribute('aria-checked', 'true');
 });
 
 test('the name button moves a card with the keyboard, within its section when grouped', async ({ page }) => {
@@ -697,7 +788,7 @@ test('holding a drag past the bottom edge scrolls and drops at the end', async (
   await page.mouse.down();
   // The very bottom row of the window sits below the scrolling grid.
   await page.mouse.move(grip.x + 5, 559, { steps: 10 });
-  const marker = page.locator('.pointer-events-none.fixed.bg-accent');
+  const marker = page.locator('.pointer-events-none.fixed.bg-primary');
   await expect(marker).toBeVisible();
   // Let the auto-scroll run to the end of the grid.
   const scrolled = () =>
@@ -781,13 +872,58 @@ test('moving one of two same-named hosts moves just that card', async ({ page })
 test('rejects a new host whose name already exists', async ({ page }) => {
   await boot(page);
 
-  await page.getByRole('button', { name: 'Add host' }).click();
+  await page.getByRole('button', { name: '添加主机' }).click();
   const editor = page.getByRole('dialog', { name: 'Add host' });
-  await editor.getByLabel('Name', { exact: true }).fill('web-1');
+  await editor.getByLabel('主机别名', { exact: true }).fill('web-1');
   await editor.getByLabel('Hostname / IP').fill('dupe.example.com');
   await editor.getByRole('button', { name: 'Add host' }).click();
 
   // The editor stays open with an inline error rather than clobbering the existing host.
   await expect(editor).toBeVisible();
   await expect(editor.getByText('A host named "web-1" already exists')).toBeVisible();
+});
+
+test('a card copies its address and sets its group and tags from "+"', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await boot(page, HOSTS, [{ id: 'db', name: '数据库', icon: 'disk', color: 'green' }]);
+  const card = page.locator('[data-card]').filter({ has: page.getByTitle('web-1', { exact: true }) });
+  await expect(card.getByText('未分组')).toBeVisible();
+  await expect(card.getByText('prod', { exact: true })).toBeVisible();
+
+  await card.getByRole('button', { name: '复制 web-1 的地址' }).click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('deploy@web-1.example.com:22');
+
+  await card.getByRole('button', { name: '设置 web-1 的分组和标签' }).click();
+  const pop = page.getByRole('dialog', { name: '设置 web-1 的分组和标签' });
+  await pop.getByRole('radio', { name: '数据库' }).click();
+  const tag = pop.getByRole('textbox', { name: '添加标签' });
+  await tag.fill('core');
+  await tag.press('Enter');
+  await pop.getByRole('button', { name: '完成' }).click();
+
+  await expect(pop).toHaveCount(0);
+  await expect(card.getByLabel('分组 数据库')).toBeVisible();
+  await expect(card.getByText('core', { exact: true })).toBeVisible();
+  await expect(card.getByText('未分组')).toHaveCount(0);
+});
+
+test('a card has quick connect alone, and no quick-command button', async ({ page }) => {
+  await boot(page);
+  const card = page.locator('[data-card]').filter({ has: page.getByTitle('web-1', { exact: true }) });
+  await expect(card.getByRole('button', { name: '快速连接 web-1' })).toBeVisible();
+  await expect(card.getByRole('button', { name: /快捷指令/ })).toHaveCount(0);
+});
+
+test('the header counts hosts and shows search, filter, refresh and Add host', async ({ page }) => {
+  await boot(page);
+  await expect(page.getByLabel('主机统计')).toContainText('全部主机: 3');
+  await expect(page.getByLabel('主机统计')).toContainText('离线: 3');
+  const search = page.getByRole('textbox', { name: '搜索主机' });
+  await search.fill('api');
+  await expect(page.locator('[data-card]')).toHaveCount(1);
+  await search.press('Escape');
+  await expect(search).toHaveValue('');
+  await expect(page.getByRole('button', { name: '视图选项' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '刷新' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '添加主机', exact: true })).toBeVisible();
 });

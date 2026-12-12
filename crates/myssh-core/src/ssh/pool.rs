@@ -11,6 +11,7 @@
 //! - All data sent to the main event loop via `mpsc::Sender<CoreEvent>`.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
@@ -157,6 +158,37 @@ async fn run_host_poller(
 /// How long a reachability probe waits for the port to answer.
 const TCP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Channel round trips per latency reading of an SSH host; the best one is kept,
+/// so a single scheduling hiccup does not read as network latency.
+const LATENCY_SAMPLES: usize = 3;
+
+async fn send_latency(tx: &mpsc::Sender<CoreEvent>, name: &str, latency: Option<Duration>) {
+    let _ = tx
+        .send(CoreEvent::HostLatency(name.to_string(), latency))
+        .await;
+}
+
+/// Dial `addr` and time the TCP handshake alone. The name is resolved first, so a
+/// slow resolver never reads as network latency. Every resolved address is tried
+/// in turn, as `TcpStream::connect(&str)` does.
+async fn timed_connect(addr: &str) -> Result<Duration, String> {
+    let addrs: Vec<SocketAddr> = time::timeout(TCP_PROBE_TIMEOUT, tokio::net::lookup_host(addr))
+        .await
+        .map_err(|_| format!("could not resolve {addr} in time"))?
+        .map_err(|e| dial_error(&e))?
+        .collect();
+    let mut last = format!("{addr} resolved to no address");
+    for target in addrs {
+        let started = Instant::now();
+        match time::timeout(TCP_PROBE_TIMEOUT, TcpStream::connect(target)).await {
+            Ok(Ok(_stream)) => return Ok(started.elapsed()),
+            Ok(Err(e)) => last = dial_error(&e),
+            Err(_) => last = format!("no answer from {addr}"),
+        }
+    }
+    Err(last)
+}
+
 /// Reachability-only poller: one TCP connect per cycle, no SSH session and no
 /// authentication, so a device that cannot serve metrics is never logged in to.
 /// Emits status only — a host in this mode reports no metrics.
@@ -198,10 +230,11 @@ async fn run_tcp_poller(
             return; // App has shut down.
         }
 
-        let status = match time::timeout(TCP_PROBE_TIMEOUT, TcpStream::connect(&addr)).await {
-            Ok(Ok(_)) => ConnectionStatus::Connected,
-            Ok(Err(e)) => ConnectionStatus::Failed(dial_error(&e)),
-            Err(_) => ConnectionStatus::Failed(format!("no answer from {addr}")),
+        let probe = timed_connect(&addr).await;
+        let latency = probe.as_ref().ok().copied();
+        let status = match probe {
+            Ok(_) => ConnectionStatus::Connected,
+            Err(message) => ConnectionStatus::Failed(message),
         };
         let reachable = matches!(status, ConnectionStatus::Connected);
         if let ConnectionStatus::Failed(message) = &status {
@@ -227,6 +260,15 @@ async fn run_tcp_poller(
                 return;
             }
             last = Some(status);
+        }
+
+        // Unlike status, latency moves every cycle: always send it.
+        if tx
+            .send(CoreEvent::HostLatency(host.name.clone(), latency))
+            .await
+            .is_err()
+        {
+            return;
         }
 
         if reachable {
@@ -268,6 +310,7 @@ async fn run_ssh_poller(
                     let reason = format!("{e:#}");
                     tracing::warn!(host = %host.name, error = %reason, "SSH connection failed");
                     send_status(&tx, &host.name, ConnectionStatus::Failed(reason)).await;
+                    send_latency(&tx, &host.name, None).await;
                     let delay = backoff.next_delay();
                     let Some(login) = waiting_login(&e).map(str::to_owned) else {
                         // Wait with backoff, allowing early refresh.
@@ -347,12 +390,16 @@ async fn run_ssh_poller(
                 {
                     break; // App has shut down.
                 }
+                // Over the live session, so a ProxyJump host is measured end to end.
+                let latency = sess.rtt(LATENCY_SAMPLES).await.ok();
+                send_latency(&tx, &host.name, latency).await;
             }
             Err(e) => {
                 tracing::warn!(host = %host.name, error = %e, "SSH metric collection failed");
                 // Session is broken — drop it and reconnect next iteration.
                 session.take();
                 send_status(&tx, &host.name, ConnectionStatus::Failed(e.to_string())).await;
+                send_latency(&tx, &host.name, None).await;
                 let delay = backoff.next_delay();
                 wait_backoff(delay, &mut refresh_rx).await;
                 continue;

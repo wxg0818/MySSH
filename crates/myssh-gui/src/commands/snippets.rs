@@ -2,17 +2,24 @@
 //! `snippets.toml` (`load_snippets`/`save_snippets`); execute resolves the snippet +
 //! hosts, substitutes only declared params, then runs the command on each host over a
 //! fresh SSH session and emits a `snippet-result` per host (§4.3).
+//!
+//! Built-in templates are read-only and never touch `snippets.toml`: they are keyed
+//! `builtin:<id>` on the wire and resolved by `execute_snippet` like a snippet, with
+//! every parameter value shell-quoted.
 
 use std::collections::{HashMap, HashSet};
 
 use tauri::{AppHandle, State};
 use tauri_specta::Event;
 
+use myssh_core::config::snippet_templates::{
+    find_template, templates, RunMode, SnippetTemplate, TEMPLATE_PREFIX,
+};
 use myssh_core::config::snippets::{load_snippets, save_snippets, Snippet};
 use myssh_core::ssh::client::Host;
 use myssh_core::ssh::session::SshSession;
 
-use crate::dto::SnippetDto;
+use crate::dto::{SnippetDto, SnippetTemplateDto};
 use crate::error::CommandError;
 use crate::events;
 use crate::state::GuiState;
@@ -25,12 +32,21 @@ pub async fn list_snippets() -> Result<Vec<SnippetDto>, CommandError> {
     Ok(snippets.iter().map(SnippetDto::from).collect())
 }
 
+/// The built-in snippet templates, read-only in every build: to change them, edit
+/// `crates/myssh-core/assets/snippet_templates.toml` and rebuild.
+#[tauri::command]
+#[specta::specta]
+pub fn list_snippet_templates() -> Result<Vec<SnippetTemplateDto>, CommandError> {
+    Ok(templates().iter().map(SnippetTemplateDto::from).collect())
+}
+
 /// Upsert a snippet by name and persist the whole list (tech-gui.md §4.2). A new
 /// name appends; an existing name is replaced in place (an in-place edit). A rename
 /// is a frontend delete-old + save-new, since the contract keys snippets on `name`.
 #[tauri::command]
 #[specta::specta]
 pub async fn save_snippet(snippet: SnippetDto) -> Result<(), CommandError> {
+    reject_reserved_name(&snippet.name)?;
     persist(move |snippets| {
         let incoming: Snippet = snippet.into();
         match snippets.iter_mut().find(|s| s.name == incoming.name) {
@@ -62,15 +78,28 @@ pub async fn execute_snippet(
     host_names: Vec<String>,
     params: HashMap<String, String>,
 ) -> Result<(), CommandError> {
-    let snippet = load()
-        .await?
-        .into_iter()
-        .find(|s| s.name == snippet_name)
-        .ok_or_else(|| CommandError {
-            message: format!("snippet '{snippet_name}' not found"),
-        })?;
-
-    let command = substitute_params(&snippet.command, snippet.params.as_deref(), &params);
+    // A template changes the host only when it says so; then a non-zero exit is a
+    // failure. A user snippet keeps its long-standing behaviour: stdout, any status.
+    let (command, checked) = match find_template(&snippet_name) {
+        // Never one-shot: it does not exit, and would sit out the 30 s timeout.
+        Some(template) if template.run_mode == RunMode::Terminal => {
+            return Err(CommandError {
+                message: format!("'{}' runs in a terminal, not one-shot", template.name_en),
+            })
+        }
+        Some(template) => (template_command(&template, &params)?, template.mutating),
+        None => {
+            let snippet = load()
+                .await?
+                .into_iter()
+                .find(|s| s.name == snippet_name)
+                .ok_or_else(|| CommandError {
+                    message: format!("snippet '{snippet_name}' not found"),
+                })?;
+            let command = substitute_params(&snippet.command, snippet.params.as_deref(), &params);
+            (command, false)
+        }
+    };
 
     // Resolve full host records here; secret material stays backend-side (§3.4).
     let hosts = state.hosts_by_name(&host_names);
@@ -85,7 +114,7 @@ pub async fn execute_snippet(
         let command = command.clone();
         let snippet_name = snippet_name.clone();
         tauri::async_runtime::spawn(async move {
-            let (ok, output) = match run_on_host(&host, &command).await {
+            let (ok, output) = match run_on_host(&host, &command, checked).await {
                 Ok(stdout) => (true, stdout),
                 Err(message) => (false, message),
             };
@@ -132,17 +161,102 @@ async fn persist(
 }
 
 /// Open a fresh SSH session, run `command`, disconnect, and return stdout or a
-/// human-readable error. Mirrors the TUI's one-shot snippet execution path.
-async fn run_on_host(host: &Host, command: &str) -> Result<String, String> {
+/// human-readable error. Mirrors the TUI's one-shot snippet execution path. With
+/// `checked`, a non-zero exit status is an error that still carries the output, so
+/// a failed restart shows why it failed.
+async fn run_on_host(host: &Host, command: &str, checked: bool) -> Result<String, String> {
     let session = SshSession::connect(host)
         .await
         .map_err(|e| format!("Connect failed: {e}"))?;
-    let output = session
-        .run_command(command)
-        .await
-        .map_err(|e| format!("Command failed: {e}"));
+    let output = match session.run_command_with_status(command).await {
+        Ok((stdout, Some(code))) if checked && code != 0 => Err(if stdout.trim().is_empty() {
+            format!("Command exited with status {code}")
+        } else {
+            format!("Command exited with status {code}\n{stdout}")
+        }),
+        Ok((stdout, _)) => Ok(stdout),
+        Err(e) => Err(format!("Command failed: {e}")),
+    };
     session.disconnect().await;
     output
+}
+
+/// A user snippet may not take a template's key: `execute_snippet` would run the
+/// template instead, and the snippet could never be reached.
+fn reject_reserved_name(name: &str) -> Result<(), CommandError> {
+    if name.starts_with(TEMPLATE_PREFIX) {
+        return Err(CommandError {
+            message: format!("snippet names may not start with '{TEMPLATE_PREFIX}'"),
+        });
+    }
+    Ok(())
+}
+
+/// POSIX single-quoting: the value reaches the shell as exactly one word, whatever
+/// it contains.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// A template's command with blank values filled from their defaults and every
+/// value quoted, as it would be typed at a prompt.
+///
+/// # Errors
+/// A required parameter (no default) was left blank.
+fn render_template(
+    template: &SnippetTemplate,
+    values: &HashMap<String, String>,
+) -> Result<String, CommandError> {
+    let mut quoted = HashMap::with_capacity(template.params.len());
+    for param in &template.params {
+        let value = values
+            .get(&param.name)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .or(param.default.as_deref())
+            .ok_or_else(|| CommandError {
+                // Language-neutral: the run dialog already refuses a blank
+                // required value in the user's own language.
+                message: format!("missing value for {{{{{}}}}}", param.name),
+            })?;
+        quoted.insert(param.name.clone(), shell_quote(value));
+    }
+    let declared: Vec<String> = template.params.iter().map(|p| p.name.clone()).collect();
+    Ok(substitute_params(
+        &template.command,
+        Some(&declared),
+        &quoted,
+    ))
+}
+
+/// A template's command, ready to run one-shot: rendered, then run under `sh -c`
+/// so its POSIX syntax holds whatever the login shell is (csh/tcsh included).
+///
+/// # Errors
+/// A required parameter (no default) was left blank.
+pub(crate) fn template_command(
+    template: &SnippetTemplate,
+    values: &HashMap<String, String>,
+) -> Result<String, CommandError> {
+    Ok(format!(
+        "sh -c {}",
+        shell_quote(&render_template(template, values)?)
+    ))
+}
+
+/// A template's command for a terminal tab to run (a log follow): values quoted
+/// as for a one-shot run, but not wrapped in `sh -c`, so the prompt shows the
+/// command the user would have typed. Single quotes read the same in csh.
+#[tauri::command]
+#[specta::specta]
+pub fn render_snippet_template(
+    key: String,
+    params: HashMap<String, String>,
+) -> Result<String, CommandError> {
+    let template = find_template(&key).ok_or_else(|| CommandError {
+        message: format!("template '{key}' not found"),
+    })?;
+    render_template(&template, &params)
 }
 
 /// Substitute `{{name}}` placeholders in `command`, but only for names the snippet
@@ -205,6 +319,94 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    // --- Built-in templates --------------------------------------------------
+
+    fn template(key: &str) -> SnippetTemplate {
+        find_template(key).expect("template exists")
+    }
+
+    #[test]
+    fn a_template_value_is_quoted_into_one_word() {
+        let cmd = template_command(
+            &template("builtin:svc.status"),
+            &map(&[("service", "nginx; rm -rf /")]),
+        )
+        .expect("service given");
+        assert!(cmd.starts_with("sh -c '"), "{cmd}");
+        assert!(cmd.contains(r"'\''nginx; rm -rf /'\''"), "{cmd}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hostile_value_never_runs_as_a_command() {
+        // Run the built command through a real local sh: the value must reach
+        // `tail` as one (missing) file name, never as `echo PWNED`.
+        let cmd = template_command(
+            &template("builtin:log.tail"),
+            &map(&[("lines", "1"), ("path", "/nonexistent; echo PWNED")]),
+        )
+        .expect("values given");
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .expect("run sh");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.lines().any(|l| l.trim() == "PWNED"), "{stdout}");
+    }
+
+    #[test]
+    fn a_blank_value_falls_back_to_the_default() {
+        let cmd = template_command(&template("builtin:log.errors"), &map(&[("lines", "  ")]))
+            .expect("lines has a default");
+        assert!(cmd.contains(r"-n '\''100'\''"), "{cmd}");
+    }
+
+    #[test]
+    fn a_required_value_left_blank_is_refused() {
+        let err = template_command(&template("builtin:svc.restart"), &HashMap::new())
+            .expect_err("service has no default");
+        assert!(err.message.contains("{{service}}"), "{}", err.message);
+    }
+
+    #[test]
+    fn an_undeclared_template_token_is_kept_for_docker() {
+        let cmd =
+            template_command(&template("builtin:ctr.ps"), &HashMap::new()).expect("no params");
+        assert!(cmd.contains("{{.Names}}"), "{cmd}");
+    }
+
+    #[test]
+    fn a_terminal_template_renders_quoted_and_unwrapped() {
+        let cmd = render_snippet_template(
+            String::from("builtin:ctr.follow"),
+            map(&[("container", "web; rm -rf /")]),
+        )
+        .expect("container given");
+        assert_eq!(cmd, r"docker logs -f --tail '500' 'web; rm -rf /'");
+    }
+
+    #[test]
+    fn a_terminal_template_needs_its_required_value() {
+        let err = render_snippet_template(String::from("builtin:ctr.follow"), HashMap::new())
+            .expect_err("container has no default");
+        assert!(err.message.contains("{{container}}"), "{}", err.message);
+        assert!(render_snippet_template(String::from("builtin:nope"), HashMap::new()).is_err());
+    }
+
+    #[test]
+    fn a_snippet_may_not_take_a_template_key() {
+        assert!(reject_reserved_name("builtin:svc.restart").is_err());
+        assert!(reject_reserved_name("restart-web").is_ok());
+    }
+
+    #[test]
+    fn every_template_reaches_the_wire_under_its_key() {
+        let listed = list_snippet_templates().expect("static list");
+        assert_eq!(listed.len(), templates().len());
+        assert!(listed.iter().all(|t| find_template(&t.key).is_some()));
     }
 
     // --- Example-based, pinning the core's substitution semantics ---------------

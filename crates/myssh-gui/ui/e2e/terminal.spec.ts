@@ -12,7 +12,14 @@ const HOSTS = [
 const TERMINAL_WS_ORIGIN = 'ws://127.0.0.1:45123';
 const terminalState = new WeakMap<Page, { sockets: Map<number, WebSocketRoute>; writes: number[][] }>();
 
-async function boot(page: Page, options: { silent?: boolean; initialOutput?: string } = {}): Promise<void> {
+async function boot(
+  page: Page,
+  options: {
+    silent?: boolean;
+    initialOutput?: string;
+    remoteEntries?: Array<{ name: string; path: string; isDir: boolean; size: number; modified: number | null }>;
+  } = {}
+): Promise<void> {
   const sockets = new Map<number, WebSocketRoute>();
   const writes: number[][] = [];
   terminalState.set(page, { sockets, writes });
@@ -31,7 +38,7 @@ async function boot(page: Page, options: { silent?: boolean; initialOutput?: str
   });
 
   await page.addInitScript(
-    ({ hosts, wsOrigin }) => {
+    ({ hosts, wsOrigin, remoteEntries }) => {
       let cbid = 0;
       const win = window as unknown as Record<string, unknown>;
       const listeners: Record<string, number[]> = {};
@@ -87,6 +94,9 @@ async function boot(page: Page, options: { silent?: boolean; initialOutput?: str
             case 'terminal_close':
               ((win.__closedTerminals ??= []) as number[]).push(args.sessionId as number);
               return Promise.resolve(null);
+            case 'host_password':
+              if (args.name === 'web-1') return Promise.resolve('s3cr3t-web-1');
+              return Promise.reject({ message: `No saved password for host '${args.name}'` });
             case 'list_local_roots':
               return Promise.resolve(['/']);
             case 'list_local_dir':
@@ -95,7 +105,7 @@ async function boot(page: Page, options: { silent?: boolean; initialOutput?: str
               const sid = ++nextSftp;
               setTimeout(() => {
                 fireEvent('sftp-connected', { sessionId: sid, hostName: args.hostName });
-                fireEvent('sftp-dir-listed', { sessionId: sid, path: '/', entries: [] });
+                fireEvent('sftp-dir-listed', { sessionId: sid, path: '/', entries: remoteEntries });
               }, 0);
               return Promise.resolve(sid);
             }
@@ -105,14 +115,87 @@ async function boot(page: Page, options: { silent?: boolean; initialOutput?: str
                   fireEvent('sftp-dir-listed', {
                     sessionId: args.sessionId,
                     path: args.path,
-                    entries: []
+                    entries: remoteEntries
                   }),
+                0
+              );
+              return Promise.resolve(null);
+            case 'sftp_preview':
+              setTimeout(
+                () =>
+                  fireEvent('file-preview', {
+                    sessionId: args.sessionId,
+                    path: args.path,
+                    content: 'FROM alpine:3.20\nCMD ["sh"]\n'
+                  }),
+                0
+              );
+              return Promise.resolve(null);
+            case 'sftp_read_file': {
+              const files = (win.__remoteFileContents ??= {
+                '/application-dev.yml': 'server:\n  port: 8080\n',
+                '/Dockerfile': 'FROM alpine:3.20\nCMD ["sh"]\n'
+              }) as Record<string, string>;
+              const content = files[args.path as string];
+              if (content === undefined) {
+                return Promise.reject({ message: `File not found: ${args.path}` });
+              }
+              return Promise.resolve(content);
+            }
+            case 'sftp_write_file': {
+              const files = (win.__remoteFileContents ??= {}) as Record<string, string>;
+              files[args.path as string] = args.content as string;
+              ((win.__sftpWrites ??= []) as unknown[]).push({
+                path: args.path,
+                content: args.content
+              });
+              return Promise.resolve(null);
+            }
+            case 'sftp_mkdir':
+              ((win.__sftpOps ??= []) as unknown[]).push({ kind: 'mkdir', path: args.path });
+              setTimeout(
+                () => fireEvent('sftp-op-done', { sessionId: args.sessionId, ok: true, error: null }),
+                0
+              );
+              return Promise.resolve(null);
+            case 'sftp_rename':
+              ((win.__sftpOps ??= []) as unknown[]).push({
+                kind: 'rename',
+                from: args.from,
+                to: args.to
+              });
+              setTimeout(
+                () => fireEvent('sftp-op-done', { sessionId: args.sessionId, ok: true, error: null }),
+                0
+              );
+              return Promise.resolve(null);
+            case 'sftp_delete':
+              ((win.__sftpOps ??= []) as unknown[]).push({ kind: 'delete', path: args.path });
+              setTimeout(
+                () => fireEvent('sftp-op-done', { sessionId: args.sessionId, ok: true, error: null }),
                 0
               );
               return Promise.resolve(null);
             case 'sftp_close':
               ((win.__closedSftp ??= []) as number[]).push(args.sessionId as number);
               return Promise.resolve(null);
+            case 'list_snippet_templates':
+              return Promise.resolve([
+                {
+                  key: 'builtin:sys.disk',
+                  category: 'system',
+                  name: '磁盘占用',
+                  nameEn: 'Disk usage',
+                  description: '查看各分区使用率',
+                  descriptionEn: 'Usage per filesystem',
+                  command: 'df -h',
+                  params: [],
+                  mutating: false,
+                  runMode: 'exec'
+                }
+              ]);
+            case 'list_snippets':
+              return Promise.resolve([]);
             case 'plugin:event|listen': {
               const { event, handler } = args as { event: string; handler: number };
               (listeners[event] ||= []).push(handler);
@@ -132,12 +215,12 @@ async function boot(page: Page, options: { silent?: boolean; initialOutput?: str
         }
       };
     },
-    { hosts: HOSTS, wsOrigin: TERMINAL_WS_ORIGIN }
+    { hosts: HOSTS, wsOrigin: TERMINAL_WS_ORIGIN, remoteEntries: options.remoteEntries ?? [] }
   );
 
   await page.goto('/');
-  // The status-bar total confirms the app booted and `list_hosts` resolved.
-  await expect(page.getByText('2 hosts')).toBeVisible();
+  // The header total confirms the app booted and `list_hosts` resolved.
+  await expect(page.getByLabel('主机统计')).toContainText('全部主机: 2');
 }
 
 test('the compact server card shows uptime, system and a blue quick-connect action', async ({ page }) => {
@@ -160,8 +243,9 @@ test('the compact server card shows uptime, system and a blue quick-connect acti
   await expect(reorder).toHaveText('web-1');
   await expect(reorder.locator('svg')).toHaveCount(0);
   await expect(card.getByText('deploy@web-1.example.com:22')).toBeVisible();
-  await expect(card.getByText('up 31 days')).toBeVisible();
-  await expect(card.getByText('Debian GNU/Linux 11 (bullseye)')).toHaveCSS('white-space', 'normal');
+  await expect(card.getByText('运行: 31 天')).toBeVisible();
+  // The system has a line of its own, with its whole name.
+  await expect(card.getByLabel('系统信息')).toHaveText('Debian GNU/Linux 11 (bullseye)');
   await expect(card.getByRole('img', { name: 'web-1 status: connected' })).toHaveCSS('background-color', 'rgb(30, 130, 76)');
   for (const metric of ['CPU', 'RAM', 'Disk']) await expect(card.getByText(metric, { exact: true })).toHaveCount(0);
 
@@ -221,7 +305,7 @@ test('shows open connection details above the terminal', async ({ page }) => {
   const connection = connections.getByRole('button', { name: 'web-1 · terminal', exact: true });
   await expect(connection).toBeVisible();
   await expect(connections.getByText('deploy@web-1.example.com:22', { exact: true })).toHaveCount(0);
-  await expect(connection).toHaveText('web-1.example.com');
+  await expect(connection).toHaveText('web-1');
   await connection.hover();
   const tooltip = page.getByRole('tooltip');
   await expect(tooltip).toBeVisible();
@@ -713,6 +797,64 @@ test('renders the first binary output sent as soon as the WebSocket opens', asyn
   await expect(rows.nth(1)).toHaveText('myssh-ready>');
 });
 
+// Output highlighting (2026-12-11): plain log lines are coloured locally, on by default,
+// and the Settings switch turns it off. xterm's DOM renderer marks palette colours
+// as `xterm-fg-N` classes (4 = blue, 1 = red), which is what these read.
+const LOG_LINES =
+  '2026-12-11 17:00:00,261 INFO [Thread-17-/] o.s.m.s.h.BaseJobHandler [BaseJobHandler.java:81]\r\n' +
+  '2026-12-11 17:00:02,507 ERROR probe failed\r\n';
+
+test('plain log lines are highlighted, with the text left as sent', async ({ page }) => {
+  await boot(page, { initialOutput: LOG_LINES });
+  await page.getByRole('button', { name: '快速连接 web-1' }).click();
+  const rows = page.locator('.xterm-rows > div');
+  await expect(rows.nth(0)).toHaveText(
+    '2026-12-11 17:00:00,261 INFO [Thread-17-/] o.s.m.s.h.BaseJobHandler [BaseJobHandler.java:81]'
+  );
+  await expect(rows.nth(0).locator('span.xterm-fg-4', { hasText: 'INFO' })).toHaveCount(1);
+  // Bold red: xterm may draw bold palette colours bright (fg-9), so either counts.
+  await expect(rows.nth(1).locator('span[class*="xterm-fg-"]', { hasText: 'ERROR' })).toHaveClass(
+    /xterm-fg-(1|9)\b/
+  );
+  // The prompt line (no newline yet) is drawn as sent.
+  await expect(rows.nth(2)).toHaveText('myssh-ready>');
+  await expect(rows.nth(2).locator('span[class*="xterm-fg-"]')).toHaveCount(0);
+});
+
+test('with highlighting off in Settings, log lines stay plain', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('myssh-output-highlight', 'false'));
+  await boot(page, { initialOutput: LOG_LINES });
+  await page.getByRole('button', { name: '快速连接 web-1' }).click();
+  const rows = page.locator('.xterm-rows > div');
+  await expect(rows.nth(0)).toContainText('INFO');
+  await expect(rows.nth(0).locator('span[class*="xterm-fg-"]')).toHaveCount(0);
+  await expect(rows.nth(1).locator('span[class*="xterm-fg-"]')).toHaveCount(0);
+});
+
+// My own highlight rules (2026-12-11, 第二期): seeded as Settings stores them. xterm
+// marks palette colours as `xterm-fg-N` (3 = yellow, 1 = red, 9 = bright red).
+test('my own highlight rules colour the output, and a switched-off group stays plain', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      'myssh-highlight-rules',
+      JSON.stringify([
+        { id: 'a', name: '拨测', pattern: '拨测任务', color: 'yellow', bold: false, underline: false, ignoreCase: false, wholeLine: false, enabled: true },
+        { id: 'b', name: 'OOM', pattern: 'OutOfMemory', color: 'red', bold: false, underline: false, ignoreCase: false, wholeLine: true, enabled: true }
+      ])
+    );
+    localStorage.setItem('myssh-highlight-builtins', JSON.stringify({ level: false }));
+  });
+  await boot(page, {
+    initialOutput: 'job 拨测任务 started\r\njava.lang.OutOfMemoryError: heap\r\nINFO plain level\r\n'
+  });
+  await page.getByRole('button', { name: '快速连接 web-1' }).click();
+  const rows = page.locator('.xterm-rows > div');
+  await expect(rows.nth(0).locator('span.xterm-fg-3', { hasText: '拨测任务' })).toHaveCount(1);
+  await expect(rows.nth(1).locator('span[class*="xterm-fg-"]').first()).toHaveClass(/xterm-fg-(1|9)\b/);
+  await expect(rows.nth(1).locator('span[class*="xterm-fg-"]').first()).toContainText('java.lang.OutOfMemoryError');
+  await expect(rows.nth(2).locator('span[class*="xterm-fg-"]')).toHaveCount(0);
+});
+
 // What the backend writes under a session's last output when it ends.
 const END_LINE =
   '\r\n\x1b[2m[Connection closed. Press Enter to close this tab.]\x1b[0m\x1b[?25l\x1b[?9;1000;1002;1003l';
@@ -816,7 +958,7 @@ async function bootWithClipboard(page: Page): Promise<void> {
   await boot(page);
   await page.getByRole('button', { name: '快速连接 web-1' }).click();
   await expect(page.locator('.xterm-rows')).toContainText('myssh-ready');
-  await expect(page.getByRole('dialog', { name: 'SSH connection progress' })).toBeHidden();
+  await expect(page.getByRole('dialog', { name: /^(SSH connection progress|SSH 连接进度)$/ })).toBeHidden();
 }
 
 const copied = (page: Page) =>
@@ -910,4 +1052,309 @@ test.describe('on macOS', () => {
     await page.keyboard.press('Control+Shift+C');
     expect(await copied(page)).toEqual([]);
   });
+});
+
+test('terminal tab context menu copies the saved password after confirmation', async ({ page }) => {
+  await bootWithClipboard(page);
+
+  await terminalTab(page).click({ button: 'right' });
+  const menu = page.getByRole('menu', { name: '标签操作' });
+  await expect(menu.getByRole('menuitem', { name: '复制密码', exact: true })).toBeVisible();
+  await menu.getByRole('menuitem', { name: '复制密码', exact: true }).click();
+
+  const confirm = page.getByRole('dialog', { name: '确认复制密码' });
+  await expect(confirm).toBeVisible();
+  await expect(confirm).toContainText('web-1');
+  await confirm.getByRole('button', { name: '取消', exact: true }).click();
+  await expect(confirm).toHaveCount(0);
+  expect(await copied(page)).toEqual([]);
+
+  await terminalTab(page).click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '复制密码', exact: true }).click();
+  await page.getByRole('dialog', { name: '确认复制密码' }).getByRole('button', { name: '复制密码', exact: true }).click();
+
+  await expect.poll(() => copied(page)).toEqual(['s3cr3t-web-1']);
+});
+
+test('docked SFTP side panel context menu and modals remain interactive', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('myssh-language', 'zh-CN'));
+  await boot(page, {
+    remoteEntries: [
+      { name: 'Dockerfile', path: '/Dockerfile', isDir: false, size: 128, modified: null }
+    ]
+  });
+
+  await page.getByRole('button', { name: '快速连接 web-1' }).click();
+  await expect(page.locator('.xterm-rows')).toContainText('myssh-ready');
+  await expect(page.getByRole('dialog', { name: /^(SSH connection progress|SSH 连接进度)$/ })).toBeHidden();
+
+  const fileRow = page.getByRole('region', { name: '远程文件列表' }).getByTitle('Dockerfile', { exact: true });
+  await expect(fileRow).toBeVisible();
+
+  // Online preview via context menu + close button on the preview modal.
+  await fileRow.click({ button: 'right' });
+  const menu = page.getByRole('menu', { name: 'File actions' });
+  await expect(menu).toBeVisible();
+  await menu.getByRole('menuitem', { name: '在线预览', exact: true }).click();
+  const previewModal = page.getByRole('dialog', { name: '文件预览' });
+  await expect(previewModal).toContainText('FROM alpine:3.20');
+  await previewModal.getByRole('button', { name: '关闭', exact: true }).click();
+  await expect(previewModal).toHaveCount(0);
+
+  // New folder via context menu + modal submit.
+  await fileRow.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '新建文件夹', exact: true }).click();
+  const mkdirModal = page.getByRole('dialog', { name: '新建文件夹' });
+  await mkdirModal.getByLabel('文件夹名称').fill('deploy');
+  await mkdirModal.getByRole('button', { name: '创建', exact: true }).click();
+  await expect(mkdirModal).toHaveCount(0);
+
+  // Rename via context menu + modal submit.
+  await fileRow.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
+  const renameModal = page.getByRole('dialog', { name: '重命名' });
+  await renameModal.getByLabel('新名称').fill('Dockerfile.prod');
+  await renameModal.getByRole('button', { name: '重命名', exact: true }).click();
+  await expect(renameModal).toHaveCount(0);
+
+  // Delete via context menu and confirm the pending operation.
+  await fileRow.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '删除', exact: true }).click();
+  await page.getByRole('dialog', { name: '确认删除远程文件' })
+    .getByRole('button', { name: '删除', exact: true }).click();
+
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as { __sftpOps?: unknown[] }).__sftpOps))
+    .toEqual([
+      { kind: 'mkdir', path: '/deploy' },
+      { kind: 'rename', from: '/Dockerfile', to: '/Dockerfile.prod' },
+      { kind: 'delete', path: '/Dockerfile' }
+    ]);
+});
+
+// 2026-12-11: terminal panes carry a header instead of the floating pane toolbar. A
+// lone pane's header has no buttons (new connection, 快捷指令 and split live in the
+// session bar); a split pane's header has only 「关闭此窗格」.
+test('pane headers keep only the close button, and only inside a split', async ({ page }) => {
+  await boot(page);
+  await page.getByRole('button', { name: '快速连接 web-1' }).click();
+  await expect(page.locator('.xterm-rows')).toContainText('myssh-ready');
+  await expect(page.getByRole('dialog', { name: /^(SSH connection progress|SSH 连接进度)$/ })).toBeHidden();
+
+  const single = page.getByRole('group', { name: '窗格 web-1', exact: true });
+  for (const name of ['新建连接', '向右分屏', '上下分屏', '关闭此窗格']) {
+    await expect(single.getByRole('button', { name, exact: true })).toHaveCount(0);
+  }
+  await expect(single.getByRole('button', { name: /快捷指令|Quick commands/ })).toHaveCount(0);
+  await expect(page.getByRole('toolbar', { name: '面板操作' })).toHaveCount(0);
+
+  // The session bar's action zone has them, 快捷指令 included.
+  const sessionBar = page.getByRole('region', { name: '会话栏' });
+  await expect(sessionBar.getByRole('button', { name: '新建连接', exact: true })).toBeVisible();
+  const quick = sessionBar.getByRole('button', { name: /快捷指令|Quick commands/ });
+  await expect(quick).toBeVisible();
+  await quick.click();
+  await expect(quick).toHaveAttribute('aria-expanded', 'true');
+  // The menu reads the built-in templates too, and fills the focused terminal: the
+  // command lands at the prompt with no Enter, and nothing asks for hosts (2026-12-11).
+  const menu = page.getByRole('dialog', { name: /快捷指令|Quick commands/ });
+  const disk = menu.getByRole('button', { name: /^(磁盘占用|Disk usage)$/ });
+  await expect(menu).toContainText(/web-1/);
+  await expect(disk).toBeVisible();
+  await menu.getByRole('searchbox').fill('nomatch-xyz');
+  await expect(disk).toHaveCount(0);
+  await menu.getByRole('searchbox').fill('df');
+  const before = writes(page).length;
+  await disk.click();
+  await expect(menu).toHaveCount(0);
+  await expect(page.getByRole('dialog', { name: /运行|Run/ })).toHaveCount(0);
+  await expect.poll(() => String.fromCharCode(...writes(page).slice(before).flat())).toBe('df -h');
+  expect(writes(page).slice(before).flat()).not.toContain(13);
+
+  await sessionBar.getByRole('button', { name: '向右分屏', exact: true }).click();
+  await page.getByRole('button', { name: /db-1/ }).first().click();
+  for (const name of ['窗格 web-1', '窗格 db-1']) {
+    const header = page.getByRole('group', { name, exact: true });
+    await expect(header.getByRole('button', { name: '关闭此窗格', exact: true })).toBeVisible();
+    await expect(header.getByRole('button', { name: '向右分屏', exact: true })).toHaveCount(0);
+    await expect(header.getByRole('button', { name: '上下分屏', exact: true })).toHaveCount(0);
+  }
+
+  // Closing one pane returns to a lone pane with no close button.
+  await page
+    .getByRole('group', { name: '窗格 db-1', exact: true })
+    .getByRole('button', { name: '关闭此窗格', exact: true })
+    .click();
+  await expect(page.getByRole('group', { name: '窗格 db-1', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '关闭此窗格', exact: true })).toHaveCount(0);
+});
+
+test('the pane header copies the real address', async ({ page }) => {
+  await bootWithClipboard(page);
+  await page
+    .getByRole('group', { name: '窗格 web-1', exact: true })
+    .getByRole('button', { name: '复制 web-1 的地址' })
+    .click();
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as { __copied: string[] }).__copied))
+    .toContain('deploy@web-1.example.com:22');
+});
+
+test('active tab and sidebar entry are light blue, not the black accent block', async ({ page }) => {
+  await boot(page);
+  await page.getByRole('button', { name: '快速连接 web-1' }).click();
+  const tab = page.getByRole('region', { name: '会话栏' }).getByRole('group', { name: 'web-1 · terminal' });
+  await expect(tab).toHaveAttribute('data-active', 'true');
+  await expect(tab).not.toHaveClass(/bg-accent/);
+  await expect(tab).toHaveClass(/bg-surface/);
+  const entry = page.getByRole('button', { name: 'Terminal', exact: true });
+  await expect(entry).toHaveClass(/bg-primary-soft/);
+  await expect(entry).not.toHaveClass(/bg-accent/);
+});
+
+test('a split shows which pane has the keyboard, and the pane chord moves it without reaching the shell', async ({
+  page
+}) => {
+  await boot(page);
+  await page.getByRole('button', { name: '快速连接 web-1' }).click();
+  await expect(page.locator('.xterm-rows')).toContainText('myssh-ready');
+  await expect(page.getByRole('dialog', { name: /^(SSH connection progress|SSH 连接进度)$/ })).toBeHidden();
+
+  // A lone pane: a one-line header and no focus frame; the status bar names it.
+  await expect(page.getByRole('group', { name: '窗格 web-1', exact: true })).toBeVisible();
+  await expect(page.locator('[data-pane-focused]')).toHaveCount(0);
+  const status = page.getByRole('contentinfo');
+  await expect(status).toContainText('已连接 · web-1');
+  await expect(status).not.toContainText('窗格 1/');
+
+  const sessionBar = page.getByRole('region', { name: '会话栏' });
+  await sessionBar.getByRole('button', { name: '向右分屏', exact: true }).click();
+  await page.getByRole('button', { name: /db-1/ }).first().click();
+  const splitTab = sessionBar.getByRole('button', { name: 'web-1 · terminal', exact: true });
+  await expect(splitTab.getByText('分屏 2', { exact: true })).toBeVisible();
+
+  // The new pane takes the focus: blue frame, light-blue header, and the status bar follows.
+  const focused = page.locator('[data-pane-focused="true"]');
+  await expect(focused).toHaveCount(1);
+  await expect(focused.getByRole('group', { name: '窗格 db-1' })).toBeVisible();
+  await expect(status).toContainText('db-1');
+  await expect(status).toContainText('窗格 2/2');
+
+  // Clicking the other pane moves the frame and the status bar with it.
+  await page.getByRole('group', { name: '窗格 web-1', exact: true }).click();
+  await expect(focused.getByRole('group', { name: '窗格 web-1' })).toBeVisible();
+  await expect(status).toContainText('窗格 1/2');
+
+  // The pane chord walks to the next pane and sends nothing to either shell.
+  const mac = await page.evaluate(() => /Mac/.test(navigator.userAgent));
+  const before = writes(page).length;
+  await page.keyboard.press(mac ? 'Meta+BracketRight' : 'Control+Alt+ArrowRight');
+  await expect(focused.getByRole('group', { name: '窗格 db-1' })).toBeVisible();
+  await expect(status).toContainText('窗格 2/2');
+  await page.keyboard.press(mac ? 'Meta+BracketLeft' : 'Control+Alt+ArrowLeft');
+  await expect(focused.getByRole('group', { name: '窗格 web-1' })).toBeVisible();
+  expect(writes(page).slice(before)).toEqual([]);
+});
+
+test('a second session to the same host is numbered, and the sidebar counts connected terminals', async ({ page }) => {
+  await boot(page);
+  await page.getByRole('button', { name: '快速连接 web-1' }).click();
+  await expect(page.getByRole('dialog', { name: /^(SSH connection progress|SSH 连接进度)$/ })).toBeHidden();
+  const badge = page.getByTestId('terminal-count');
+  await expect(badge).toHaveText('1');
+
+  await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
+  await page.getByRole('button', { name: '快速连接 web-1' }).click();
+  const sessionBar = page.getByRole('region', { name: '会话栏' });
+  await expect(sessionBar.getByRole('group', { name: 'web-1 #2 · terminal' })).toBeVisible();
+  await expect(sessionBar.getByRole('group', { name: 'web-1 · terminal' })).toBeVisible();
+  await expect(page.getByRole('group', { name: '窗格 web-1 #2' })).toBeVisible();
+  await expect(page.getByRole('dialog', { name: /^(SSH connection progress|SSH 连接进度)$/ })).toBeHidden();
+  await expect(badge).toHaveText('2');
+
+  // Closing #1 leaves #2 as it is.
+  await sessionBar.getByRole('button', { name: 'Close web-1 · terminal', exact: true }).click();
+  await expect(sessionBar.getByRole('group', { name: 'web-1 #2 · terminal' })).toBeVisible();
+  await expect(badge).toHaveText('1');
+});
+
+test('docked SFTP panel orders context menu actions and edits files online with syntax highlighting', async ({
+  page
+}) => {
+  await page.addInitScript(() => localStorage.setItem('myssh-language', 'zh-CN'));
+  await boot(page, {
+    remoteEntries: [
+      { name: 'application-dev.yml', path: '/application-dev.yml', isDir: false, size: 2300, modified: null },
+      { name: 'agent-server_ga25.tar', path: '/agent-server_ga25.tar', isDir: false, size: 8192, modified: null }
+    ]
+  });
+
+  await page.getByRole('button', { name: '快速连接 web-1' }).click();
+  await expect(page.locator('.xterm-rows')).toContainText('myssh-ready');
+  await expect(page.getByRole('dialog', { name: /^(SSH connection progress|SSH 连接进度)$/ })).toBeHidden();
+
+  const remoteList = page.getByRole('region', { name: '远程文件列表' });
+
+  // Binary archives omit "在线编辑" while preserving the reordered menu.
+  await remoteList.getByTitle('agent-server_ga25.tar', { exact: true }).click({ button: 'right' });
+  const binaryMenu = page.getByRole('menu', { name: 'File actions' });
+  await expect(binaryMenu.getByRole('menuitem')).toHaveText([
+    '在线预览',
+    '下载',
+    '重命名',
+    '新建文件夹',
+    '删除'
+  ]);
+
+  // Editable YAML file shows "在线编辑" right under "在线预览" in the reordered menu.
+  await remoteList.getByTitle('application-dev.yml', { exact: true }).click({ button: 'right' });
+  const yamlMenu = page.getByRole('menu', { name: 'File actions' });
+  await expect(yamlMenu.getByRole('menuitem')).toHaveText([
+    '在线预览',
+    '在线编辑',
+    '下载',
+    '重命名',
+    '新建文件夹',
+    '删除'
+  ]);
+
+  // Open online editor, verify YAML badge & syntax-highlighted tokens, edit and save.
+  await yamlMenu.getByRole('menuitem', { name: '在线编辑', exact: true }).click();
+  const editorModal = page.getByRole('dialog', { name: '在线编辑' });
+  await expect(editorModal).toBeVisible();
+  await expect(editorModal).toContainText('/application-dev.yml');
+  await expect(editorModal).toContainText('YAML');
+  await expect(editorModal.locator('.tok-key').first()).toContainText('server');
+
+  // The docked SFTP resize divider must sit underneath the modal, never painting across it.
+  const hitDividerOverModal = await page.evaluate(() => {
+    const divider = document.querySelector<HTMLElement>('[data-sftp-divider]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-label="在线编辑"]');
+    if (!divider || !dialog) return null;
+    const dRect = divider.getBoundingClientRect();
+    const mRect = dialog.getBoundingClientRect();
+    const x = dRect.left + dRect.width / 2;
+    const y = mRect.top + mRect.height / 2;
+    const topEl = document.elementFromPoint(x, y);
+    return {
+      withinDialog: Boolean(topEl && dialog.contains(topEl)),
+      hitDivider: Boolean(topEl && divider.contains(topEl))
+    };
+  });
+  expect(hitDividerOverModal).toEqual({ withinDialog: true, hitDivider: false });
+
+  const textarea = editorModal.getByRole('textbox', { name: '在线编辑' });
+  await expect(textarea).toHaveValue('server:\n  port: 8080\n');
+  const saveBtn = editorModal.getByRole('button', { name: '保存', exact: true });
+  await expect(saveBtn).toBeDisabled();
+
+  await textarea.fill('server:\n  port: 9090\n');
+  await expect(editorModal).toContainText('未保存');
+  await expect(saveBtn).toBeEnabled();
+  await saveBtn.click();
+  await expect(editorModal).toHaveCount(0);
+
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as { __sftpWrites?: unknown[] }).__sftpWrites))
+    .toEqual([{ path: '/application-dev.yml', content: 'server:\n  port: 9090\n' }]);
 });

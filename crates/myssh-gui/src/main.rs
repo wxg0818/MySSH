@@ -20,14 +20,18 @@ mod tray;
 use commands::auth::{answer_password, unlock_identity};
 use commands::hosts::{
     clone_host, delete_host, delete_host_group, host_password, list_host_groups, list_hosts,
-    refresh_metrics, reload_hosts, save_host, save_host_group, test_host_connection,
+    refresh_metrics, reload_hosts, save_host, save_host_group, set_host_meta, test_host_connection,
 };
 use commands::keysetup::start_key_setup;
 use commands::sftp::{
-    list_local_dir, list_local_roots, preview_local_file, sftp_cancel, sftp_close, sftp_delete,
-    sftp_download, sftp_list, sftp_mkdir, sftp_open, sftp_preview, sftp_rename, sftp_upload,
+    list_local_dir, list_local_roots, preview_local_file, read_local_file, sftp_cancel, sftp_close,
+    sftp_delete, sftp_download, sftp_list, sftp_mkdir, sftp_open, sftp_preview, sftp_read_file,
+    sftp_rename, sftp_upload, sftp_write_file, write_local_file,
 };
-use commands::snippets::{delete_snippet, execute_snippet, list_snippets, save_snippet};
+use commands::snippets::{
+    delete_snippet, execute_snippet, list_snippet_templates, list_snippets,
+    render_snippet_template, save_snippet,
+};
 use commands::terminal::{
     terminal_close, terminal_open, terminal_paste, terminal_resize, terminal_write,
 };
@@ -109,9 +113,12 @@ fn specta_builder() -> Builder<tauri::Wry> {
             host_password,
             list_host_groups,
             save_host_group,
+            set_host_meta,
             delete_host_group,
             test_host_connection,
             list_snippets,
+            list_snippet_templates,
+            render_snippet_template,
             save_snippet,
             delete_snippet,
             execute_snippet,
@@ -128,11 +135,15 @@ fn specta_builder() -> Builder<tauri::Wry> {
             sftp_rename,
             sftp_delete,
             sftp_preview,
+            sftp_read_file,
+            sftp_write_file,
             sftp_cancel,
             sftp_close,
             list_local_dir,
             list_local_roots,
             preview_local_file,
+            read_local_file,
+            write_local_file,
             start_key_setup,
             tunnel_start,
             tunnel_stop,
@@ -148,6 +159,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
         .events(collect_events![
             events::HostsLoaded,
             events::HostStatusChanged,
+            events::HostLatencyUpdated,
             events::MetricsUpdated,
             events::ServicesDetected,
             events::ServicesFailed,
@@ -180,9 +192,22 @@ fn export_bindings(path: impl AsRef<std::path::Path>) {
     // their values stay well within JS's safe-integer range.
     let ts = specta_typescript::Typescript::default()
         .bigint(specta_typescript::BigIntExportBehavior::Number);
+    let path = path.as_ref();
     specta_builder()
         .export(ts, path)
         .expect("failed to export TypeScript bindings");
+    // The exporter leaves trailing spaces before some field documentation comments.
+    let generated = std::fs::read_to_string(path).expect("failed to read TypeScript bindings");
+    let mut clean = String::with_capacity(generated.len());
+    for line in generated.split_inclusive('\n') {
+        if let Some(line) = line.strip_suffix('\n') {
+            clean.push_str(line.trim_end());
+            clean.push('\n');
+        } else {
+            clean.push_str(line.trim_end());
+        }
+    }
+    std::fs::write(path, clean).expect("failed to write TypeScript bindings");
 }
 
 /// Whether a blank launch should be retried once with WebKit's software renderer.

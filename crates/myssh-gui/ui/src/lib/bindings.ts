@@ -113,6 +113,20 @@ async saveHostGroup(group: HostGroupDto) : Promise<Result<HostGroupDto[], Comman
 }
 },
 /**
+ * Set one host's dashboard group and tags, from the card's "+" (2026-12-11). Only
+ * those two fields change, so no secret has to travel back through the frontend
+ * the way a full `save_host` would need. An SSH-config import is adopted into
+ * `hosts.toml` as an edit would adopt it. The frontend reloads afterwards.
+ */
+async setHostMeta(name: string, groupId: string | null, tags: string[]) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_host_meta", { name, groupId, tags }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Remove a group and clear its memberships without deleting any hosts.
  */
 async deleteHostGroup(id: string) : Promise<Result<HostGroupDto[], CommandError>> {
@@ -142,6 +156,31 @@ async testHostConnection(input: HostInputDto) : Promise<Result<null, CommandErro
 async listSnippets() : Promise<Result<SnippetDto[], CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("list_snippets") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The built-in snippet templates, read-only in every build: to change them, edit
+ * `crates/myssh-core/assets/snippet_templates.toml` and rebuild.
+ */
+async listSnippetTemplates() : Promise<Result<SnippetTemplateDto[], CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_snippet_templates") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * A template's command for a terminal tab to run (a log follow): values quoted
+ * as for a one-shot run, but not wrapped in `sh -c`, so the prompt shows the
+ * command the user would have typed. Single quotes read the same in csh.
+ */
+async renderSnippetTemplate(key: string, params: Partial<{ [key in string]: string }>) : Promise<Result<string, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("render_snippet_template", { key, params }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -343,6 +382,28 @@ async sftpPreview(sessionId: number, path: string) : Promise<Result<null, Comman
 }
 },
 /**
+ * Read a full remote UTF-8 text file (up to 1 MiB) for inline editing.
+ */
+async sftpReadFile(sessionId: number, path: string) : Promise<Result<string, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("sftp_read_file", { sessionId, path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Overwrite a remote UTF-8 text file from inline editing (up to 1 MiB).
+ */
+async sftpWriteFile(sessionId: number, path: string, content: string) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("sftp_write_file", { sessionId, path, content }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Cancel the transfer this session is running (tech-gui.md §4.2). It stops at its
  * next step, and its `sftp-op-done` says it was cancelled.
  */
@@ -391,6 +452,28 @@ async listLocalRoots() : Promise<string[]> {
 async previewLocalFile(path: string) : Promise<Result<string, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("preview_local_file", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Read a full local UTF-8 text file (up to 1 MiB) for inline editing.
+ */
+async readLocalFile(path: string) : Promise<Result<string, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("read_local_file", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Overwrite a local UTF-8 text file from inline editing (up to 1 MiB).
+ */
+async writeLocalFile(path: string, content: string) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("write_local_file", { path, content }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -542,6 +625,7 @@ async saveUpdateConfig(config: UpdateConfigDto) : Promise<Result<null, CommandEr
 export const events = __makeEvents__<{
 error: Error,
 filePreview: FilePreview,
+hostLatencyUpdated: HostLatencyUpdated,
 hostStatusChanged: HostStatusChanged,
 hostsLoaded: HostsLoaded,
 keyPassphraseRequired: KeyPassphraseRequired,
@@ -566,6 +650,7 @@ updateAvailable: UpdateAvailable
 }>({
 error: "error",
 filePreview: "file-preview",
+hostLatencyUpdated: "host-latency-updated",
 hostStatusChanged: "host-status-changed",
 hostsLoaded: "hosts-loaded",
 keyPassphraseRequired: "key-passphrase-required",
@@ -635,6 +720,11 @@ export type HostGroupDto = { id: string; name: string; icon: string; color: stri
  * derives `Deserialize` (not `Serialize`).
  */
 export type HostInputDto = { name: string; hostname: string; user: string; port: number; identityFile?: string | null; password?: string | null; proxyJump?: string | null; tags: string[]; groupId?: string | null; notes?: string | null; monitoring?: MonitorModeDto | null; monitorPort?: number | null; localForwards: LocalForwardDto[]; tunnelAutostart: boolean; forwardAgent: boolean }
+/**
+ * A host's round-trip latency, sent every poll cycle (tech-gui.md §4.3).
+ * `latencyMs: null` means the last probe got no answer.
+ */
+export type HostLatencyUpdated = { hostName: string; latencyMs: number | null }
 /**
  * Host origin, mirrors `myssh_core::ssh::client::HostSource`.
  */
@@ -763,7 +853,15 @@ export type SftpOpDone = { sessionId: number; ok: boolean; error?: string | null
  * so it derives `Deserialize` too. Optional fields are omitted when absent, matching
  * the sparse `snippets.toml` the TUI writes.
  */
-export type SnippetDto = { name: string; command: string; scope: SnippetScopeDto; host?: string | null; tags?: string[] | null; params?: string[] | null }
+export type SnippetDto = { name: string; command: string; scope: SnippetScopeDto; host?: string | null;
+/**
+ * More hosts, for a snippet that targets several (see `Snippet::set_targets`).
+ */
+hosts?: string[] | null;
+/**
+ * Host tags resolved at run time.
+ */
+hostTags?: string[] | null; tags?: string[] | null; params?: string[] | null }
 /**
  * Result of running a snippet on one host (tech-gui.md §4.3). Emitted directly by
  * `execute_snippet` per host (one-shot `SshSession::run_command`), not via the
@@ -777,6 +875,23 @@ export type SnippetResult = { hostName: string; snippetName: string; ok: boolean
  * names are lowercase (`global`, `host`).
  */
 export type SnippetScopeDto = "global" | "host"
+/**
+ * A built-in snippet template. `key` is what `execute_snippet` takes.
+ */
+export type SnippetTemplateDto = { key: string; category: TemplateCategoryDto; name: string; nameEn: string; description: string; descriptionEn: string; command: string; params: TemplateParamDto[]; mutating: boolean; runMode: TemplateRunModeDto }
+/**
+ * Category of a built-in snippet template, mirrors
+ * `myssh_core::config::snippet_templates::TemplateCategory`.
+ */
+export type TemplateCategoryDto = "system" | "service" | "logs" | "network" | "container"
+/**
+ * One parameter of a built-in snippet template, with its label and default.
+ */
+export type TemplateParamDto = { name: string; label: string; labelEn: string; default: string | null }
+/**
+ * How a built-in template runs: one-shot, or typed into a new terminal tab.
+ */
+export type TemplateRunModeDto = "exec" | "terminal"
 /**
  * A terminal connection advanced through its user-visible phases.
  */

@@ -7,8 +7,10 @@ import {
   isGroupHotkey,
   isPaletteChord,
   isRefreshHotkey,
-  isStreamerChord
+  isStreamerChord,
+  paneCycleStep
 } from './ui';
+import { isMac } from '$lib/platform';
 import { dialogs } from './dialogs';
 import { palette } from './palette';
 
@@ -268,5 +270,24 @@ describe('dashboard hotkeys under a modal', () => {
       palette.close();
     }
     expect(isGroupHotkey(new KeyboardEvent('keydown', { key: 'g' }))).toBe(true);
+  });
+});
+
+// The split pane-cycle chord (2026-12-11): ⌘[ / ⌘] on macOS, Ctrl+Alt+←/→ elsewhere —
+// never Ctrl+[, which a terminal reads as Esc.
+describe('paneCycleStep', () => {
+  const key = (init: KeyboardEventInit) => new KeyboardEvent('keydown', init);
+  it('maps the platform chord to -1 / 1 and anything else to 0', () => {
+    if (isMac) {
+      expect(paneCycleStep(key({ key: '[', code: 'BracketLeft', metaKey: true }))).toBe(-1);
+      expect(paneCycleStep(key({ key: ']', code: 'BracketRight', metaKey: true }))).toBe(1);
+      expect(paneCycleStep(key({ key: ']', metaKey: true, shiftKey: true }))).toBe(0);
+    } else {
+      expect(paneCycleStep(key({ key: 'ArrowLeft', ctrlKey: true, altKey: true }))).toBe(-1);
+      expect(paneCycleStep(key({ key: 'ArrowRight', ctrlKey: true, altKey: true }))).toBe(1);
+      expect(paneCycleStep(key({ key: 'ArrowRight', ctrlKey: true }))).toBe(0);
+    }
+    expect(paneCycleStep(key({ key: '[', code: 'BracketLeft', ctrlKey: true }))).toBe(0);
+    expect(paneCycleStep(key({ key: 'ArrowLeft' }))).toBe(0);
   });
 });

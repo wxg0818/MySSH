@@ -26,14 +26,48 @@ import { workspaceSize } from './ui';
 // step (tech-gui.md §2). A spawn appends a session and makes it active (both spawn
 // paths do this); closing the active session falls back to the Dashboard so Content
 // is never left pointing at a closed tab.
-export function spawnSession(kind: SessionKind, hostName: string): Session {
-  const session = sessions.spawn(kind, hostName);
+export function spawnSession(kind: SessionKind, hostName: string, ordinal?: number): Session {
+  const session = sessions.spawn(kind, hostName, ordinal);
   if (kind === 'terminal') {
     const sftp = sessions.spawn('sftp', hostName);
     sessions.link(session.id, sftp.id);
   }
   activeEntity.activateSession(session.id);
   return session;
+}
+
+/** `index` moved by `step` within `length` items, wrapping at both ends. */
+export function cycleIndex(index: number, length: number, step: number): number {
+  if (length <= 0) return 0;
+  return (((index + step) % length) + length) % length;
+}
+
+/** The split group holding the active pane, when it has more than one pane. */
+function activeSplitGroup() {
+  const active = get(activeEntity);
+  if (active.kind !== 'session') return undefined;
+  const found = findGroupContainingSession(get(paneLayouts), active.id);
+  const layout = found ? paneLayouts.layoutFor(found.groupId) : undefined;
+  if (!found || !layout) return undefined;
+  const leaves = listLeaves(layout.root);
+  return leaves.length > 1 ? { groupId: found.groupId, layout, leaves } : undefined;
+}
+
+/** Whether the pane-cycle chord has somewhere to go: the active tab is split. */
+export function canCyclePanes(): boolean {
+  return activeSplitGroup() != null;
+}
+
+/** Focuses the previous (-1) or next (1) pane of the active split, wrapping around
+ *  (2026-12-11, ⌘[ / ⌘]). Returns false, doing nothing, outside a split. */
+export function focusAdjacentPane(step: -1 | 1): boolean {
+  const group = activeSplitGroup();
+  if (!group) return false;
+  const current = Math.max(0, group.leaves.findIndex((leaf) => leaf.id === group.layout.focusedLeafId));
+  const next = group.leaves[cycleIndex(current, group.leaves.length, step)];
+  paneLayouts.setFocus(group.groupId, next.id);
+  activeEntity.activateSession(next.sessionId);
+  return true;
 }
 
 /** Splits `originId`'s pane in `direction` — either opening a fresh connection to
@@ -152,13 +186,15 @@ export function canSplit(originId: number, direction: SplitDirection): boolean {
  *  group, which a single pane's own reconnect must never do. A plain (never
  *  split) session reconnects exactly as before. */
 export function reconnectSession(id: number, kind: SessionKind, hostName: string): Session {
+  // A reconnect is the same tab coming back, so it keeps its `#n` (2026-12-11).
+  const ordinal = get(sessions).find((s) => s.id === id)?.ordinal;
   const found = findGroupContainingSession(get(paneLayouts), id);
   if (!found) {
     closeSession(id);
-    return spawnSession(kind, hostName);
+    return spawnSession(kind, hostName, ordinal);
   }
   const { groupId, leafId } = found;
-  const fresh = sessions.spawn(kind, hostName);
+  const fresh = sessions.spawn(kind, hostName, ordinal);
   if (kind === 'terminal') {
     const sftp = sessions.spawn('sftp', hostName);
     sessions.link(fresh.id, sftp.id);

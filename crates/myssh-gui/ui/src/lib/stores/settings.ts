@@ -271,3 +271,129 @@ function createShowHiddenFiles() {
 }
 
 export const showHiddenFiles = createShowHiddenFiles();
+
+// Terminal output highlighting (2026-12-11, screens/terminalHighlight.ts): local
+// colours for plain log lines. Default ON — nothing stored reads as on — with the
+// same tauri-plugin-store + localStorage mirror as showHiddenFiles above.
+const HIGHLIGHT_LOCAL_KEY = 'myssh-output-highlight';
+const HIGHLIGHT_STORE_KEY = 'outputHighlight';
+
+function mirroredOutputHighlight(): boolean {
+  try {
+    return readLocalPreference(HIGHLIGHT_LOCAL_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+function createOutputHighlight() {
+  const initial = mirroredOutputHighlight();
+  const { subscribe, set: setStore } = writable<boolean>(initial);
+  let current = initial;
+  let interacted = false;
+
+  function apply(on: boolean, user: boolean): void {
+    current = on;
+    setStore(on);
+    try {
+      localStorage.setItem(HIGHLIGHT_LOCAL_KEY, String(on));
+    } catch {
+      // localStorage unavailable (hardened webview): the store copy is canonical.
+    }
+    if (user) {
+      interacted = true;
+      void (async () => {
+        try {
+          const { load } = await import('@tauri-apps/plugin-store');
+          const store = await load(STORE_FILE);
+          await store.set(HIGHLIGHT_STORE_KEY, on);
+          await store.save();
+        } catch {
+          // Not under Tauri (tests, vite preview): the localStorage mirror suffices.
+        }
+      })();
+    }
+  }
+
+  return {
+    subscribe,
+    set: (on: boolean) => apply(on, true),
+    toggle: () => apply(!current, true),
+    /** Reconcile with the canonical tauri-plugin-store value once Tauri is reachable. */
+    async hydrate(): Promise<void> {
+      try {
+        const { load } = await import('@tauri-apps/plugin-store');
+        const store = await load(STORE_FILE);
+        const saved = await store.get<boolean>(HIGHLIGHT_STORE_KEY);
+        if (!interacted && typeof saved === 'boolean') apply(saved, false);
+      } catch {
+        // Store unreachable: keep the mirrored value.
+      }
+    }
+  };
+}
+
+export const outputHighlight = createOutputHighlight();
+
+// The 隐藏主机 feature (2026-12-11): the sidebar page, the dashboard's hide action
+// and its links. Default ON. Off only hides the feature's entry points; hosts already
+// hidden stay hidden (hiddenHosts.ts still filters them) until it is turned back on.
+const HIDDEN_ACCESS_LOCAL_KEY = 'myssh-hidden-access';
+const HIDDEN_ACCESS_STORE_KEY = 'hiddenAccess';
+
+function mirroredHiddenAccess(): boolean {
+  try {
+    return readLocalPreference(HIDDEN_ACCESS_LOCAL_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+function createHiddenAccess() {
+  const initial = mirroredHiddenAccess();
+  const { subscribe, set: setStore } = writable<boolean>(initial);
+  let current = initial;
+  let interacted = false;
+
+  function apply(on: boolean, user: boolean): void {
+    current = on;
+    setStore(on);
+    try {
+      localStorage.setItem(HIDDEN_ACCESS_LOCAL_KEY, String(on));
+    } catch {
+      // localStorage unavailable (hardened webview): the store copy is canonical.
+    }
+    if (user) {
+      interacted = true;
+      void (async () => {
+        try {
+          const { load } = await import('@tauri-apps/plugin-store');
+          const store = await load(STORE_FILE);
+          await store.set(HIDDEN_ACCESS_STORE_KEY, on);
+          await store.save();
+        } catch {
+          // Not under Tauri (tests, vite preview): the localStorage mirror suffices.
+        }
+      })();
+    }
+  }
+
+  return {
+    subscribe,
+    set: (on: boolean) => apply(on, true),
+    toggle: () => apply(!current, true),
+    /** Reconcile with the canonical tauri-plugin-store value once Tauri is reachable. */
+    async hydrate(): Promise<void> {
+      try {
+        const { load } = await import('@tauri-apps/plugin-store');
+        const store = await load(STORE_FILE);
+        const saved = await store.get<boolean>(HIDDEN_ACCESS_STORE_KEY);
+        if (!interacted && typeof saved === 'boolean') apply(saved, false);
+      } catch {
+        // Store unreachable: keep the mirrored value.
+      }
+    }
+  };
+}
+
+export const hiddenAccess = createHiddenAccess();

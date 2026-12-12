@@ -21,6 +21,7 @@
     canSplitRow = true,
     canSplitColumn = true,
     onRetry,
+    onCopyPassword,
     onCloseTab,
     onCloseRight,
     onCloseLeft,
@@ -43,6 +44,7 @@
     canSplitRow?: boolean;
     canSplitColumn?: boolean;
     onRetry: () => void;
+    onCopyPassword: () => void;
     onCloseTab: () => void;
     onCloseRight: () => void;
     onCloseLeft: () => void;
@@ -58,7 +60,7 @@
   // Clamp to the viewport the same way SftpView's file-action menu does, so a tab
   // near the window edge never opens off-screen.
   const MENU_WIDTH = 190;
-  const MENU_HEIGHT = 270;
+  const MENU_HEIGHT = 310;
   const left = $derived(Math.max(8, Math.min(x, window.innerWidth - MENU_WIDTH - 8)));
   const top = $derived(Math.max(8, Math.min(y, window.innerHeight - MENU_HEIGHT - 8)));
   // The split picker flyout opens to the menu's side; flip to the left of the menu
@@ -146,6 +148,10 @@
     <button type="button" role="menuitem" class={item} onclick={() => run(onRetry)}>
       <Icon name="refresh" size={14} />
       重新连接
+    </button>
+    <button type="button" role="menuitem" class={item} onclick={() => run(onCopyPassword)}>
+      <Icon name="key" size={14} />
+      复制密码
     </button>
     <div class="my-1.5 h-0 border-t border-default"></div>
     <button type="button" role="menuitem" class={item} onclick={() => run(onCloseTab)}>

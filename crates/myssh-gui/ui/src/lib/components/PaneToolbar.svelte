@@ -26,13 +26,24 @@
   import type { SplitDirection, SplitTarget } from '$lib/stores/paneLayout';
   import SplitTargetPicker from './SplitTargetPicker.svelte';
   import SnippetRunner from '$lib/screens/SnippetRunner.svelte';
+  import { snippetCopy } from '$lib/screens/snippetCopy';
 
   let {
     sessionId,
-    hostName
+    hostName,
+    showQuickActions = true,
+    embedded = false,
+    onClose
   }: {
     sessionId: number;
     hostName: string;
+    /** Split panes hide the global "+" / snippets actions and only keep split + close controls. */
+    showQuickActions?: boolean;
+    /** Rendered inside a pane header (PaneHeader.svelte, 2026-12-11): no floating
+     *  card of its own, the header already is one. */
+    embedded?: boolean;
+    /** Optional per-pane close callback rendered inline when inside a split group. */
+    onClose?: () => void;
   } = $props();
 
   type Popover = { kind: 'snippets' } | { kind: 'split'; direction: SplitDirection };
@@ -106,55 +117,59 @@
 <svelte:window onclick={() => (popover = null)} />
 
 <div
-  class="pointer-events-auto flex items-center gap-0.5 rounded-lg border border-default bg-surface/95 p-1 shadow-soft backdrop-blur"
+  class="pointer-events-auto flex shrink-0 items-center gap-0.5 {embedded
+    ? ''
+    : 'rounded-lg border border-default bg-surface/95 p-1 shadow-soft backdrop-blur'}"
   role="toolbar"
   tabindex="-1"
   aria-label="面板操作"
   onclick={(e) => e.stopPropagation()}
   onkeydown={(e) => e.stopPropagation()}
 >
-  <button type="button" class={btn} title="新建连接" aria-label="新建连接" onclick={() => void openNewConnection()}>
-    <Icon name="plus" size={14} />
-  </button>
-
-  <div class="relative">
-    <button
-      type="button"
-      class="{btn} {popover?.kind === 'snippets' ? btnActive : ''}"
-      title="快捷指令"
-      aria-label="快捷指令"
-      aria-haspopup="true"
-      aria-expanded={popover?.kind === 'snippets'}
-      onclick={() => togglePopover({ kind: 'snippets' })}
-    >
-      <Icon name="snippets" size={14} />
+  {#if showQuickActions}
+    <button type="button" class={btn} title="新建连接" aria-label="新建连接" onclick={() => void openNewConnection()}>
+      <Icon name="plus" size={14} />
     </button>
-    {#if popover?.kind === 'snippets'}
-      <div class="absolute right-0 top-full z-10 mt-1.5 w-56 rounded-xl border border-default bg-surface-raised p-1.5 shadow-soft">
-        {#if $snippets.length === 0}
-          <p class="px-2 py-2 text-xs text-faint">没有已保存的快捷指令</p>
-        {:else}
-          {#each $snippets as snippet (snippet.name)}
-            <button
-              type="button"
-              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-fg transition hover:bg-surface-inset"
-              onclick={() => {
-                popover = null;
-                runningSnippet = snippet;
-              }}
-            >
-              <Icon name="play" size={12} />
-              <span class="min-w-0 flex-1 truncate">{snippet.name}</span>
-            </button>
-          {/each}
-        {/if}
-      </div>
-    {/if}
-  </div>
 
-  <!-- `border-l` not `bg-default`: `default` isn't a `colors` key in
-       tailwind.config.ts (only a `borderColor` one), so `bg-default` is a no-op. -->
-  <div class="mx-0.5 h-4 w-0 border-l border-default"></div>
+    <div class="relative">
+      <button
+        type="button"
+        class="{btn} {popover?.kind === 'snippets' ? btnActive : ''}"
+        title={$snippetCopy.quickCommands}
+        aria-label={$snippetCopy.quickCommands}
+        aria-haspopup="true"
+        aria-expanded={popover?.kind === 'snippets'}
+        onclick={() => togglePopover({ kind: 'snippets' })}
+      >
+        <Icon name="snippets" size={14} />
+      </button>
+      {#if popover?.kind === 'snippets'}
+        <div class="absolute right-0 top-full z-10 mt-1.5 w-56 rounded-xl border border-default bg-surface-raised p-1.5 shadow-soft">
+          {#if $snippets.length === 0}
+            <p class="px-2 py-2 text-xs text-faint">{$snippetCopy.noSavedSnippets}</p>
+          {:else}
+            {#each $snippets as snippet (snippet.name)}
+              <button
+                type="button"
+                class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-fg transition hover:bg-surface-inset"
+                onclick={() => {
+                  popover = null;
+                  runningSnippet = snippet;
+                }}
+              >
+                <Icon name="play" size={12} />
+                <span class="min-w-0 flex-1 truncate">{snippet.name}</span>
+              </button>
+            {/each}
+          {/if}
+        </div>
+      {/if}
+    </div>
+
+    <!-- `border-l` not `bg-default`: `default` isn't a `colors` key in
+         tailwind.config.ts (only a `borderColor` one), so `bg-default` is a no-op. -->
+    <div class="mx-0.5 h-4 w-0 border-l border-default"></div>
+  {/if}
 
   <div class="relative">
     <button
@@ -218,6 +233,22 @@
       </div>
     {/if}
   </div>
+
+  {#if onClose}
+    <div class="mx-0.5 h-4 w-0 border-l border-default"></div>
+    <button
+      type="button"
+      class="{btn} hover:bg-status-crit/10 hover:text-status-crit"
+      title="关闭此面板"
+      aria-label="关闭此面板"
+      onclick={() => {
+        popover = null;
+        onClose();
+      }}
+    >
+      <Icon name="close" size={14} />
+    </button>
+  {/if}
 </div>
 
 {#if runningSnippet}

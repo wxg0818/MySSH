@@ -117,7 +117,7 @@
     <button
       bind:this={addButton}
       type="button"
-      class="inline-flex items-center gap-2 rounded-full bg-accent px-4 py-2 text-sm font-medium text-accent-fg hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+      class="inline-flex items-center gap-2 rounded-full bg-primary px-4 py-2 text-sm font-medium text-primary-fg hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
       onclick={(e) => openEditor(e.currentTarget)}
     >
       <Icon name="plus" size={15} />

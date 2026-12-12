@@ -66,7 +66,7 @@ pub const SNIPPET_FORM_FIELD_LABELS: &[&str] = &[
     "Name",
     "Command",
     "Scope (global / host)",
-    "Host (if scope=host)",
+    "Hosts (comma-sep, if scope=host)",
     "Tags (comma-sep)",
     "Params (comma-sep)",
 ];
@@ -77,6 +77,9 @@ pub struct SnippetForm {
     /// Parallel to `SNIPPET_FORM_FIELD_LABELS`.
     pub fields: Vec<FormField>,
     pub focused_field: usize,
+    /// Host tags set by the desktop app. The form has no field for them, so an
+    /// edit here carries them over instead of dropping them.
+    pub host_tags: Vec<String>,
 }
 
 impl SnippetForm {
@@ -88,6 +91,7 @@ impl SnippetForm {
                 .map(|_| FormField::default())
                 .collect(),
             focused_field: 0,
+            host_tags: Vec::new(),
         }
     }
 
@@ -100,7 +104,8 @@ impl SnippetForm {
             SnippetScope::Global => "global",
             SnippetScope::Host => "host",
         });
-        form.fields[3] = FormField::with_value(s.host.as_deref().unwrap_or(""));
+        form.fields[3] = FormField::with_value(s.fixed_hosts().join(", "));
+        form.host_tags = s.host_tags().to_vec();
         form.fields[4] = FormField::with_value(s.tags.as_deref().unwrap_or(&[]).join(", "));
         form.fields[5] = FormField::with_value(s.params.as_deref().unwrap_or(&[]).join(", "));
         form
@@ -127,17 +132,15 @@ impl SnippetForm {
             _ => SnippetScope::Global, // default to global
         };
 
-        let host = {
-            let v = self.fields[3].value.trim();
-            if scope == SnippetScope::Host && v.is_empty() {
-                return Err("Host cannot be empty when scope is 'host'".to_string());
-            }
-            if v.is_empty() {
-                None
-            } else {
-                Some(v.to_string())
-            }
-        };
+        let hosts: Vec<String> = self.fields[3]
+            .value
+            .split(',')
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if scope == SnippetScope::Host && hosts.is_empty() && self.host_tags.is_empty() {
+            return Err("Host cannot be empty when scope is 'host'".to_string());
+        }
 
         let tags: Vec<String> = self.fields[4]
             .value
@@ -153,18 +156,22 @@ impl SnippetForm {
             .filter(|p| !p.is_empty())
             .collect();
 
-        Ok(Snippet {
+        let mut snippet = Snippet {
             name,
             command,
             scope,
-            host,
+            host: None,
+            hosts: None,
+            host_tags: None,
             tags: if tags.is_empty() { None } else { Some(tags) },
             params: if params.is_empty() {
                 None
             } else {
                 Some(params)
             },
-        })
+        };
+        snippet.set_targets(hosts, self.host_tags.clone());
+        Ok(snippet)
     }
 
     /// Move focus to the next field (wraps around).
@@ -725,6 +732,8 @@ mod tests {
             command: command.to_string(),
             scope: SnippetScope::Global,
             host: None,
+            hosts: None,
+            host_tags: None,
             tags: if tags.is_empty() {
                 None
             } else {
@@ -787,6 +796,24 @@ mod tests {
             .to_snippet()
             .unwrap();
         assert_eq!(snip.host.as_deref(), Some("web"));
+    }
+
+    #[test]
+    fn to_snippet_takes_several_comma_separated_hosts() {
+        let snip = snippet_form(["n", "cmd", "host", "web, db ,web", "", ""])
+            .to_snippet()
+            .unwrap();
+        assert_eq!(snip.host, None);
+        assert_eq!(snip.fixed_hosts(), ["web", "db"]);
+    }
+
+    #[test]
+    fn an_edit_keeps_the_host_tags_the_form_cannot_show() {
+        let mut original = snippet("n", "cmd", &[]);
+        original.scope = SnippetScope::Host;
+        original.set_targets([], ["prod".to_string()]);
+        let back = SnippetForm::from_snippet(&original).to_snippet().unwrap();
+        assert_eq!(back.host_tags(), ["prod"]);
     }
 
     #[test]

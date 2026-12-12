@@ -238,3 +238,63 @@ describe('reconnectSession handles the paired-SFTP-is-active case', () => {
     expect(get(activeEntity)).toEqual({ kind: 'session', id: freshSession.id });
   });
 });
+
+// 多开识别 (2026-12-11): a second session to the same host reads `name #2`, the number
+// never shifts while it is open, a reconnect keeps it, and ⌘[ / ⌘] walk a split.
+describe('same-host numbering and pane cycling', () => {
+  it('numbers same-host terminals, reuses the smallest free number and never renumbers', async () => {
+    const { spawnSession, closeSession, sessions } = await fresh();
+    const { sessionLabel } = await import('./sessions');
+    const a = spawnSession('terminal', 'web-1');
+    const b = spawnSession('terminal', 'web-1');
+    const other = spawnSession('terminal', 'db-1');
+    expect([a.ordinal, b.ordinal, other.ordinal]).toEqual([1, 2, 1]);
+    expect(sessionLabel(b)).toBe('web-1 #2');
+    expect(sessionLabel(a)).toBe('web-1');
+
+    closeSession(a.id);
+    expect(get(sessions).find((s) => s.id === b.id)?.ordinal).toBe(2);
+    const c = spawnSession('terminal', 'web-1');
+    expect(c.ordinal).toBe(1);
+    const d = spawnSession('terminal', 'web-1');
+    expect(d.ordinal).toBe(3);
+  });
+
+  it('a reconnect keeps the session number', async () => {
+    const { spawnSession, reconnectSession } = await fresh();
+    spawnSession('terminal', 'web-1');
+    const second = spawnSession('terminal', 'web-1');
+    const again = reconnectSession(second.id, 'terminal', 'web-1');
+    expect(again.ordinal).toBe(2);
+  });
+
+  it('cycles focus through the panes of the active split, wrapping both ways', async () => {
+    const { spawnSession, splitSession, focusAdjacentPane, canCyclePanes, activeEntity, paneLayouts } = await fresh();
+    const left = spawnSession('terminal', 'a');
+    expect(canCyclePanes()).toBe(false);
+    expect(focusAdjacentPane(1)).toBe(false);
+
+    const right = spawnSession('terminal', 'b');
+    splitSession(left.id, 'row', { kind: 'existing', sessionId: right.id });
+    activeEntity.activateSession(left.id);
+    const layout = paneLayouts.layoutFor(String(left.id))!;
+    const leftLeaf = layout.root.kind === 'split' ? layout.root.children[0].id : '';
+    paneLayouts.setFocus(String(left.id), leftLeaf);
+    expect(canCyclePanes()).toBe(true);
+
+    expect(focusAdjacentPane(1)).toBe(true);
+    expect(get(activeEntity)).toEqual({ kind: 'session', id: right.id });
+    expect(focusAdjacentPane(1)).toBe(true);
+    expect(get(activeEntity)).toEqual({ kind: 'session', id: left.id });
+    expect(focusAdjacentPane(-1)).toBe(true);
+    expect(get(activeEntity)).toEqual({ kind: 'session', id: right.id });
+  });
+
+  it('cycleIndex wraps at both ends', async () => {
+    const { cycleIndex } = await fresh();
+    expect(cycleIndex(0, 3, -1)).toBe(2);
+    expect(cycleIndex(2, 3, 1)).toBe(0);
+    expect(cycleIndex(1, 3, 1)).toBe(2);
+    expect(cycleIndex(0, 0, 1)).toBe(0);
+  });
+});

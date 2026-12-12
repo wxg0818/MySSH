@@ -65,7 +65,12 @@ async function boot(page: Page, streamer: boolean, hosts: unknown[] = HOSTS): Pr
     { hosts, streamer }
   );
   await page.goto('/');
-  await expect(page.getByText('1 host', { exact: true })).toBeVisible();
+  await expect(page.getByLabel('主机统计')).toContainText('全部主机: 1');
+}
+
+// Streamer mode has no on-screen indicator any more; its saved preference says it.
+async function streamerOn(page: Page): Promise<boolean> {
+  return page.evaluate(() => localStorage.getItem('myssh-streamer-mode') === 'true');
 }
 
 const TUNNEL_ERROR = "Tunnel to 'db': 8080:10.20.3.7:5432 could not be opened: db.example.com refused";
@@ -96,23 +101,17 @@ test('with streamer mode off the status bar shows the error as sent', async ({ p
   await expect(page.getByRole('contentinfo').getByText(TUNNEL_ERROR)).toHaveAttribute('title', TUNNEL_ERROR);
 });
 
-test('an eye in the status bar says streamer mode is on, without changing its height', async ({ page }) => {
+test('the status bar shows no streamer indicator, on or off', async ({ page }) => {
   await boot(page, false);
   const statusBar = page.getByRole('contentinfo');
-  const eye = statusBar.getByRole('img', { name: 'Streamer mode is on' });
-  await expect(eye).toHaveCount(0);
-  const before = (await statusBar.boundingBox())?.height;
-
   await page.keyboard.press('Control+Shift+S');
-  await expect(eye).toBeVisible();
-  await expect(eye).toHaveAttribute('title', /\(Ctrl\+Shift\+S\)$/);
-  await expect(statusBar).not.toContainText('Streamer mode');
-  expect((await statusBar.boundingBox())?.height).toBe(before);
+  await expect.poll(() => streamerOn(page)).toBe(true);
+  await expect(statusBar.getByRole('img')).toHaveCount(0);
+  await expect(statusBar).toHaveText('就绪');
 });
 
 test('the command palette toggles streamer mode', async ({ page }) => {
   await boot(page, false);
-  const eye = page.getByRole('contentinfo').getByRole('img', { name: 'Streamer mode is on' });
 
   await page.keyboard.press('Control+k');
   const palette = page.getByRole('dialog', { name: 'Command palette' });
@@ -121,12 +120,12 @@ test('the command palette toggles streamer mode', async ({ page }) => {
   await expect(palette.getByRole('button', { name: 'Toggle streamer mode Ctrl+Shift+S' })).toBeVisible();
   await page.keyboard.press('Enter');
   await expect(palette).toHaveCount(0);
-  await expect(eye).toBeVisible();
+  await expect.poll(() => streamerOn(page)).toBe(true);
 
   await page.keyboard.press('Control+k');
   await palette.getByRole('button', { name: /Toggle streamer mode/ }).click();
   await expect(palette).toHaveCount(0);
-  await expect(eye).toHaveCount(0);
+  await expect.poll(() => streamerOn(page)).toBe(false);
 });
 
 test('Ctrl+Shift+S toggles streamer mode and re-masks what is already on screen', async ({ page }) => {
@@ -138,14 +137,13 @@ test('Ctrl+Shift+S toggles streamer mode and re-masks what is already on screen'
   await page.keyboard.press('Control+Shift+S');
   await expect(statusBar).toContainText("Tunnel to 'db'");
   await expect(statusBar).not.toContainText('10.20.3.7');
-  await expect(statusBar.getByRole('img', { name: 'Streamer mode is on' })).toBeVisible();
+  await expect.poll(() => streamerOn(page)).toBe(true);
 
   // Typing in a field does not hold it back.
-  await page.getByRole('button', { name: 'Search hosts' }).click();
-  await page.getByRole('textbox', { name: 'Search hosts' }).press('Control+Shift+S');
+  await page.getByRole('textbox', { name: '搜索主机' }).press('Control+Shift+S');
   await expect(statusBar).toContainText('10.20.3.7');
-  await expect(statusBar.getByRole('img', { name: 'Streamer mode is on' })).toHaveCount(0);
-  await expect(page.getByRole('textbox', { name: 'Search hosts' })).toHaveValue('');
+  await expect.poll(() => streamerOn(page)).toBe(false);
+  await expect(page.getByRole('textbox', { name: '搜索主机' })).toHaveValue('');
 });
 
 test('the host form shows disguised addresses until Reveal, and saves the real ones', async ({ page }) => {
@@ -189,13 +187,13 @@ test('the host form shows disguised addresses until Reveal, and saves the real o
 
 test('a new host and new forwards stay editable in streamer mode, and save as typed', async ({ page }) => {
   await boot(page, true);
-  await page.getByRole('button', { name: 'Add host' }).click();
+  await page.getByRole('button', { name: '添加主机' }).click();
   const editor = page.getByRole('dialog', { name: 'Add host' });
   const hostname = editor.getByLabel('Hostname / IP');
   await expect(hostname).not.toHaveAttribute('readonly');
   await expect(editor.getByRole('button', { name: 'Reveal' })).toHaveCount(0);
 
-  await editor.getByLabel('Name', { exact: true }).fill('cache');
+  await editor.getByLabel('主机别名', { exact: true }).fill('cache');
   await hostname.fill('cache.example.com');
   await expect(hostname).toHaveValue('cache.example.com');
   await expect(hostname).not.toHaveAttribute('readonly');
@@ -244,7 +242,7 @@ test('switching streamer mode on mid-edit never locks the field being typed in',
 
   await hostname.fill('db2.example.com');
   await hostname.press('Control+Shift+S');
-  await expect(page.getByRole('contentinfo').getByRole('img', { name: 'Streamer mode is on' })).toBeVisible();
+  await expect.poll(() => streamerOn(page)).toBe(true);
   await expect(hostname).not.toHaveAttribute('readonly');
   await expect(hostname).toBeFocused();
   await hostname.press('x');
@@ -265,7 +263,7 @@ test('turning streamer mode off and on again hides a revealed form again', async
   await expect(hostname).toHaveValue('db.example.com');
   await hostname.press('Control+Shift+S');
   await hostname.press('Control+Shift+S');
-  await expect(page.getByRole('contentinfo').getByRole('img', { name: 'Streamer mode is on' })).toBeVisible();
+  await expect.poll(() => streamerOn(page)).toBe(true);
   await expect(hostname).toHaveAttribute('readonly', '');
   await expect(hostname).not.toHaveValue('db.example.com');
   await expect(remote).toHaveAttribute('readonly', '');

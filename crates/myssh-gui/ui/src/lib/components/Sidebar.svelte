@@ -10,8 +10,10 @@
   import { Button, Icon, type IconName } from '$lib/theme';
   import { activeEntity } from '$lib/stores/activeEntity';
   import { sidebarCollapsed } from '$lib/stores/ui';
-  import { sessions } from '$lib/stores/sessions';
+  import { connectedTerminalCount, sessions } from '$lib/stores/sessions';
   import { support } from '$lib/stores/support';
+  import { hiddenAccess } from '$lib/stores/settings';
+  import { shellCopy } from './shellCopy';
 
   function openTerminal(): void {
     const terminal = get(sessions).find((session) => session.kind === 'terminal');
@@ -24,18 +26,27 @@
 
   type Selector = { kind: 'dashboard' | 'snippets' | 'hidden'; label: string; icon: IconName };
 
-  const selectors: Selector[] = [
-    { kind: 'dashboard', label: 'Dashboard', icon: 'dashboard' },
-    { kind: 'snippets', label: 'Snippets', icon: 'snippets' },
-    { kind: 'hidden', label: 'HidenAccess', icon: 'eye' }
-  ];
+  // Labels follow the interface language (shellCopy.ts, 2026-12-11).
+  const copy = $derived($shellCopy);
+  const selectors: Selector[] = $derived([
+    { kind: 'dashboard', label: copy.nav.dashboard, icon: 'dashboard' },
+    { kind: 'snippets', label: copy.nav.snippets, icon: 'snippets' },
+    { kind: 'hidden', label: copy.nav.hidden, icon: 'eye' }
+  ]);
+  // 隐藏主机 shows only while its Settings switch is on (2026-12-11, default on).
+  const shownSelectors = $derived(selectors.filter((sel) => sel.kind !== 'hidden' || $hiddenAccess));
+  // The Terminal entry's badge (2026-12-11): connected terminal sessions, split panes
+  // included, so open connections stay visible from Dashboard or Snippets too.
+  const connectedTerminals = $derived(connectedTerminalCount($sessions));
   const rowBase = 'flex w-full items-center rounded-lg text-sm transition';
-  const entryRow = `${rowBase} gap-3 px-3 py-2`;
+  // Semibold in the body colour (2026-12-12), so the entries read clearly at rest.
+  const entryRow = `${rowBase} gap-3 px-3 py-2 font-semibold`;
   // The ring belongs on the focusable element, so it is applied to buttons only —
   // never the session-row wrapper div, where :focus-visible can never match.
   const focusRing = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
   const rowState = (active: boolean): string =>
-    active ? 'bg-accent text-accent-fg' : 'text-muted hover:bg-surface-inset hover:text-fg';
+    // Light blue, not the black accent block (2026-12-11), for every entry and the gear.
+    active ? 'bg-primary-soft text-primary' : 'text-fg hover:bg-surface-inset';
 </script>
 
 <aside
@@ -48,7 +59,7 @@
     {/if}
     <Button
       variant="icon"
-      title={$sidebarCollapsed ? 'Expand sidebar (⌘B)' : 'Collapse sidebar (⌘B)'}
+      title={$sidebarCollapsed ? copy.expandSidebar : copy.collapseSidebar}
       onclick={() => sidebarCollapsed.toggle()}
     >
       <Icon name={$sidebarCollapsed ? 'expand' : 'collapse'} />
@@ -58,7 +69,7 @@
   <!-- Entry points stay pinned. Open connections live in the content header. -->
   <nav class="flex min-h-0 flex-1 flex-col py-2 {$sidebarCollapsed ? 'px-1' : 'px-2'}">
     <ul class="shrink-0 space-y-1">
-      {#each selectors as sel (sel.kind)}
+      {#each shownSelectors as sel (sel.kind)}
         <li>
           <button
             type="button"
@@ -84,12 +95,23 @@
           class="{entryRow} {focusRing} {rowState($activeEntity.kind === 'terminalHome' || ($activeEntity.kind === 'session' && $sessions.some((session) => session.kind === 'terminal' && session.id === $activeEntity.id)))} {$sidebarCollapsed
             ? 'justify-center'
             : ''}"
-          title="Terminal"
-          aria-label="Terminal"
+          title={copy.nav.terminal}
+          aria-label={copy.nav.terminal}
           onclick={openTerminal}
         >
-          <Icon name="terminal" />
-          {#if !$sidebarCollapsed}<span class="truncate">Terminal</span>{/if}
+          <span class="relative inline-flex">
+            <Icon name="terminal" />
+            {#if connectedTerminals > 0}
+              <span
+                data-testid="terminal-count"
+                title={copy.connectedTerminals(connectedTerminals)}
+                class="absolute -right-2.5 -top-2 grid h-4 min-w-[1rem] place-items-center rounded-full bg-primary px-1 text-[10px] font-semibold leading-none text-primary-fg ring-2 ring-surface"
+              >
+                {connectedTerminals > 99 ? '99+' : connectedTerminals}
+              </span>
+            {/if}
+          </span>
+          {#if !$sidebarCollapsed}<span class="truncate">{copy.nav.terminal}</span>{/if}
         </button>
       </li>
     </ul>
@@ -105,7 +127,7 @@
     <!-- Support/about overlay: free + open-source note and the two ways to help.
          Opens a modal, not a screen, so it holds no highlight and never becomes the
          active entity (§2). Sits left of the gear, icon-only so it survives collapse. -->
-    <Button variant="icon" title="Support MySSH" onclick={() => support.open()}>
+    <Button variant="icon" title={copy.support} onclick={() => support.open()}>
       <Icon name="telegram" />
     </Button>
     <!-- Settings is a selector-like screen; the gear holds the active highlight like
@@ -114,10 +136,10 @@
       type="button"
       class="grid h-9 w-9 place-items-center rounded-full transition {focusRing} {$activeEntity.kind ===
       'settings'
-        ? 'bg-accent text-accent-fg'
+        ? 'bg-primary-soft text-primary'
         : 'text-muted hover:bg-surface-inset hover:text-fg'}"
-      title="Settings"
-      aria-label="Settings"
+      title={copy.nav.settings}
+      aria-label={copy.nav.settings}
       aria-current={$activeEntity.kind === 'settings' ? 'page' : undefined}
       onclick={() => activeEntity.selectSettings()}
     >

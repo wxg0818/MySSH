@@ -18,6 +18,9 @@ export interface SnippetResultEntry {
 /** The in-flight (or just-finished) execution the results panel renders. */
 export interface SnippetRun {
   snippetName: string;
+  /** What the results panel calls the run when it is not `snippetName` — a
+   *  template's display name, where `snippetName` is its `builtin:` key. */
+  label?: string;
   entries: SnippetResultEntry[];
   /** The panel was closed with hosts still running: kept, out of sight, so a quit
    *  still asks about it, and dropped once the last host reports. */
@@ -34,9 +37,10 @@ function settle(run: SnippetRun): SnippetRun | null {
 
 /** Seed a run with one pending entry per target host — called the moment execute
  *  fires, so every host shows as pending before its result streams back. */
-export function beginRun(snippetName: string, hostNames: string[]): void {
+export function beginRun(snippetName: string, hostNames: string[], label?: string): void {
   snippetRun.set({
     snippetName,
+    ...(label && label !== snippetName ? { label } : {}),
     entries: hostNames.map((hostName) => ({ hostName, pending: true, ok: false, output: '' }))
   });
 }

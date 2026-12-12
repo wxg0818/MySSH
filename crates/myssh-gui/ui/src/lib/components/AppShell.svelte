@@ -9,7 +9,6 @@
   // nothing about the pane tree inside `children()` changes, so no component
   // identity is at risk (the terminal's live session survives untouched).
   import type { Snippet } from 'svelte';
-  import type { HostDto } from '$lib/bindings';
   import Sidebar from './Sidebar.svelte';
   import SessionBar from './SessionBar.svelte';
   import StatusBar from './StatusBar.svelte';
@@ -27,24 +26,23 @@
     isCollapseChord,
     isCloseTabChord,
     isStreamerChord,
+    paneCycleStep,
     sidebarCollapsed
   } from '$lib/stores/ui';
   import { activeEntity } from '$lib/stores/activeEntity';
   import { palette } from '$lib/stores/palette';
   import { dialogs } from '$lib/stores/dialogs';
-  import { closeSession } from '$lib/stores/navigation';
+  import { closeSession, focusAdjacentPane } from '$lib/stores/navigation';
   import { isMac } from '$lib/platform';
   import { streamerMode } from '$lib/stores/streamer';
 
   let {
     children,
-    summaryHosts,
     sidePanelOpen = false,
     sidePanelWidth = 22,
     splitSessionId = null
   }: {
     children: Snippet;
-    summaryHosts: readonly HostDto[];
     sidePanelOpen?: boolean;
     sidePanelWidth?: number;
     /** The focused pane's session id (2026-12-02 follow-up #13), threaded down
@@ -62,6 +60,7 @@
   } = $props();
 
   function onKeydown(e: KeyboardEvent): void {
+    const paneStep = paneCycleStep(e);
     if (isCollapseChord(e)) {
       e.preventDefault();
       sidebarCollapsed.toggle();
@@ -75,6 +74,11 @@
     } else if (isStreamerChord(e)) {
       e.preventDefault();
       streamerMode.toggle();
+    } else if (paneStep !== 0) {
+      // ⌘[ / ⌘] (Ctrl+Alt+←/→ off macOS) move between the panes of a split
+      // (2026-12-11). Outside a split, or under a dialog/the palette, it is left alone.
+      if (get(dialogs).length > 0 || get(palette).open) return;
+      if (focusAdjacentPane(paneStep)) e.preventDefault();
     } else if (e.key === 'Escape' && get(contentFullscreen) && get(dialogs).length === 0 && !get(palette).open) {
       // A plain, unmodified Escape exits "全屏" — but only when nothing more
       // locally relevant (a dialog, the palette) would rather have it; those
@@ -115,7 +119,7 @@
     </div>
   </main>
   {#if !$contentFullscreen}
-    <StatusBar {summaryHosts} />
+    <StatusBar focusedSessionId={splitSessionId} />
   {/if}
   <CommandPalette />
   {#if $support}

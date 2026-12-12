@@ -25,8 +25,13 @@
   import { streamerMode, displayHostname } from '$lib/stores/streamer';
   import { hosts } from '$lib/stores/hosts';
   import { statuses } from '$lib/stores/statuses';
+  import { metrics } from '$lib/stores/metrics';
+  import { deriveHostSummary } from '$lib/stores/hostSummary';
+  import { latencies, latencyStatus, formatLatency } from '$lib/stores/latency';
   import { hostStatusDot } from '$lib/stores/palette';
   import { hiddenHosts } from '$lib/stores/hiddenHosts';
+  import { hiddenAccess } from '$lib/stores/settings';
+  import { shellCopy } from '$lib/components/shellCopy';
   import { activeEntity } from '$lib/stores/activeEntity';
   import { lastError } from '$lib/stores/notifications';
   import {
@@ -48,7 +53,9 @@
   import KeySetupConfirm from './KeySetupConfirm.svelte';
   import PasswordCopyConfirm from './PasswordCopyConfirm.svelte';
   import Modal from '$lib/components/Modal.svelte';
-  import HostGroupGlyph from './HostGroupGlyph.svelte';
+  import HostGroupChip from './HostGroupChip.svelte';
+  import HostTagPopover from './HostTagPopover.svelte';
+  import { formatUptime, osIcon } from './cardFormat';
 
   let {
     hostGroups,
@@ -78,6 +85,7 @@
     previousGroupId = activeGroupId;
     endDrag();
     actionOpen = null;
+    metaOpen = null;
   });
 
   function openAddHost(): void {
@@ -87,11 +95,15 @@
   // Only one card menu is open at a time. Management and file actions stay behind
   // this menu while the terminal's quick-connect action remains visible.
   let actionOpen = $state<string | null>(null);
+  // The card's group/tag popover, one host at a time.
+  let metaOpen = $state<string | null>(null);
 
-  // Host search (task 6): a round toggle slides a filter field out to its left and the
-  // grid filters live. Frontend-only, like the snippet search — the core stays untouched.
+  // The header's counts follow the same scope as the cards (the selected group).
+  const summary = $derived(deriveHostSummary(scopedHosts, $statuses, $metrics));
+
+  // Host search: always shown in the header (2026-12-11), filtering the grid live.
+  // Frontend-only, like the snippet search — the core stays untouched.
   let query = $state('');
-  let searchOpen = $state(false);
   let searchInput = $state<HTMLInputElement>();
   // A search unfolds every section until it clears, so no match hides behind a fold.
   const searching = $derived(query.trim() !== '');
@@ -125,9 +137,9 @@
   const viewChanged = $derived($dashboardView.groupByTag || $dashboardView.sort !== 'custom');
 
   const SORTS: { id: CardSort; label: string }[] = [
-    { id: 'custom', label: 'Custom' },
-    { id: 'name', label: 'Name' },
-    { id: 'status', label: 'Status' }
+    { id: 'custom', label: '自定义' },
+    { id: 'name', label: '名称' },
+    { id: 'status', label: '状态' }
   ];
 
   // Radio group keys: arrows pick the previous/next option and move focus with it.
@@ -156,9 +168,9 @@
   function onPointerDown(e: PointerEvent): void {
     const target = e.target as Node;
     if (viewOpen && !viewPanel?.contains(target) && !viewButton?.contains(target)) closeView(true);
-    if (actionOpen && !(target instanceof Element && target.closest('[data-action-menu]'))) {
-      actionOpen = null;
-    }
+    const inside = (selector: string): boolean => target instanceof Element && target.closest(selector) !== null;
+    if (actionOpen && !inside('[data-action-menu]')) actionOpen = null;
+    if (metaOpen && !inside('[data-meta-pop], [data-meta-trigger]')) metaOpen = null;
   }
 
   // Drag to reorder, by a card's name. Pointer events with capture, not HTML5 drag and
@@ -302,13 +314,27 @@
 
   onDestroy(endDrag);
 
-  function toggleSearch(): void {
-    searchOpen = !searchOpen;
-    if (searchOpen) requestAnimationFrame(() => searchInput?.focus());
-    else query = '';
+  function clearSearch(): void {
+    query = '';
+    searchInput?.blur();
   }
 
+  // The card's address, as it is: the copy is the real one even in streamer mode,
+  // which only masks what is on screen.
+  let copiedHost = $state<string | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
   const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+  async function copyAddress(host: HostDto): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(`${host.user}@${host.hostname}:${host.port}`);
+      copiedHost = host.name;
+      clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => (copiedHost = null), 1500);
+    } catch (e) {
+      lastError.set(message(e));
+    }
+  }
 
   // Force an immediate metric poll of every host (tech-gui.md §4.2), shared by the
   // refresh button and the `r` hotkey (mirrors the TUI). The command returns before the
@@ -337,9 +363,10 @@
       }
       return;
     }
-    if (actionOpen && e.key === 'Escape') {
+    if ((actionOpen || metaOpen) && e.key === 'Escape') {
       e.preventDefault();
       actionOpen = null;
+      metaOpen = null;
       return;
     }
     if (viewOpen && e.key === 'Escape') {
@@ -445,25 +472,23 @@
     }
   }
 
-  // Shared pill used by the header/empty-state "Add host".
+  const squareBtn =
+    'relative grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-default bg-surface text-muted transition ' +
+    'hover:border-strong hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus ' +
+    'disabled:opacity-60';
+  const infoPill = 'inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-xs';
+  // Shared pill used by the empty-state "添加主机".
   const pill =
     'inline-flex items-center gap-1.5 rounded-full border border-default px-2.5 py-1 text-xs ' +
-    'font-medium text-muted transition hover:border-strong hover:bg-accent hover:text-accent-fg ' +
+    'font-medium text-muted transition hover:border-primary-border hover:bg-primary-soft hover:text-primary ' +
     'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
   const iconBtn =
     'grid h-7 w-7 place-items-center rounded-lg text-muted transition hover:bg-surface-inset ' +
     'hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
-  const roundBtn =
-    'grid h-8 w-8 shrink-0 place-items-center rounded-full border border-default text-muted transition ' +
-    'hover:border-strong hover:bg-accent hover:text-accent-fg ' +
-    'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
   const seg =
     'rounded-lg px-3 py-1.5 text-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
   const segState = (active: boolean): string =>
-    active ? 'bg-accent text-accent-fg' : 'text-muted hover:bg-surface-inset hover:text-fg';
-  const search =
-    'min-w-0 rounded-full bg-surface-inset py-1.5 text-sm text-fg outline-none transition-all duration-200 ' +
-    'placeholder:text-faint focus-visible:ring-2 focus-visible:ring-focus';
+    active ? 'bg-primary-soft text-primary' : 'text-muted hover:bg-surface-inset hover:text-fg';
   const cardGrid = 'gap-4 [grid-template-columns:repeat(auto-fill,minmax(min(19rem,100%),1fr))]';
   const menuItem =
     'flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm text-muted transition ' +
@@ -475,59 +500,72 @@
 <svelte:window onkeydown={onKeydown} onpointerdown={onPointerDown} />
 
 <section class="min-h-full px-6 pb-8 pt-3">
-  <div class="mb-5 flex flex-wrap items-center gap-3">
-    <h1 class="text-lg font-semibold tracking-tight">Dashboard</h1>
+  <div class="mb-5 flex flex-wrap items-start gap-3">
+    <div class="min-w-0">
+      <h1 class="text-lg font-semibold tracking-tight">{$shellCopy.nav.dashboard}</h1>
+      <p class="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted" aria-label="主机统计">
+        <span>全部主机: <span class="tabular-nums">{summary.total}</span></span>
+        <span aria-hidden="true" class="text-faint">|</span>
+        <span>在线: <span class="tabular-nums">{summary.online + summary.alert}</span></span>
+        {#if summary.alert > 0}
+          <span aria-hidden="true" class="text-faint">|</span>
+          <span class="text-status-warn">告警: <span class="tabular-nums">{summary.alert}</span></span>
+        {/if}
+        <span aria-hidden="true" class="text-faint">|</span>
+        <span>离线: <span class="tabular-nums">{summary.offline}</span></span>
+      </p>
+    </div>
     <div class="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
-      <!-- Host search: a round toggle that slides a live filter field out to its left. -->
-      <div class="flex min-w-0 max-w-full items-center">
+      <label
+        class="flex w-60 min-w-0 max-w-full items-center gap-2 rounded-lg border border-default bg-surface px-3 py-2 text-sm transition focus-within:border-primary"
+      >
+        <span class="text-faint"><Icon name="search" size={14} /></span>
         <input
           bind:this={searchInput}
           bind:value={query}
           type="text"
-          placeholder="Search hosts…"
-          aria-label="Search hosts"
-          disabled={!searchOpen}
-          class="{search} {searchOpen
-            ? 'mr-2 w-52 px-3 opacity-100'
-            : 'pointer-events-none w-0 px-0 opacity-0'}"
+          placeholder="搜索主机名、IP、标签…"
+          aria-label="搜索主机"
+          class="min-w-0 flex-1 bg-transparent text-fg outline-none placeholder:text-faint"
           onkeydown={(e) => {
-            if (e.key === 'Escape') toggleSearch();
+            if (e.key === 'Escape') clearSearch();
           }}
         />
-        <button
-          type="button"
-          class={roundBtn}
-          title={searchOpen ? 'Close search' : 'Search hosts'}
-          aria-label={searchOpen ? 'Close search' : 'Search hosts'}
-          aria-expanded={searchOpen}
-          onclick={toggleSearch}
-        >
-          <Icon name={searchOpen ? 'close' : 'search'} size={15} />
-        </button>
-      </div>
+        {#if query}
+          <button
+            type="button"
+            class="grid h-5 w-5 shrink-0 place-items-center rounded text-faint hover:text-fg"
+            title="清除搜索"
+            aria-label="清除搜索"
+            onclick={clearSearch}
+          >
+            <Icon name="close" size={12} />
+          </button>
+        {/if}
+      </label>
       <div class="relative">
         <button
           bind:this={viewButton}
           type="button"
-          class="{roundBtn} relative"
-          title="View options"
-          aria-label="View options"
+          class={squareBtn}
+          title="视图选项"
+          aria-label="视图选项"
           aria-haspopup="dialog"
           aria-expanded={viewOpen}
           onclick={() => (viewOpen ? closeView(true) : openView())}
         >
-          <Icon name="layers" size={15} />
+          <Icon name="filter" size={15} />
           {#if viewChanged}
-            <span class="absolute right-0 top-0 h-2 w-2 rounded-full bg-accent ring-2 ring-bg"></span>
+            <span class="absolute right-1 top-1 h-2 w-2 rounded-full bg-primary ring-2 ring-surface"></span>
           {/if}
         </button>
         {#if viewOpen}
           <div
             bind:this={viewPanel}
             role="dialog"
-            aria-label="View options"
+            aria-label="视图选项"
             tabindex="-1"
-            class="absolute right-0 top-10 z-20 w-72 space-y-4 rounded-2xl border border-default bg-surface-raised p-4 shadow-soft"
+            class="absolute right-0 top-11 z-20 w-72 space-y-4 rounded-2xl border border-default bg-surface-raised p-4 shadow-soft"
             onfocusout={(e) => {
               const next = e.relatedTarget as Node | null;
               if (next && !viewPanel?.contains(next) && next !== viewButton) closeView(false);
@@ -535,18 +573,18 @@
           >
             <div class="flex items-center justify-between gap-4">
               <div class="min-w-0">
-                <p class="text-sm">Group by tag</p>
-                <p class="text-xs text-muted">Each host goes under its first tag.</p>
+                <p class="text-sm">按标签分组</p>
+                <p class="text-xs text-muted">每台主机归入它的第一个标签</p>
               </div>
               <button
                 type="button"
                 role="switch"
                 aria-checked={$dashboardView.groupByTag}
-                aria-label="Group by tag"
-                title="Group by tag (G)"
+                aria-label="按标签分组"
+                title="按标签分组 (G)"
                 onclick={() => dashboardView.toggleGroupByTag()}
                 class="relative h-6 w-11 shrink-0 rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {$dashboardView.groupByTag
-                  ? 'bg-accent'
+                  ? 'bg-primary'
                   : 'bg-surface-inset'}"
               >
                 <span
@@ -557,7 +595,7 @@
               </button>
             </div>
             <div class="border-t border-default pt-4">
-              <p id="dashboard-sort-label" class="mb-2 text-sm">Sort</p>
+              <p id="dashboard-sort-label" class="mb-2 text-sm">排序</p>
               <div
                 role="radiogroup"
                 aria-labelledby="dashboard-sort-label"
@@ -579,18 +617,32 @@
                   </button>
                 {/each}
               </div>
-              <p class="mt-2 text-xs text-muted">Drag a server name to set your own order.</p>
+              <p class="mt-2 text-xs text-muted">拖动主机名可调整顺序</p>
             </div>
           </div>
         {/if}
       </div>
+      <!-- 已隐藏 N 台 (2026-12-11): a way to the 隐藏主机 page while any host is
+           hidden, only while that feature is on in Settings. -->
+      {#if $hiddenAccess && $hiddenHosts.length > 0}
+        <button
+          type="button"
+          class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-default bg-surface px-3 text-sm text-muted transition hover:border-primary-border hover:bg-primary-soft hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          title="查看隐藏主机"
+          aria-label="已隐藏 {$hiddenHosts.length} 台主机，查看隐藏主机"
+          onclick={() => activeEntity.selectHidden()}
+        >
+          <Icon name="eye" size={14} />
+          已隐藏 <span class="tabular-nums">{$hiddenHosts.length}</span> 台
+        </button>
+      {/if}
       <!-- Force an immediate metric refresh of every host, like the TUI's `r` (also the
            `r` hotkey). Spins while in flight for feedback. -->
       <button
         type="button"
-        class="{roundBtn} disabled:opacity-60"
-        title="Refresh metrics (R)"
-        aria-label="Refresh metrics"
+        class={squareBtn}
+        title="刷新 (R)"
+        aria-label="刷新"
         disabled={refreshing}
         onclick={() => refresh()}
       >
@@ -598,9 +650,13 @@
           <Icon name="refresh" size={15} />
         </span>
       </button>
-      <button type="button" class={pill} onclick={openAddHost}>
-        <Icon name="plus" size={13} />
-        Add host
+      <button
+        type="button"
+        class="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3.5 py-2 text-sm font-semibold text-primary-fg transition hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+        onclick={openAddHost}
+      >
+        <Icon name="plus" size={14} />
+        添加主机
       </button>
     </div>
   </div>
@@ -615,24 +671,28 @@
     </div>
   {:else if $serverCards.length === 0}
     <div class="flex flex-col items-center justify-center gap-2 py-20 text-center">
-      <p class="font-medium">No servers yet</p>
-      <p class="text-sm text-muted">Add a host, or import one from your SSH config, to see it here.</p>
+      <p class="font-medium">还没有主机</p>
+      <p class="text-sm text-muted">添加一台主机，或从 SSH 配置导入，就会显示在这里。</p>
       <button type="button" class="{pill} mt-2" onclick={openAddHost}>
         <Icon name="plus" size={13} />
-        Add host
+        添加主机
       </button>
     </div>
   {:else if visibleCards.length === 0}
     <div class="flex flex-col items-center justify-center gap-2 py-20 text-center">
       {#if !searching && scopedHosts.length === 0}
-        <p class="font-medium">All hosts are hidden</p>
-        <p class="text-sm text-muted">Restore a host from the HidenAccess page to show it here.</p>
-        <button type="button" class={pill} onclick={() => activeEntity.selectHidden()}>
-          <Icon name="eye" size={13} />
-          查看 HidenAccess
-        </button>
+        <p class="font-medium">所有主机都已隐藏</p>
+        {#if $hiddenAccess}
+          <p class="text-sm text-muted">在「隐藏主机」页面恢复主机后会显示在这里。</p>
+          <button type="button" class={pill} onclick={() => activeEntity.selectHidden()}>
+            <Icon name="eye" size={13} />
+            查看隐藏主机
+          </button>
+        {:else}
+          <p class="text-sm text-muted">在设置中打开「隐藏主机」后，可以在该页面恢复主机。</p>
+        {/if}
       {:else}
-        <p class="text-sm text-muted">No hosts match “{query}”.</p>
+        <p class="text-sm text-muted">没有匹配“{query}”的主机。</p>
       {/if}
     </div>
   {:else if $dashboardView.groupByTag}
@@ -640,7 +700,7 @@
       {#each groups as group, g (group.tag ?? '')}
         {@const key = group.tag ?? ''}
         {@const open = searching || !$dashboardView.collapsed.includes(key)}
-        <section aria-label="{group.tag ?? 'Untagged'} hosts">
+        <section aria-label="{group.tag ?? '无标签'} 主机">
           <h2 class="mb-3">
             <button
               type="button"
@@ -654,7 +714,7 @@
                 <Icon name="chevron" size={14} />
               </span>
               <span class="truncate text-sm font-semibold {group.tag === null ? 'italic text-muted' : ''}">
-                {group.tag ?? 'Untagged'}
+                {group.tag ?? '无标签'}
               </span>
               <span class="text-xs tabular-nums text-faint">{group.cards.length}</span>
               <span class="flex-1 border-t border-default"></span>
@@ -686,7 +746,7 @@
   <p class="sr-only" aria-live="polite">{announcement}</p>
   {#if marker}
     <div
-      class="pointer-events-none fixed z-30 rounded-full bg-accent"
+      class="pointer-events-none fixed z-30 rounded-full bg-primary"
       style:left="{marker.left}px"
       style:top="{marker.top}px"
       style:width="{marker.width}px"
@@ -699,64 +759,48 @@
 {#snippet serverCard(card: ServerCard, run: ServerCard[], i: number, grid: string | null)}
   {@const lift = lifted && lifted.grid === grid && lifted.index === i ? lifted : null}
   {@const connection = $statuses.get(card.host.name)}
+  {@const latency = $latencies.get(card.host.name)}
   {@const hostGroup = hostGroups.find((group) => group.id === card.host.groupId)}
+  {@const address = `${card.host.user}@${displayHostname(card.host.hostname, $streamerMode)}:${card.host.port}`}
+  {@const down = connection?.kind === 'failed'}
+  {@const band = latencyStatus(latency)}
   <div
     data-card
     class="relative {lift ? 'z-20 opacity-90' : ''}"
     style:transform={lift ? `translate(${lift.dx}px, ${lift.dy}px)` : undefined}
   >
-    <Surface class="flex h-full flex-col gap-4 p-5 {lift ? 'shadow-soft' : ''}">
-      <!-- Host identity and its management menu. -->
-      <div class="flex flex-col gap-3">
-        <div class="flex min-w-0 items-start gap-2.5">
-          <span
-            class="mt-1 shrink-0"
-            title={card.failure
-              ? $streamerMode ? 'Details hidden in streamer mode' : card.failure
-              : `Connection: ${connection?.kind ?? 'unknown'}`}
-          >
-            <StatusDot
-              status={hostStatusDot(connection)}
-              size={9}
-              label="{card.host.name} status: {connection?.kind ?? 'unknown'}"
-            />
-          </span>
-          <div class="min-w-0 flex-1">
-            <button
-              type="button"
-              data-grip
-              class="block max-w-full truncate rounded text-left font-semibold touch-none
-                focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus
-                {lift ? 'cursor-grabbing' : 'cursor-grab'}"
-              title="Drag to reorder"
-              aria-label="Move {card.host.name}"
-              aria-describedby="dashboard-reorder-help"
-              onpointerdown={(e) => gripDown(e, run, i, grid)}
-              onpointermove={gripMove}
-              onpointerup={gripUp}
-              onpointercancel={endDrag}
-              onlostpointercapture={endDrag}
-              onkeydown={(e) => gripKey(e, run, i)}
-            ><span title={card.host.name}>{card.host.name}</span></button>
-            <div
-              class="truncate font-mono text-xs text-faint"
-              title="{card.host.user}@{displayHostname(card.host.hostname, $streamerMode)}:{card.host.port}"
-            >
-              {card.host.user}@{displayHostname(card.host.hostname, $streamerMode)}:{card.host
-                .port}
-            </div>
-            {#if hostGroup}
-              <span
-                class="mt-1 inline-flex max-w-full items-center gap-1.5 rounded-full bg-surface-inset px-2 py-0.5 text-[11px] font-medium text-muted"
-                title="分组：{hostGroup.name}"
-                aria-label="分组 {hostGroup.name}"
-              >
-                <HostGroupGlyph icon={hostGroup.icon} color={hostGroup.color} />
-                <span class="truncate">{hostGroup.name}</span>
-              </span>
-            {/if}
-          </div>
-          <div class="relative ml-auto flex shrink-0 items-start gap-1">
+    <Surface class="flex h-full flex-col gap-3 p-5 {lift ? 'shadow-soft' : ''}">
+      <!-- 1: status, name (the drag handle) and the management menu. -->
+      <div class="flex min-w-0 items-center gap-2.5">
+        <span
+          class="shrink-0"
+          title={card.failure
+            ? $streamerMode ? '主播模式下不显示详情' : card.failure
+            : `Connection: ${connection?.kind ?? 'unknown'}`}
+        >
+          <StatusDot
+            status={hostStatusDot(connection)}
+            size={9}
+            label="{card.host.name} status: {connection?.kind ?? 'unknown'}"
+          />
+        </span>
+        <button
+          type="button"
+          data-grip
+          class="block min-w-0 max-w-full flex-1 truncate rounded text-left text-base font-semibold touch-none
+            focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus
+            {lift ? 'cursor-grabbing' : 'cursor-grab'}"
+          title="拖动排序"
+          aria-label="Move {card.host.name}"
+          aria-describedby="dashboard-reorder-help"
+          onpointerdown={(e) => gripDown(e, run, i, grid)}
+          onpointermove={gripMove}
+          onpointerup={gripUp}
+          onpointercancel={endDrag}
+          onlostpointercapture={endDrag}
+          onkeydown={(e) => gripKey(e, run, i)}
+        ><span title={card.host.name}>{card.host.name}</span></button>
+        <div class="relative ml-auto flex shrink-0 items-start">
             <div data-action-menu class="relative">
               <button
                 type="button"
@@ -802,7 +846,7 @@
                         ...tunnel.forwards.map((forward) =>
                           `${forwardListen(forward, $streamerMode)} → ${forwardTarget(forward, $streamerMode)}`
                         ),
-                        ...(tunnel.message ? [$streamerMode ? 'Details hidden in streamer mode' : tunnel.message] : [])
+                        ...(tunnel.message ? [$streamerMode ? '主播模式下不显示详情' : tunnel.message] : [])
                       ].join('\n')}
                       onclick={() => {
                         actionOpen = null;
@@ -876,8 +920,11 @@
                   </button>
                   {#if card.failure}
                     <p class="select-text break-words px-3 py-2 text-xs text-status-crit">
-                      {$streamerMode ? 'Details hidden in streamer mode' : card.failure}
+                      {$streamerMode ? '主播模式下不显示详情' : card.failure}
                     </p>
+                  {/if}
+                  <!-- 隐藏 only while the 隐藏主机 switch is on (2026-12-11). -->
+                  {#if card.failure && $hiddenAccess}
                     <button
                       type="button"
                       role="menuitem"
@@ -908,32 +955,121 @@
                 </div>
               {/if}
             </div>
-          </div>
         </div>
       </div>
 
-      <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 border-t border-default pt-4 text-xs text-muted">
-        <span class="inline-flex shrink-0 items-center gap-1.5" aria-label="运行时间">
-          <Icon name="clock" size={15} />
-          <span>up {card.uptime ?? '—'}</span>
-        </span>
-        <span aria-hidden="true" class="h-3 border-l border-default"></span>
-        <span class="inline-flex min-w-0 flex-1 items-center gap-1.5" aria-label="系统信息">
-          <Icon name="monitor" size={15} />
-          <span class="min-w-0 break-words" title={card.osInfo ?? undefined}>{card.osInfo ?? '—'}</span>
-        </span>
+      <!-- 2: the address, and a copy of it. -->
+      <div class="-mt-1.5 flex min-w-0 items-center gap-1 pl-[1.2rem]">
+        <span class="min-w-0 truncate font-mono text-xs text-muted" title={address}>{address}</span>
+        <button
+          type="button"
+          class="grid h-6 w-6 shrink-0 place-items-center rounded text-faint transition hover:bg-surface-inset hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          title={copiedHost === card.host.name ? '已复制' : '复制地址'}
+          aria-label="复制 {card.host.name} 的地址"
+          onclick={() => copyAddress(card.host)}
+        >
+          <Icon name={copiedHost === card.host.name ? 'check' : 'copy'} size={13} />
+        </button>
       </div>
 
-      <button
-        type="button"
-        class="mt-auto inline-flex w-full items-center justify-center gap-2 rounded-xl border border-connect-border bg-connect-surface px-3 py-2.5 text-sm font-semibold text-connect transition-colors hover:bg-connect-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-connect"
-        title="快速连接 {card.host.name}"
-        aria-label="快速连接 {card.host.name}"
-        onclick={() => spawnSession(terminalAction.kind, card.host.name)}
-      >
-        <Icon name="link" size={17} />
-        快速连接
-      </button>
+      <!-- 3: group, tags, a running tunnel, and "+" to set the group and tags. -->
+      <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+        {#if hostGroup}
+          <HostGroupChip name={hostGroup.name} icon={hostGroup.icon} color={hostGroup.color} />
+        {:else}
+          <span class="{infoPill} bg-surface-inset font-medium text-muted">
+            <Icon name="tag" size={12} />
+            未分组
+          </span>
+        {/if}
+        <!-- Keyed by position: tags come from hosts.toml as written and may repeat. -->
+        {#each card.host.tags as tag, t (t)}
+          <span class="{infoPill} bg-surface-inset text-muted">{tag}</span>
+        {/each}
+        {#if card.tunnel?.running}
+          <span class="{infoPill} bg-primary-soft text-connect" title={card.tunnel.label}>
+            <Icon name="tunnel" size={12} />
+            {card.tunnel.label}
+          </span>
+        {/if}
+        <button
+          type="button"
+          data-meta-trigger
+          class="grid h-6 w-6 shrink-0 place-items-center rounded-full border border-default text-muted transition hover:border-strong hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          title="设置分组和标签"
+          aria-label="设置 {card.host.name} 的分组和标签"
+          aria-expanded={metaOpen === card.host.name}
+          onclick={() => (metaOpen = metaOpen === card.host.name ? null : card.host.name)}
+        >
+          <Icon name="plus" size={12} />
+        </button>
+      </div>
+      {#if metaOpen === card.host.name}
+        <HostTagPopover host={card.host} groups={hostGroups} onClose={() => (metaOpen = null)} />
+      {/if}
+
+      <!-- 4: latency and uptime (or the probed port of a port check). -->
+      <div class="flex min-w-0 flex-wrap items-center gap-1.5 border-t border-default pt-3">
+        <span
+          class="{infoPill} font-medium {down || band === 'crit' || band === 'off'
+            ? 'bg-status-crit-soft text-status-crit'
+            : band === 'warn'
+              ? 'bg-status-warn-soft text-status-warn'
+              : band === 'ok'
+                ? 'bg-status-ok-soft text-status-ok'
+                : 'bg-surface-inset text-muted'}"
+          aria-label="延迟 {down ? '离线' : formatLatency(latency)}"
+          title={card.host.monitoring === 'ssh'
+            ? 'SSH 往返时延（经 SSH 会话测量，含跳板机）'
+            : `TCP 握手时延（端口 ${card.host.monitorPort ?? card.host.port}）`}
+        >
+          <Icon name={down ? 'offline' : band === 'warn' || band === 'crit' || band === 'off' ? 'warning' : 'zap'} size={12} />
+          <span class="tabular-nums">{down ? '离线' : formatLatency(latency)}</span>
+        </span>
+        {#if card.host.monitoring !== 'ssh'}
+          <span class="{infoPill} bg-surface-inset text-muted" aria-label="端口检测">
+            <Icon name="plug" size={12} />
+            <span>端口检测 :{card.host.monitorPort ?? card.host.port}</span>
+          </span>
+        {:else}
+          <span class="{infoPill} bg-surface-inset text-muted" aria-label="运行时间">
+            <Icon name="timer" size={12} />
+            <span>运行: {formatUptime(card.uptime)}</span>
+          </span>
+        {/if}
+      </div>
+
+      <!-- 5: the system on a line of its own: a readable icon and the whole name,
+           wrapping to two lines at most. Always present, so the cards line up. -->
+      {#if card.host.monitoring !== 'ssh'}
+        <p class="-mt-1 flex min-w-0 items-start gap-1.5 text-xs text-faint" aria-label="系统信息">
+          <span class="shrink-0"><Icon name="monitor" size={16} /></span>
+          <span class="min-w-0 leading-4">仅端口检测，不采集系统信息</span>
+        </p>
+      {:else}
+        <p
+          class="-mt-1 flex min-w-0 items-start gap-1.5 text-xs {card.osInfo ? 'text-muted' : 'text-faint'}"
+          aria-label="系统信息"
+          title={card.osInfo ?? undefined}
+        >
+          <span class="shrink-0 {card.osInfo ? 'text-fg' : ''}"><Icon name={osIcon(card.osInfo)} size={16} /></span>
+          <span class="line-clamp-2 min-w-0 break-words leading-4">{card.osInfo ?? '系统信息未知'}</span>
+        </p>
+      {/if}
+
+      <!-- 6: quick connect, the width of the card. -->
+      <div class="mt-auto">
+        <button
+          type="button"
+          class="inline-flex w-full min-w-0 items-center justify-center gap-2 rounded-xl border border-connect-border bg-connect-surface px-3 py-2.5 text-sm font-semibold text-connect transition-colors hover:bg-connect-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-connect"
+          title="快速连接 {card.host.name}"
+          aria-label="快速连接 {card.host.name}"
+          onclick={() => spawnSession(terminalAction.kind, card.host.name)}
+        >
+          <Icon name="link" size={17} />
+          快速连接
+        </button>
+      </div>
     </Surface>
   </div>
 {/snippet}
@@ -970,21 +1106,21 @@
 {:else if dialog?.kind === 'copyPassword'}
   {@const host = dialog.host}
   <PasswordCopyConfirm
+    hostName={host.name}
     onConfirm={() => void copyPassword(host.name)}
     onCancel={() => (dialog = null)}
   />
 {:else if dialog?.kind === 'delete'}
   {@const host = dialog.host}
-  <Modal label="Delete host" onClose={() => (dialog = null)}>
+  <Modal label="删除主机" onClose={() => (dialog = null)}>
     <div class="space-y-3 px-5 py-4">
-      <h2 class="text-sm font-semibold">Delete host</h2>
+      <h2 class="text-sm font-semibold">删除主机</h2>
       <p class="text-sm text-muted">
-        Delete “{host.name}”? This removes it from <span class="font-mono">hosts.toml</span>. If
-        your SSH config defines the same name, it comes back as an import.
+        确定删除“{host.name}”？它会从 <span class="font-mono">hosts.toml</span> 中移除；如果 SSH 配置里也有同名主机，会重新作为导入主机出现。
       </p>
       <div class="flex justify-end gap-2 pt-1">
-        <Button variant="ghost" onclick={() => (dialog = null)}>Cancel</Button>
-        <Button variant="primary" onclick={() => confirmDelete(host.name)}>Delete</Button>
+        <Button variant="ghost" onclick={() => (dialog = null)}>取消</Button>
+        <Button variant="primary" onclick={() => confirmDelete(host.name)}>删除</Button>
       </div>
     </div>
   </Modal>

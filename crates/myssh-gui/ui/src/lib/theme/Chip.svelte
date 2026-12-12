@@ -8,7 +8,7 @@
 
   const variants: Record<Variant, string> = {
     default: 'bg-surface-inset text-fg',
-    solid: 'bg-accent text-accent-fg',
+    solid: 'bg-primary text-primary-fg',
     outline: 'border border-default text-muted'
   };
 </script>

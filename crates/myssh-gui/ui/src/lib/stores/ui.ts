@@ -148,6 +148,23 @@ export function isStreamerChord(e: KeyboardEvent): boolean {
 
 export const streamerChordLabel = isMac ? '⌘⇧S' : 'Ctrl+Shift+S';
 
+/** Moves focus to the previous (-1) or next (1) pane of a split (2026-12-11): ⌘[ / ⌘]
+ *  on macOS, where ⌘ never reaches the shell; Ctrl+Alt+← / → elsewhere — not Ctrl+[,
+ *  which a terminal reads as Esc. 0 for any other key. Held keys repeat on purpose. */
+export function paneCycleStep(e: KeyboardEvent): -1 | 0 | 1 {
+  if (e.isComposing || e.shiftKey) return 0;
+  if (isMac) {
+    if (!e.metaKey || e.ctrlKey || e.altKey) return 0;
+    if (e.key === '[' || e.code === 'BracketLeft') return -1;
+    if (e.key === ']' || e.code === 'BracketRight') return 1;
+    return 0;
+  }
+  if (!e.ctrlKey || !e.altKey || e.metaKey) return 0;
+  return e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
+}
+
+export const paneCycleLabel = isMac ? '⌘[ / ⌘]' : 'Ctrl+Alt+← / →';
+
 /** A bare-letter dashboard hotkey (mirrors the TUI): no modifier, ignored while typing in
  *  an editable surface so it never eats a keystroke, and while any modal or the command
  *  palette is open so it never changes the view behind it. Terminal input is never

@@ -7,20 +7,30 @@
   import { onDestroy, type Snippet } from 'svelte';
   import { get } from 'svelte/store';
   import { dialogs } from '$lib/stores/dialogs';
+  import { shellCopy } from './shellCopy';
 
   let {
     label,
     onClose,
     backdropCloses = true,
+    size = 'default',
     children
-  }: { label: string; onClose: () => void; backdropCloses?: boolean; children: Snippet } = $props();
+  }: {
+    label: string;
+    onClose: () => void;
+    backdropCloses?: boolean;
+    size?: 'default' | 'wide';
+    children: Snippet;
+  } = $props();
 
   // Dialogs can stack (the passphrase prompt opens on its own over any other):
   // Escape closes only the top one, and the one opened last is drawn on top.
+  // Base layer 65 keeps modals above workspace dividers (z-45), palette/drag
+  // overlays (z-50), and context menus (z-60).
   const id = Symbol('dialog');
   dialogs.update((open) => [...open, id]);
   onDestroy(() => dialogs.update((open) => open.filter((d) => d !== id)));
-  const layer = $derived(50 + $dialogs.indexOf(id));
+  const layer = $derived(65 + $dialogs.indexOf(id));
 
   function onKeydown(e: KeyboardEvent): void {
     if (e.key === 'Escape' && get(dialogs).at(-1) === id) {
@@ -33,7 +43,7 @@
 <svelte:window onkeydown={onKeydown} />
 
 <div
-  class="fixed inset-0 flex items-start justify-center px-4 pt-[12vh]"
+  class="pointer-events-auto fixed inset-0 flex items-start justify-center px-4 pt-[12vh]"
   style="z-index: {layer};"
   role="dialog"
   aria-modal="true"
@@ -42,13 +52,16 @@
   <button
     type="button"
     tabindex="-1"
-    aria-label="Dismiss"
+    aria-label={$shellCopy.dismiss}
     class="absolute inset-0 bg-overlay"
     onclick={() => backdropCloses && onClose()}
   ></button>
 
   <div
-    class="relative flex max-h-[76vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-default bg-surface-raised shadow-soft"
+    class="relative flex w-full flex-col overflow-hidden rounded-2xl border border-default bg-surface-raised shadow-soft {size ===
+    'wide'
+      ? 'max-h-[84vh] max-w-4xl'
+      : 'max-h-[76vh] max-w-lg'}"
   >
     {@render children()}
   </div>

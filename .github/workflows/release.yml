@@ -258,10 +258,10 @@ jobs:
   # README and install.sh address every installer by a fixed name. GitHub
   # provides an SHA-256 digest per asset in the release metadata.
   publish:
-    name: Publish GitHub Release
+    name: Prepare GitHub Release draft
     needs: bundle-gui
-    # Only ever publish on a tag push — a manual dry run builds everything but
-    # skips this job. `needs` already skips it when bundling fails.
+    # A tag push prepares a draft with all installers attached for review and
+    # publication from GitHub Releases. A manual dry run skips this job.
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -301,7 +301,7 @@ jobs:
         with:
           name: mySSH ${{ github.ref_name }}
           body: ${{ steps.changelog.outputs.body }}
-          draft: false
+          draft: true
           prerelease: false
           fail_on_unmatched_files: true
           files: |

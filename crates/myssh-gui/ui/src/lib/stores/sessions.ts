@@ -58,18 +58,41 @@ export interface Session {
    *  first-output grace period have both elapsed; undefined for non-terminal
    *  sessions, where it has no meaning. */
   terminalExposed?: boolean;
+  /** A command to type into the terminal, with Enter, once it is first exposed —
+   *  how a "run in a terminal" template (a log follow) starts. Cleared once sent, so
+   *  a reconnect never runs it again. */
+  pendingInput?: string;
+  /** Which of the open sessions of this kind to this host it is, from 1. Fixed when
+   *  the session opens — closing #1 never turns #2 into #1 — and the smallest free
+   *  number is reused, so a second tab to a host reads `name #2` (2026-12-11). */
+  ordinal: number;
 }
 
-/** The visible session label: just the host name. The type (terminal/SFTP) is already
- *  carried by the row's type icon, so the text stays compact and readable at any width. */
-export function sessionLabel(s: Session): string {
-  return s.hostName;
+/** The smallest number from 1 not held by an open session of `kind` to `hostName`. */
+export function nextOrdinal(list: readonly Session[], kind: SessionKind, hostName: string): number {
+  const taken = new Set(list.filter((s) => s.kind === kind && s.hostName === hostName).map((s) => s.ordinal));
+  let n = 1;
+  while (taken.has(n)) n++;
+  return n;
 }
 
-/** The accessible/tooltip label: host + type, so hover and screen readers still convey
+/** The sidebar's terminal badge: connected terminal sessions, split panes included.
+ *  SFTP sessions and ones still connecting, failed or ended are not counted. */
+export function connectedTerminalCount(list: readonly Session[]): number {
+  return list.filter((s) => s.kind === 'terminal' && s.status === 'connected').length;
+}
+
+/** The visible session label: the host name, plus `#n` from the second session of
+ *  the same kind to that host on. The type (terminal/SFTP) is already carried by the
+ *  row's type icon, so the text stays compact and readable at any width. */
+export function sessionLabel(s: Pick<Session, 'hostName' | 'ordinal'>): string {
+  return s.ordinal > 1 ? `${s.hostName} #${s.ordinal}` : s.hostName;
+}
+
+/** The accessible/tooltip label: label + type, so hover and screen readers still convey
  *  the connection type the icon shows visually. */
 export function sessionTitle(s: Session): string {
-  return `${s.hostName} · ${s.kind}`;
+  return `${sessionLabel(s)} · ${s.kind}`;
 }
 
 function createSessions() {
@@ -77,15 +100,20 @@ function createSessions() {
   let nextId = 1;
   return {
     subscribe,
-    spawn(kind: SessionKind, hostName: string): Session {
-      const session: Session = {
-        id: nextId++,
-        kind,
-        hostName,
-        status: 'connecting',
-        connectLogs: []
-      };
-      update((list) => [...list, session]);
+    /** `ordinal` keeps a reconnected session's number; otherwise the smallest free one. */
+    spawn(kind: SessionKind, hostName: string, ordinal?: number): Session {
+      let session!: Session;
+      update((list) => {
+        session = {
+          id: nextId++,
+          kind,
+          hostName,
+          status: 'connecting',
+          connectLogs: [],
+          ordinal: ordinal ?? nextOrdinal(list, kind, hostName)
+        };
+        return [...list, session];
+      });
       return session;
     },
     /** Link a terminal to its companion SFTP tab for the split workspace view. */
@@ -125,6 +153,13 @@ function createSessions() {
       // session for anything but a genuine transition.
       update((list) =>
         list.map((s) => (s.id === id && s.terminalExposed !== value ? { ...s, terminalExposed: value } : s))
+      );
+    },
+    /** Set or clear `id`'s pending input. Same reference when unchanged, for the
+     *  reason `setTerminalExposed` gives. */
+    setPendingInput(id: number, input: string | undefined): void {
+      update((list) =>
+        list.map((s) => (s.id === id && s.pendingInput !== input ? { ...s, pendingInput: input } : s))
       );
     },
     setConnectProgress(id: number, stage: TerminalConnectStage, message: string): void {

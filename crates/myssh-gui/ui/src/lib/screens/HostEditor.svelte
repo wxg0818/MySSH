@@ -184,7 +184,7 @@
   const forwardGrid = 'grid grid-cols-[8.5rem,1fr,4.5rem,1.75rem] items-center gap-2';
   const smallBtn =
     'inline-flex items-center gap-1 rounded-full border border-default px-2 py-0.5 text-xs text-muted transition ' +
-    'hover:border-strong hover:bg-accent hover:text-accent-fg ' +
+    'hover:border-primary-border hover:bg-primary-soft hover:text-primary ' +
     'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
   const field =
     'w-full rounded-lg bg-surface-inset px-3 py-2 text-sm text-fg outline-none ' +
@@ -376,7 +376,7 @@
             fields.forwardAgent = !fields.forwardAgent;
           }}
           class="relative h-6 w-11 shrink-0 rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50 {fields.forwardAgent
-            ? 'bg-accent'
+            ? 'bg-primary'
             : 'bg-surface-inset'}"
         >
           <span
@@ -489,7 +489,7 @@
                 fields.tunnelAutostart = !fields.tunnelAutostart;
               }}
               class="relative h-6 w-11 shrink-0 rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {fields.tunnelAutostart
-                ? 'bg-accent'
+                ? 'bg-primary'
                 : 'bg-surface-inset'}"
             >
               <span
@@ -522,7 +522,7 @@
         class="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-full border px-5 py-2.5 text-sm font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:cursor-not-allowed disabled:opacity-50 {testState ===
           'success'
           ? 'border-status-ok text-status-ok hover:bg-surface-inset'
-          : 'border-strong text-fg hover:bg-accent hover:text-accent-fg'}"
+          : 'border-strong text-fg hover:border-primary-border hover:bg-primary-soft hover:text-primary'}"
         disabled={testing || saving}
         onclick={() => void testConnection()}
       >
