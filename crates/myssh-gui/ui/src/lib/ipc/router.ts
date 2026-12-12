@@ -26,6 +26,7 @@ import type {
 import { hosts } from '$lib/stores/hosts';
 import { statuses } from '$lib/stores/statuses';
 import { metrics, mergeMetrics } from '$lib/stores/metrics';
+import { latencies } from '$lib/stores/latency';
 import { services } from '$lib/stores/services';
 import { tunnels } from '$lib/stores/tunnels';
 import { snippetRun, reduceRunResult } from '$lib/stores/snippets';
@@ -53,6 +54,7 @@ export function applyHostsLoaded(payload: HostDto[]): void {
   const prune = <V>(m: Map<string, V>) => new Map([...m].filter(([name]) => names.has(name)));
   statuses.update(prune);
   metrics.update(prune);
+  latencies.update(prune);
   services.update(prune);
   tunnels.update(prune);
 }
@@ -62,6 +64,10 @@ export function applyHostStatusChanged(payload: {
   status: ConnectionStatusDto;
 }): void {
   statuses.update((m) => new Map(m).set(payload.hostName, payload.status));
+}
+
+export function applyHostLatencyUpdated(payload: { hostName: string; latencyMs: number | null }): void {
+  latencies.update((m) => new Map(m).set(payload.hostName, payload.latencyMs));
 }
 
 export function applyMetricsUpdated(payload: { hostName: string; metrics: MetricsDto }): void {
@@ -181,7 +187,7 @@ export function applySftpDisconnected(payload: SftpDisconnected): void {
 }
 
 export function applyFilePreview(payload: FilePreview): void {
-  sftp.setPreview(payload.sessionId, { path: payload.path, content: payload.content });
+  sftp.setPreview(payload.sessionId, { side: 'remote', path: payload.path, content: payload.content });
 }
 
 export function applyTransferProgress(payload: TransferProgressDto): void {

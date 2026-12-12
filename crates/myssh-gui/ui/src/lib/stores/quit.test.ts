@@ -16,7 +16,8 @@ const terminal = (status: Session['status']): Session => ({
   kind: 'terminal',
   hostName: 'web-1',
   status,
-  connectLogs: []
+  connectLogs: [],
+  ordinal: 1
 });
 
 describe('countLiveWork', () => {

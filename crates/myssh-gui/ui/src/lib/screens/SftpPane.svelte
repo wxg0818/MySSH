@@ -121,7 +121,7 @@
   aria-busy={pane.loading}
   data-pane={side}
   class="sftp-pane flex min-h-0 min-w-0 flex-1 flex-col transition
-    {dropActive ? 'bg-surface-inset ring-2 ring-inset ring-accent' : ''}"
+    {dropActive ? 'bg-primary-soft ring-2 ring-inset ring-primary' : ''}"
 >
   <header class="shrink-0 border-b border-default px-3 py-2.5">
     {#if showTitle || toolbar}
@@ -218,13 +218,13 @@
       <p class="px-2 py-6 text-center text-sm text-faint">Empty directory</p>
     {:else if visibleEntries.length > 0}
       <div
-        class="flex items-center gap-2 px-2 pb-1 pl-[2.125rem] text-[0.65rem] font-semibold uppercase
-          tracking-[0.12em] text-faint"
+        class="flex items-center gap-2 px-2 pb-1 pl-[2.125rem] text-[0.7rem] font-semibold
+          tracking-[0.06em] text-faint"
         aria-hidden="true"
       >
-        <span class="min-w-0 flex-1 pl-[1.4rem]">Name</span>
-        <span class="sftp-size shrink-0">Size</span>
-        <span class="sftp-modified {modifiedCol}">Modified</span>
+        <span class="min-w-0 flex-1 pl-[1.4rem]">名称</span>
+        <span class="sftp-size shrink-0">大小</span>
+        <span class="sftp-modified {modifiedCol}">修改时间</span>
       </div>
       <ul class="space-y-0.5 transition-opacity {pane.loading ? 'opacity-50' : ''}">
         {#each visibleEntries as entry, i (i)}
@@ -232,7 +232,7 @@
           {@const marked = pane.marked.has(entry.path)}
           {@const dropHere = dropActive && entry.isDir && dropDir === entry.path}
           <li
-            class="flex items-center gap-1.5 rounded {dropHere ? 'ring-2 ring-accent' : ''}"
+            class="flex items-center gap-1.5 rounded {dropHere ? 'ring-2 ring-primary' : ''}"
             data-dir-path={entry.isDir ? entry.path : undefined}
           >
             {#if isParent}
@@ -245,7 +245,7 @@
                 aria-label="Mark {entry.name}"
                 class="grid h-4 w-4 shrink-0 place-items-center rounded border transition
                   focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus
-                  {marked ? 'border-accent bg-accent text-accent-fg' : 'border-strong text-transparent'}"
+                  {marked ? 'border-primary bg-primary text-primary-fg' : 'border-strong text-transparent'}"
                 onclick={() => onToggleMark(entry.path)}
               >
                 {#if marked}<Icon name="check" size={11} />{/if}
@@ -253,7 +253,7 @@
             {/if}
             <button
               type="button"
-              class="{rowBase} text-muted hover:bg-surface-inset hover:text-fg"
+              class="{rowBase} text-muted hover:bg-primary-soft hover:text-fg"
               title={entry.name}
               onclick={() => (entry.isDir ? onNavigate(entry) : onPreview(entry))}
               onpointerdown={(e) => onDragStart?.(entry, e)}
@@ -277,8 +277,11 @@
               <span class="min-w-0 flex-1 truncate {entry.isDir ? 'font-medium text-fg' : ''}">
                 {entry.name}
               </span>
+              <!-- A folder reads 「文件夹」 in the size column (2026-12-11); `..` shows nothing. -->
               {#if !entry.isDir}
                 <span class="sftp-size shrink-0 tabular-nums text-xs text-faint">{formatBytes(entry.size)}</span>
+              {:else if !isParent}
+                <span class="sftp-size shrink-0 text-xs text-faint">文件夹</span>
               {/if}
               {#if !isParent}
                 <span

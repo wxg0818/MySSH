@@ -3,20 +3,22 @@
 // validation mirrors the TUI's `SnippetForm::to_snippet` so both frontends produce
 // the same `snippets.toml` shape.
 
-import type { SnippetDto, SnippetScopeDto } from '$lib/bindings';
+import type { HostDto, SnippetDto, SnippetScopeDto } from '$lib/bindings';
 
-/** The editable form fields (tags/params are comma-separated raw text). */
+/** The editable form fields (tags/params are comma-separated raw text; the target
+ *  hosts and host tags are picked, not typed). */
 export interface SnippetFormFields {
   name: string;
   command: string;
   scope: SnippetScopeDto;
-  host: string;
+  hosts: string[];
+  hostTags: string[];
   tags: string;
   params: string;
 }
 
 export function emptyForm(): SnippetFormFields {
-  return { name: '', command: '', scope: 'global', host: '', tags: '', params: '' };
+  return { name: '', command: '', scope: 'global', hosts: [], hostTags: [], tags: '', params: '' };
 }
 
 export function formFromSnippet(s: SnippetDto): SnippetFormFields {
@@ -24,9 +26,50 @@ export function formFromSnippet(s: SnippetDto): SnippetFormFields {
     name: s.name,
     command: s.command,
     scope: s.scope,
-    host: s.host ?? '',
+    hosts: fixedHosts(s),
+    hostTags: [...(s.hostTags ?? [])],
     tags: (s.tags ?? []).join(', '),
     params: (s.params ?? []).join(', ')
+  };
+}
+
+function distinct(values: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const v of values.map((x) => x.trim())) if (v && !out.includes(v)) out.push(v);
+  return out;
+}
+
+/** The hosts a snippet names outright (`host` and `hosts`), in order, once each —
+ *  `Snippet::fixed_hosts` in the core. */
+export function fixedHosts(s: Pick<SnippetDto, 'host' | 'hosts'>): string[] {
+  return distinct([...(s.host ? [s.host] : []), ...(s.hosts ?? [])]);
+}
+
+/** The hosts a host-scoped snippet runs on now: the named ones that still exist, then
+ *  every host carrying one of its tags, in host-list order, once each —
+ *  `Snippet::target_hosts` in the core. A global snippet names none. */
+export function resolveTargets(s: SnippetDto, known: readonly HostDto[]): string[] {
+  if (s.scope !== 'host') return [];
+  const out: string[] = [];
+  for (const name of fixedHosts(s)) {
+    if (known.some((h) => h.name === name) && !out.includes(name)) out.push(name);
+  }
+  const tags = s.hostTags ?? [];
+  for (const h of known) {
+    if (h.tags.some((t) => tags.includes(t)) && !out.includes(h.name)) out.push(h.name);
+  }
+  return out;
+}
+
+/** The sparse wire shape of a target set, as `Snippet::set_targets` stores it: one
+ *  host and no tag is the single `host` key older versions read. */
+function targetFields(hosts: string[], hostTags: string[]): Pick<SnippetDto, 'host' | 'hosts' | 'hostTags'> {
+  const h = distinct(hosts);
+  const t = distinct(hostTags);
+  if (h.length === 1 && t.length === 0) return { host: h[0] };
+  return {
+    ...(h.length ? { hosts: h } : {}),
+    ...(t.length ? { hostTags: t } : {})
   };
 }
 
@@ -37,21 +80,33 @@ function splitCsv(raw: string): string[] {
     .filter(Boolean);
 }
 
-export type FormResult = { ok: true; snippet: SnippetDto } | { ok: false; error: string };
+/** Wire-key prefix of the built-in templates (`TEMPLATE_PREFIX` in the core). */
+export const TEMPLATE_PREFIX = 'builtin:';
+export const RESERVED_PREFIX = TEMPLATE_PREFIX;
 
-/** Validate + build a `SnippetDto`, or return an error message. Mirrors the TUI's
- *  `to_snippet`: name and command are required; host is required when scope is
- *  'host' but kept if provided under 'global'; tags/params are split, trimmed, and
- *  dropped to `undefined` when empty (so the wire form stays sparse, §4.1). */
+/** Why a form did not validate; the editor shows it in the interface language. */
+export type FormError = 'nameEmpty' | 'commandEmpty' | 'hostRequired' | 'reservedPrefix';
+
+export type FormResult = { ok: true; snippet: SnippetDto } | { ok: false; error: FormError };
+
+/** Validate + build a `SnippetDto`, or return an error code. Mirrors the TUI's
+ *  `to_snippet`: name and command are required; at least one host or host tag is
+ *  required when scope is 'host' (kept if provided under 'global'); tags/params are
+ *  split, trimmed, and dropped to `undefined` when empty (so the wire form stays
+ *  sparse, §4.1). */
 export function formToSnippet(f: SnippetFormFields): FormResult {
   const name = f.name.trim();
-  if (!name) return { ok: false, error: 'Name cannot be empty' };
+  if (!name) return { ok: false, error: 'nameEmpty' };
+  // `builtin:` keys the read-only templates; the backend refuses it too.
+  if (name.startsWith(RESERVED_PREFIX)) {
+    return { ok: false, error: 'reservedPrefix' };
+  }
   const command = f.command.trim();
-  if (!command) return { ok: false, error: 'Command cannot be empty' };
+  if (!command) return { ok: false, error: 'commandEmpty' };
   const scope: SnippetScopeDto = f.scope === 'host' ? 'host' : 'global';
-  const host = f.host.trim();
-  if (scope === 'host' && !host) {
-    return { ok: false, error: "Host is required when scope is 'host'" };
+  const targets = targetFields(f.hosts, f.hostTags);
+  if (scope === 'host' && !targets.host && !targets.hosts && !targets.hostTags) {
+    return { ok: false, error: 'hostRequired' };
   }
   const tags = splitCsv(f.tags);
   const params = splitCsv(f.params);
@@ -61,11 +116,21 @@ export function formToSnippet(f: SnippetFormFields): FormResult {
       name,
       command,
       scope,
-      host: host || undefined,
+      ...targets,
       tags: tags.length ? tags : undefined,
       params: params.length ? params : undefined
     }
   };
+}
+
+/** The form with every `{{name}}` the command uses added to its params, once each,
+ *  after the ones already listed. Only plain names count, so docker's `{{.Names}}`
+ *  stays a literal. */
+export function withUsedParams(f: SnippetFormFields): SnippetFormFields {
+  const listed = splitCsv(f.params);
+  const used = [...f.command.matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1]);
+  const extra = used.filter((name, i) => !listed.includes(name) && used.indexOf(name) === i);
+  return extra.length ? { ...f, params: [...listed, ...extra].join(', ') } : f;
 }
 
 /** A snippet's declared parameter names (drives the run dialog's prompts). */

@@ -9,8 +9,10 @@
   import { theme } from '$lib/stores/theme';
   import { language } from '$lib/stores/language';
   import { streamerMode } from '$lib/stores/streamer';
-  import { refreshInterval, REFRESH_OPTIONS, maxSplits, MAX_SPLITS_MIN, MAX_SPLITS_MAX, showHiddenFiles } from '$lib/stores/settings';
+  import { refreshInterval, REFRESH_OPTIONS, maxSplits, MAX_SPLITS_MIN, MAX_SPLITS_MAX, showHiddenFiles, outputHighlight, hiddenAccess } from '$lib/stores/settings';
+  import { hiddenHosts } from '$lib/stores/hiddenHosts';
   import WheelPicker from '$lib/components/WheelPicker.svelte';
+  import HighlightRules from '$lib/components/HighlightRules.svelte';
   import { traySupport, trayBehavior } from '$lib/stores/tray';
   import { confirmQuit } from '$lib/stores/quit';
   import { isMac } from '$lib/platform';
@@ -88,7 +90,7 @@
   const seg =
     'rounded-lg px-3 py-1.5 text-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
   const segState = (active: boolean): string =>
-    active ? 'bg-accent text-accent-fg' : 'text-muted hover:bg-surface-inset hover:text-fg';
+    active ? 'bg-primary-soft text-primary' : 'text-muted hover:bg-surface-inset hover:text-fg';
 
   const COPY = {
     en: {
@@ -103,6 +105,10 @@
       languageHint: 'The interface follows the selected language.',
       current: 'Current',
       privacy: 'Privacy',
+      sidebar: 'Sidebar',
+      hiddenAccess: 'Show "Hidden hosts"',
+      hiddenAccessHint: 'When off, the sidebar has no Hidden hosts and host cards cannot hide a host.',
+      hiddenAccessKept: (count: number) => `${count} ${count === 1 ? 'host is' : 'hosts are'} still hidden.`,
       streamer: 'Streamer mode',
       streamerHint: 'Mask host addresses with realistic fakes, so real IPs stay off-screen while recording.',
       dashboard: 'Dashboard',
@@ -111,7 +117,10 @@
       splitting: 'Terminal panes',
       maxSplits: 'Max splits per tab',
       maxSplitsHint: 'Once a tab reaches this many splits — row or column combined — its split buttons disable automatically.',
-      fileBrowser: 'File browser',
+      terminal: 'Terminal',
+      outputHighlight: 'Highlight output',
+      outputHighlightHint: 'Colours log levels, times, IDs, addresses and errors in plain output. The remote output is not changed, and copies come out as sent.',
+    fileBrowser: 'File browser',
       showHiddenFiles: 'Show hidden files',
       showHiddenFilesHint: 'Names starting with a dot (.bashrc, .ssh) in SFTP listings. Off by default.',
       window: 'Window',
@@ -149,6 +158,10 @@
       languageHint: '界面将使用所选语言。',
       current: '当前',
       privacy: '隐私',
+      sidebar: '侧边栏',
+      hiddenAccess: '显示「隐藏主机」',
+      hiddenAccessHint: '关闭后，侧边栏不显示隐藏主机，卡片菜单也不能隐藏主机。',
+      hiddenAccessKept: (count: number) => `${count} 台主机仍处于隐藏状态。`,
       streamer: '演示模式',
       streamerHint: '录制时使用虚拟地址遮盖真实主机地址。',
       dashboard: '仪表盘',
@@ -157,7 +170,10 @@
       splitting: '终端分屏',
       maxSplits: '最多分屏次数',
       maxSplitsHint: '同一个标签的分屏次数（横向、纵向合并计算）达到此上限后，分屏按钮会自动禁用。',
-      fileBrowser: '文件浏览',
+      terminal: '终端',
+      outputHighlight: '输出高亮',
+      outputHighlightHint: '按规则给日志级别、时间、ID、IP 和错误着色，不修改远端输出，复制出来仍是原文。默认开启。',
+    fileBrowser: '文件浏览',
       showHiddenFiles: '显示隐藏文件',
       showHiddenFilesHint: 'SFTP 文件列表中以点开头的文件（.bashrc、.ssh 等）。默认关闭。',
       window: '窗口',
@@ -219,6 +235,20 @@
           </button>
         </div>
       </div>
+      <!-- Sidebar (2026-12-11): whether 隐藏主机 is offered at all, default on. Off
+           takes the sidebar entry, the card's 隐藏 and 已隐藏 N 台 away together;
+           hosts already hidden stay hidden. -->
+      <p class="mb-1 mt-5 text-xs font-medium text-faint">{copy.sidebar}</p>
+      {@render traySwitch(
+        copy.hiddenAccess,
+        copy.hiddenAccessHint,
+        $hiddenAccess,
+        true,
+        () => hiddenAccess.toggle()
+      )}
+      {#if !$hiddenAccess && $hiddenHosts.length > 0}
+        <p class="mt-1.5 text-xs text-status-warn" role="status">{copy.hiddenAccessKept($hiddenHosts.length)}</p>
+      {/if}
     </Surface>
 
     <!-- Language -->
@@ -263,7 +293,7 @@
           aria-label={copy.streamer}
           onclick={() => streamerMode.toggle()}
           class="relative h-6 w-11 shrink-0 rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {$streamerMode
-            ? 'bg-accent'
+            ? 'bg-primary'
             : 'bg-surface-inset'}"
         >
           <span
@@ -336,6 +366,19 @@
          (myssh-core's do_list_dir/list_local_dir) never filters dotfiles itself;
          this toggle just decides whether SftpPane.svelte shows them (2026-12-02,
          "默认就会显示隐藏文件 在系统设置增加开关 默认关闭"). -->
+    <!-- Terminal (2026-12-11): local highlighting of plain log lines. -->
+    <Surface class="p-5">
+      <h2 class="mb-3 text-sm font-semibold">{copy.terminal}</h2>
+      {@render traySwitch(
+        copy.outputHighlight,
+        copy.outputHighlightHint,
+        $outputHighlight,
+        true,
+        () => outputHighlight.toggle()
+      )}
+      <HighlightRules active={$outputHighlight} />
+    </Surface>
+
     <Surface class="p-5">
       <h2 class="mb-3 text-sm font-semibold">{copy.fileBrowser}</h2>
       {@render traySwitch(
@@ -404,7 +447,7 @@
             disabled={!updateConfig}
             onclick={toggleCheckOnStartup}
             class="relative h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {updateConfig?.checkOnStartup
-              ? 'bg-accent'
+              ? 'bg-primary'
               : 'bg-surface-inset'}"
           >
             <span
@@ -429,7 +472,7 @@
           </div>
           <button
             type="button"
-            class="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-strong px-4 py-1.5 text-sm text-fg transition hover:bg-accent hover:text-accent-fg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+            class="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-strong px-4 py-1.5 text-sm text-fg transition hover:border-primary-border hover:bg-primary-soft hover:text-primary disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
             disabled={check.kind === 'checking'}
             onclick={checkNow}
           >
@@ -473,7 +516,7 @@
       disabled={!enabled}
       onclick={toggle}
       class="relative h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {on
-        ? 'bg-accent'
+        ? 'bg-primary'
         : 'bg-surface-inset'}"
     >
       <span

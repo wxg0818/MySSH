@@ -31,6 +31,27 @@
   --connect-border: #bad2f5;
   --connect-surface: #f0f6ff;
   --connect-hover: #d1e4ff;
+  /* Solid blue for the few filled actions and selected states (2026-12-11 redesign:
+     a fully selected host group, a checked host, Add host). */
+  --primary: #2563eb;
+  --primary-fg: #ffffff;
+  /* The selected state's light blue (a checked host row, a fully selected group). */
+  --primary-soft: #e8f0fe;
+  --primary-hl: #d6e4fd;
+  --primary-border: #bcd0fb;
+  --status-ok-soft: #e6f4ec;
+  --status-warn-soft: #fbf1de;
+  --status-crit-soft: #fbe8e6;
+  /* Output-highlight colours: the light terminal palette (terminalTheme.ts), for the
+     Settings preview and swatches (2026-12-11). */
+  --hl-red: #c0392b;
+  --hl-green: #1e824c;
+  --hl-yellow: #b7791f;
+  --hl-blue: #2f6feb;
+  --hl-magenta: #8250df;
+  --hl-cyan: #1b7c83;
+  --hl-gray: #5b6066;
+  --hl-pink: #9a5cf0;
   --resource-cpu: #087b86;
   --resource-memory: #ad2d80;
   --resource-disk: #a65b00;
@@ -60,6 +81,23 @@
   --connect-border: #4b77b3;
   --connect-surface: #1b2d45;
   --connect-hover: #274f80;
+  --primary: #3b82f6;
+  --primary-fg: #ffffff;
+  --primary-soft: rgba(59, 130, 246, 0.18);
+  --primary-hl: rgba(59, 130, 246, 0.28);
+  --primary-border: rgba(59, 130, 246, 0.45);
+  --status-ok-soft: rgba(95, 208, 138, 0.14);
+  --status-warn-soft: rgba(232, 193, 90, 0.14);
+  --status-crit-soft: rgba(240, 119, 119, 0.14);
+  /* Output-highlight colours: the dark terminal palette (terminalTheme.ts). */
+  --hl-red: #f07777;
+  --hl-green: #5fd08a;
+  --hl-yellow: #e8c15a;
+  --hl-blue: #7aa2f7;
+  --hl-magenta: #bb9af7;
+  --hl-cyan: #7dcfff;
+  --hl-gray: #8a929c;
+  --hl-pink: #d0b8ff;
   --resource-cpu: #57c9d1;
   --resource-memory: #ed87cc;
   --resource-disk: #f2ad52;
@@ -111,7 +149,8 @@ textarea {
   -webkit-user-select: text;
 }
 
+/* Light blue, not an ink block (2026-12-11). */
 ::selection {
-  background: var(--accent);
-  color: var(--accent-fg);
+  background: var(--primary-hl);
+  color: var(--text);
 }

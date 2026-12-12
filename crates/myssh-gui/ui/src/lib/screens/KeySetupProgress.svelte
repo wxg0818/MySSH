@@ -65,7 +65,7 @@
           </div>
           <div class="h-1.5 overflow-hidden rounded-full bg-surface-inset">
             <div
-              class="h-full rounded-full bg-accent transition-[width] duration-300"
+              class="h-full rounded-full bg-primary transition-[width] duration-300"
               style="width: {total ? Math.round((index / total) * 100) : 0}%"
             ></div>
           </div>

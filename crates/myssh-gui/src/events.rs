@@ -23,6 +23,15 @@ pub struct HostStatusChanged {
     pub status: ConnectionStatusDto,
 }
 
+/// A host's round-trip latency, sent every poll cycle (tech-gui.md §4.3).
+/// `latencyMs: null` means the last probe got no answer.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct HostLatencyUpdated {
+    pub host_name: String,
+    pub latency_ms: Option<f64>,
+}
+
 /// A fresh metrics sample for a host (tech-gui.md §4.3).
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type, tauri_specta::Event)]
 #[serde(rename_all = "camelCase")]

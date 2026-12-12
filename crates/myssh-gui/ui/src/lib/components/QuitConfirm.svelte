@@ -77,7 +77,7 @@
     <h2 class="text-sm font-semibold">{copy.title}</h2>
     <p class="text-sm text-muted">{copy.body(summary)}</p>
     <label class="flex items-center gap-2 text-sm text-muted">
-      <input type="checkbox" class="accent-accent" bind:checked={dontAsk} />
+      <input type="checkbox" class="accent-primary" bind:checked={dontAsk} />
       {copy.dontAskAgain}
     </label>
     {#if $traySupport.available}

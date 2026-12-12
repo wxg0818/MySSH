@@ -7,22 +7,25 @@
   import { openExternal } from '$lib/ipc/openExternal';
   import { lastError } from '$lib/stores/notifications';
 
+  import { shellCopy } from './shellCopy';
+
   type Link = { icon: IconName; title: string; locator: string; url: string };
 
-  const links: Link[] = [
+  const copy = $derived($shellCopy);
+  const links: Link[] = $derived([
     {
       icon: 'star',
-      title: 'Star it on GitHub',
+      title: copy.about.star,
       locator: 'github.com/wxg0818/MySSH',
       url: 'https://github.com/wxg0818/MySSH'
     },
     {
       icon: 'download',
-      title: 'View MySSH releases',
+      title: copy.about.releases,
       locator: 'github.com/wxg0818/MySSH/releases',
       url: 'https://github.com/wxg0818/MySSH/releases/latest'
     }
-  ];
+  ]);
 
   async function go(url: string): Promise<void> {
     try {
@@ -33,13 +36,13 @@
   }
 </script>
 
-<Modal label="Support MySSH" onClose={support.close}>
+<Modal label={copy.support} onClose={support.close}>
   <div class="relative p-6">
     <button
       type="button"
       class="absolute right-4 top-4 rounded-full p-1.5 text-muted transition hover:bg-surface-inset hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
-      title="Close"
-      aria-label="Close"
+      title={copy.about.close}
+      aria-label={copy.about.close}
       onclick={support.close}
     >
       <Icon name="close" size={16} />
@@ -51,15 +54,14 @@
     </div>
 
     <h2 class="text-xl font-light leading-snug">
-      Free and <span class="font-bold">open source</span>, forever.
+      {copy.about.headlineBefore}<span class="font-bold">{copy.about.headlineStrong}</span>{copy.about.headlineAfter}
     </h2>
     <p class="mt-3 text-sm leading-relaxed text-muted">
-      No paid tiers, no ads, no upsells. I build MySSH in the open and I do not plan to
-      monetize it.
+      {copy.about.body}
     </p>
 
     <p class="mt-5 text-[11px] font-medium uppercase tracking-[0.18em] text-faint">
-      Two small things help it grow
+      {copy.about.helps}
     </p>
 
     <div class="mt-2.5 space-y-2.5">

@@ -531,6 +531,16 @@ impl GuiState {
         }
     }
 
+    /// Enqueue a command to a live SFTP session, reporting an error if the session
+    /// does not exist or cannot accept the command.
+    pub fn try_send_sftp(&self, session_id: SessionId, cmd: SftpCommand) -> Result<(), String> {
+        let guard = self.sftp.lock().expect("sftp lock poisoned");
+        let manager = guard
+            .get(&session_id)
+            .ok_or_else(|| "SFTP session is not connected".to_string())?;
+        manager.try_send(cmd).map_err(|e| e.to_string())
+    }
+
     /// Cancel the transfer a live SFTP session is running; unknown ids are a no-op.
     pub fn cancel_sftp(&self, session_id: SessionId) {
         if let Some(manager) = self

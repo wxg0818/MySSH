@@ -27,8 +27,8 @@
     'disabled:cursor-not-allowed disabled:opacity-50';
 
   const variants: Record<Variant, string> = {
-    primary: 'bg-accent text-accent-fg px-7 py-2.5 hover:opacity-90 active:scale-[0.98]',
-    secondary: 'border border-strong text-fg px-7 py-2.5 hover:bg-accent hover:text-accent-fg',
+    primary: 'bg-primary text-primary-fg px-7 py-2.5 hover:opacity-90 active:scale-[0.98]',
+    secondary: 'border border-strong text-fg px-7 py-2.5 hover:border-primary-border hover:bg-primary-soft hover:text-primary',
     ghost: 'text-muted px-4 py-2.5 hover:bg-surface-inset hover:text-fg',
     icon: 'text-muted h-9 w-9 hover:bg-surface-inset hover:text-fg'
   };

@@ -11,9 +11,9 @@ import type { Theme } from '$lib/stores/theme';
 const dark: ITheme = {
   background: '#212121', // --surface (dark)
   foreground: '#e4e7ec', // paper, softened for sustained reading
-  cursor: '#ffffff', // --accent (dark)
-  cursorAccent: '#212121',
-  selectionBackground: 'rgba(255, 255, 255, 0.18)',
+  cursor: '#3b82f6', // --primary (dark): a blue block, not a white one (2026-12-11)
+  cursorAccent: '#ffffff',
+  selectionBackground: 'rgba(59, 130, 246, 0.3)',
   black: '#3a3f45',
   red: '#f07777', // --status-crit (dark)
   green: '#5fd08a', // --status-ok (dark)
@@ -35,9 +35,9 @@ const dark: ITheme = {
 const light: ITheme = {
   background: '#ffffff', // --surface (light)
   foreground: '#212121', // ink
-  cursor: '#212121', // --accent (light)
+  cursor: '#2563eb', // --primary (light): a blue block, not a black one (2026-12-11)
   cursorAccent: '#ffffff',
-  selectionBackground: 'rgba(33, 33, 33, 0.15)',
+  selectionBackground: 'rgba(37, 99, 235, 0.18)',
   black: '#212121',
   red: '#c0392b', // --status-crit (light)
   green: '#1e824c', // --status-ok (light)

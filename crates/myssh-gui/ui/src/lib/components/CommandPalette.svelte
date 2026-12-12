@@ -144,7 +144,7 @@
 
   const rowBase = 'flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm transition';
   const rowState = (active: boolean): string =>
-    active ? 'bg-accent text-accent-fg' : 'text-muted hover:bg-surface-inset hover:text-fg';
+    active ? 'bg-primary-soft text-primary' : 'text-muted hover:bg-surface-inset hover:text-fg';
   const sectionHead = 'px-3 pb-1 pt-2 text-[11px] font-medium uppercase tracking-[0.18em] text-faint';
 </script>
 

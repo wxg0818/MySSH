@@ -7,7 +7,7 @@ import { openHostFiles } from './helpers/dashboard';
 // commands fire the stamped `sftp-*` events the per-session forwarder would emit, and a
 // transfer holds at a progress tick until `__completeTransfer()` fires its op-done — so
 // the live progress bar is deterministically observable. Both spawn paths (a card's
-// `files`, and the SFTP spawner via the host picker) are load-bearing for the stage.
+// `files`, and returning to an open session via the navigator) exercise the normal UI.
 const HOSTS = [
   { name: 'web-1', hostname: 'web-1.example.com', user: 'deploy', port: 22, tags: ['prod'], source: 'manual', hasKey: true, localForwards: [], tunnelAutostart: false, forwardAgent: false },
   { name: 'db-1', hostname: 'db-1.example.com', user: 'root', port: 22, tags: [], source: 'manual', hasKey: false, localForwards: [], tunnelAutostart: false, forwardAgent: false }
@@ -72,6 +72,8 @@ async function boot(
       const remoteListings: string[] = [];
       const cancels: number[] = [];
       const closes: number[] = [];
+      const deletes: string[] = [];
+      (win as { __deletes?: string[] }).__deletes = deletes;
       (win as { __downloads?: string[] }).__downloads = downloads;
       (win as { __uploads?: string[] }).__uploads = uploads;
       (win as { __uploadSources?: string[] }).__uploadSources = uploadSources;
@@ -217,6 +219,14 @@ async function boot(
               });
               return Promise.resolve(null);
             }
+            case 'sftp_delete': {
+              const { sessionId, path } = args as { sessionId: number; path: string };
+              deletes.push(path);
+              const dir = parentOf(path);
+              remote[dir] = (remote[dir] ?? []).filter((e) => e.path !== path);
+              setTimeout(() => fireEvent('sftp-op-done', { sessionId, ok: true }), 0);
+              return Promise.resolve(null);
+            }
             case 'sftp_cancel': {
               // As the core does: the session's running transfer stops and says so.
               const { sessionId } = args as { sessionId: number };
@@ -258,12 +268,16 @@ async function boot(
   );
 
   await page.goto('/');
-  await expect(page.getByText('2 hosts')).toBeVisible();
+  await expect(page.getByLabel('主机统计')).toContainText('全部主机: 2');
 }
 
 // Fire the oldest pending transfer's op-done.
 async function complete(page: Page): Promise<void> {
   await page.evaluate(() => (window as unknown as { __completeTransfer: () => void }).__completeTransfer());
+}
+
+function deletes(page: Page): Promise<string[]> {
+  return page.evaluate(() => (window as unknown as { __deletes: string[] }).__deletes);
 }
 
 function downloads(page: Page): Promise<string[]> {
@@ -486,6 +500,28 @@ test('an empty remote directory can still create a folder from its context menu'
   await expect(remote.getByTitle('logs', { exact: true })).toBeVisible();
 });
 
+// 2026-12-11: a folder has a blue icon and reads 「文件夹」 in the size column; the
+// header is Chinese; a marked row's checkbox is blue, not the black accent.
+test('folders stand out in the file list, under a Chinese header', async ({ page }) => {
+  await boot(page);
+  await openHostFiles(page, 'web-1');
+  const remote = page.getByRole('region', { name: 'web-1' });
+  await expect(remote.getByText('config.yml')).toBeVisible();
+  await expect(remote.getByText('名称', { exact: true })).toBeVisible();
+  await expect(remote.getByText('大小', { exact: true })).toBeVisible();
+
+  const folder = remote.getByTitle('var', { exact: true });
+  await expect(folder).toContainText('文件夹');
+  await expect(folder.locator('span.text-primary').first()).toBeVisible();
+  const file = remote.getByTitle('config.yml', { exact: true });
+  await expect(file).not.toContainText('文件夹');
+
+  const mark = remote.getByRole('checkbox', { name: 'Mark var' });
+  await mark.click();
+  await expect(mark).toHaveClass(/bg-primary/);
+  await expect(mark).not.toHaveClass(/bg-accent/);
+});
+
 test('Download chooses a local folder for selected files and folders', async ({ page }) => {
   await boot(page);
   await openHostFiles(page, 'web-1');
@@ -554,6 +590,46 @@ test('a chosen folder with a matching local item asks before replacing it', asyn
   await complete(page);
 });
 
+test('Delete asks first, and Cancel keeps the file', async ({ page }) => {
+  await boot(page);
+  await openHostFiles(page, 'web-1');
+  const remote = page.getByRole('region', { name: 'web-1' });
+  await expect(remote.getByText('config.yml')).toBeVisible();
+
+  await contextAction(page, remote, 'config.yml', 'Delete');
+  const confirm = page.getByRole('dialog', { name: 'Delete from the server?' });
+  await expect(confirm).toContainText('This deletes web-1 → config.yml. It cannot be undone.');
+  // Cancel holds the focus, so a stray Enter keeps the file.
+  await expect(confirm.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(confirm).toHaveCount(0);
+  expect(await deletes(page)).toEqual([]);
+
+  await contextAction(page, remote, 'config.yml', 'Delete');
+  await confirm.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect.poll(() => deletes(page)).toEqual(['/config.yml']);
+});
+
+test('deleting several items lists them once and notes the folder limit', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('myssh-language', 'zh-CN'));
+  await boot(page);
+  await openHostFiles(page, 'web-1');
+  const remote = page.getByRole('region', { name: 'web-1' });
+  await expect(remote.getByText('config.yml')).toBeVisible();
+
+  await remote.getByRole('checkbox', { name: 'Mark config.yml' }).click();
+  await remote.getByRole('checkbox', { name: 'Mark var' }).click();
+  await contextMarkedAction(page, remote, '删除');
+  const confirm = page.getByRole('dialog', { name: '确认删除远程文件' });
+  await expect(confirm).toContainText('将从 web-1 删除以下 2 项，此操作无法撤销。');
+  await expect(confirm.getByText('config.yml')).toBeVisible();
+  await expect(confirm.getByText('var', { exact: true })).toBeVisible();
+  await expect(confirm).toContainText('只能删除空文件夹');
+
+  await confirm.getByRole('button', { name: '删除', exact: true }).click();
+  await expect.poll(() => deletes(page)).toEqual(['/config.yml', '/var']);
+});
+
 test('cancelling the folder chooser or failing to inspect it starts no download', async ({ page }) => {
   await boot(page);
   await openHostFiles(page, 'web-1');
@@ -606,7 +682,12 @@ test('a folder choice is discarded if its SFTP tab was hidden while the chooser 
   )).toBe('function');
   await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
   await expect(remote).toBeHidden();
-  await page.getByRole('button', { name: 'web-1 · sftp', exact: true }).click();
+  await page.keyboard.press('Control+k');
+  await page
+    .getByRole('dialog', { name: 'Command palette' })
+    .getByRole('textbox')
+    .fill('web-1');
+  await page.keyboard.press('Enter');
   await page.evaluate(async () => {
     (window as unknown as { __finishDownloadChoice: () => void }).__finishDownloadChoice();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -812,6 +893,7 @@ test('a Replace prompt left for another tab is dropped, not brought back', async
 test('a listed name that is not one plain name is refused, the rest downloads', async ({
   page
 }) => {
+  await page.addInitScript(() => localStorage.setItem('myssh-show-hidden-files', 'true'));
   await boot(page);
   await openHostFiles(page, 'web-1');
   const remotePane = page.getByRole('region', { name: 'web-1' });
@@ -881,7 +963,7 @@ test('a date stays on one line, and the column gives way in a narrow window', as
 
   await page.setViewportSize({ width: 900, height: 720 });
   await expect(date).toBeHidden();
-  await expect(remotePane.getByText('Modified', { exact: true })).toBeHidden();
+  await expect(remotePane.getByText('修改时间', { exact: true })).toBeHidden();
 });
 
 async function centre(locator: Locator): Promise<{ x: number; y: number }> {
@@ -1224,16 +1306,26 @@ test('a drag lets go when its tab is hidden (§2 exactly-one-active)', async ({ 
   await expect(page.getByLabel('transfer progress')).toHaveCount(0);
 });
 
-test('action-first: the SFTP spawner opens the host picker, then a live session', async ({
+test('the command palette returns to an open SFTP session and keeps its directory', async ({
   page
 }) => {
   await boot(page);
+  await openHostFiles(page, 'web-1');
+  const remote = page.getByRole('region', { name: 'web-1' });
+  await remote.getByTitle('var', { exact: true }).click();
+  await expect(remote.getByText('ok.log')).toBeVisible();
 
-  await page.getByRole('button', { name: 'SFTP', exact: true }).click();
-  await page.getByRole('dialog').getByText('web-1', { exact: true }).click();
+  await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
+  await expect(remote).toBeHidden();
+  await page.keyboard.press('Control+k');
+  await page
+    .getByRole('dialog', { name: 'Command palette' })
+    .getByRole('textbox')
+    .fill('web-1');
+  await page.keyboard.press('Enter');
 
-  await expect(page.getByRole('button', { name: 'web-1 · sftp', exact: true })).toBeVisible();
-  await expect(page.getByRole('region', { name: 'web-1' }).getByText('config.yml')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'web-1 · sftp', exact: true })).toHaveAttribute('aria-current', 'true');
+  await expect(remote.getByText('ok.log')).toBeVisible();
 });
 
 test('Windows: the local pane switches drives, and downloads land on the chosen one', async ({

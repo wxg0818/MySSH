@@ -56,6 +56,9 @@
   import { statuses } from '$lib/stores/statuses';
   import { streamerMode } from '$lib/stores/streamer';
   import SplitTargetPicker from './SplitTargetPicker.svelte';
+  import QuickCommandMenu from './QuickCommandMenu.svelte';
+  import { snippetCopy } from '$lib/screens/snippetCopy';
+  import { loadSnippets, loadTemplates } from '$lib/stores/snippetActions';
 
   let {
     splitSessionId = null
@@ -64,12 +67,31 @@
   } = $props();
 
   // Which of the two split popovers (if either) is open — mirrors
-  // PaneToolbar.svelte's own `Popover` union, narrowed to just the split case
-  // since this component has no snippets popover of its own.
+  // PaneToolbar.svelte's own `Popover` union, narrowed to just the split case.
   let splitPopover = $state<'row' | 'column' | null>(null);
+  // 快捷指令 (2026-12-11): fills a saved snippet or built-in template into the
+  // focused terminal pane without running it (QuickCommandMenu.svelte). Shown only
+  // when the focused pane is a terminal; both lists load each time it opens, so it
+  // never depends on the Snippets screen having been visited.
+  let quickOpen = $state(false);
+  const focusedTerminal = $derived(
+    splitSessionId == null
+      ? undefined
+      : $sessions.find((s) => s.id === splitSessionId && s.kind === 'terminal')
+  );
 
   function toggleSplitPopover(direction: 'row' | 'column'): void {
+    quickOpen = false;
     splitPopover = splitPopover === direction ? null : direction;
+  }
+
+  function toggleQuickMenu(): void {
+    splitPopover = null;
+    quickOpen = !quickOpen;
+    if (quickOpen) {
+      void loadSnippets();
+      void loadTemplates();
+    }
   }
 
   // Same live-subscription trick PaneToolbar.svelte uses: `splitTargetsFor`/
@@ -127,6 +149,24 @@
   >
     <Icon name="plus" size={14} />
   </button>
+  {#if focusedTerminal}
+    <div class="relative">
+      <button
+        type="button"
+        class="{btn} {quickOpen ? 'bg-connect-surface text-connect' : ''}"
+        title={$snippetCopy.quickCommands}
+        aria-label={$snippetCopy.quickCommands}
+        aria-haspopup="dialog"
+        aria-expanded={quickOpen}
+        onclick={toggleQuickMenu}
+      >
+        <Icon name="snippets" size={14} />
+      </button>
+      {#if quickOpen}
+        <QuickCommandMenu session={focusedTerminal} onClose={() => (quickOpen = false)} />
+      {/if}
+    </div>
+  {/if}
   {#if splitSessionId != null}
     <!-- Captured as a plain local (same pattern, and same reason, as
          SessionBar.svelte's own `{@const sessionId = tabMenu.sessionId}`):
@@ -208,4 +248,9 @@
   </button>
 </div>
 
-<svelte:window onclick={() => (splitPopover = null)} />
+<svelte:window
+  onclick={() => {
+    splitPopover = null;
+    quickOpen = false;
+  }}
+/>

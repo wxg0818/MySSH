@@ -14,7 +14,8 @@
   import { xtermTheme } from '$lib/theme/terminalTheme';
   import { sessions, type Session } from '$lib/stores/sessions';
   import { hosts } from '$lib/stores/hosts';
-  import { closeSession, reconnectSession } from '$lib/stores/navigation';
+  import { canCyclePanes, closeSession, reconnectSession } from '$lib/stores/navigation';
+  import type { Snippet } from 'svelte';
   import {
     terminalConnectProgressDidMap,
     terminalDidExit,
@@ -23,7 +24,17 @@
   import { lastError } from '$lib/stores/notifications';
   import { dialogs } from '$lib/stores/dialogs';
   import { palette } from '$lib/stores/palette';
-  import { isStreamerChord } from '$lib/stores/ui';
+  import { isStreamerChord, paneCycleStep } from '$lib/stores/ui';
+  import { outputHighlight } from '$lib/stores/settings';
+  import { compiledHighlightRules } from '$lib/stores/highlightRules';
+  import { OutputHighlighter } from './terminalHighlight';
+  import { shellCopy } from '$lib/components/shellCopy';
+  import {
+    prepareFill,
+    registerTerminalSink,
+    setAlternateScreen,
+    wouldRunLines
+  } from '$lib/stores/terminalInput';
   import { activeEntity } from '$lib/stores/activeEntity';
   import { maskText } from '$lib/stores/streamer';
   import { Icon } from '$lib/theme';
@@ -57,7 +68,9 @@
     active,
     focused = active,
     sidePanelOpen = false,
-    sidePanelWidth = DEFAULT_PANEL_WIDTH
+    sidePanelWidth = DEFAULT_PANEL_WIDTH,
+    framed = false,
+    header
   }: {
     session: Session;
     /** Rendered in a visible position — may be one of several panes visible at
@@ -72,6 +85,12 @@
     sidePanelOpen?: boolean;
     /** Width percentage reserved for the paired SFTP directory panel. */
     sidePanelWidth?: number;
+    /** A pane of a split group (2026-12-11): drawn as an inset rounded card whose
+     *  frame turns blue while it is the `focused` pane. */
+    framed?: boolean;
+    /** The pane header (PaneHeader.svelte), drawn above the terminal. Its height comes
+     *  out of the terminal's own box, which the ResizeObserver below refits. */
+    header?: Snippet;
   } = $props();
 
   const CONNECT_STAGES = [
@@ -202,6 +221,19 @@
     if (lastReportedExposed === terminalExposed) return;
     lastReportedExposed = terminalExposed;
     sessions.setTerminalExposed(session.id, terminalExposed);
+  });
+
+  // A "run in a terminal" template (2026-12-11, a log follow) leaves its command on
+  // the session: type it, with Enter, the first time the real terminal is exposed —
+  // after Ready and the connect overlay, so nothing reaches a login or auto-login
+  // prompt — then clear it, so a reconnect does not run it again.
+  let pendingInputSent = false;
+  $effect(() => {
+    const command = session.pendingInput;
+    if (!command || pendingInputSent || !terminalExposed || termId == null || ended()) return;
+    pendingInputSent = true;
+    sendInput(ENCODER.encode(`${command}\r`));
+    sessions.setPendingInput(session.id, undefined);
   });
 
   function cancelConnection(): void {
@@ -519,6 +551,16 @@
   let frontendReady = $state(false);
   let themeUnsub: (() => void) | undefined;
   let resizeObserver: ResizeObserver | undefined;
+  // Output highlighting (2026-12-11): remote bytes are decoded as a stream — a
+  // character split across two chunks stays whole — and plain log lines coloured
+  // before xterm draws them (terminalHighlight.ts). Off in Settings means drawn as
+  // sent; the highlighter keeps following the stream either way.
+  const outputTextDecoder = new TextDecoder();
+  const highlighter = new OutputHighlighter();
+  // One subscription, so the rules are compiled once per Settings change, not per flush.
+  let highlightRuleSet = get(compiledHighlightRules);
+  const unsubscribeHighlightRules = compiledHighlightRules.subscribe((rules) => (highlightRuleSet = rules));
+  let unregisterSink: (() => void) | undefined;
   let fitScheduled = false;
   // The top-edge fade dissolves scrolled output into the top edge, but never the live
   // prompt: after `clear`/Ctrl+L the cursor homes to the top, so the fade must lift
@@ -566,6 +608,10 @@
         fontFamily: MONO,
         fontSize: 13,
         cursorBlink: true,
+        // The pane without the keyboard shows a hollow cursor (2026-12-11), so in a
+        // split the pane that will take the next keystroke is plain to see.
+        cursorStyle: 'block',
+        cursorInactiveStyle: 'outline',
         scrollback: 5000
       });
       fitAddon = new FitAddon();
@@ -613,7 +659,13 @@
         pendingOutputChunks = [];
         pendingOutputBytes = 0;
         observeOutput(merged);
-        term.write(merged, () => {
+        const text = highlighter.push(
+          outputTextDecoder.decode(merged, { stream: true }),
+          get(outputHighlight),
+          inAlternateScreen(),
+          highlightRuleSet
+        );
+        term.write(text, () => {
           if (destroyed) return;
           syncScrolled();
           scheduleSuggestionPosition();
@@ -703,6 +755,12 @@
         // The streamer chord belongs to the window (AppShell), never to the shell, where
         // a ^S would stop its output.
         if (isStreamerChord(e)) return false;
+        // The pane-cycle chord (⌘[ / ⌘], Ctrl+Alt+←/→) also belongs to the window
+        // (AppShell) while the tab is split; outside a split it is the shell's.
+        if (paneCycleStep(e) !== 0 && canCyclePanes()) {
+          e.preventDefault();
+          return false;
+        }
         if (isCopyShortcut(e, isMac)) {
           e.preventDefault();
           if (term?.hasSelection()) {
@@ -797,6 +855,24 @@
       });
       term.onBinary((data) => sendInput(Uint8Array.from(data, (ch) => ch.charCodeAt(0) & 0xff)));
 
+      // The session bar's 快捷指令 fill (2026-12-11): a command typed at the cursor
+      // through xterm's own paste — after whatever is already on the line, bracketed
+      // when the shell asked for it — and never Enter, so the user runs it. Refused
+      // while a full-screen program owns the screen, or when a multi-line command
+      // would run line by line without bracketed paste.
+      suggestionDisposables.push(
+        term.buffer.onBufferChange((buf) => setAlternateScreen(session.id, buf.type === 'alternate'))
+      );
+      unregisterSink = registerTerminalSink(session.id, (text) => {
+        const t = term;
+        if (!t || ended() || inAlternateScreen()) return 'unavailable';
+        const filled = prepareFill(text);
+        if (wouldRunLines(filled, t.modes.bracketedPasteMode)) return 'multiline';
+        t.paste(filled);
+        requestAnimationFrame(() => t.focus());
+        return 'ok';
+      });
+
       resizeObserver = new ResizeObserver(() => scheduleFit());
       resizeObserver.observe(container);
 
@@ -830,6 +906,9 @@
     suggestionDisposables = [];
     themeUnsub?.();
     resizeObserver?.disconnect();
+    unregisterSink?.();
+    unsubscribeHighlightRules();
+    setAlternateScreen(session.id, false);
     // Idempotent: a remote-exit teardown already dropped this id backend-side (§3.4).
     if (termId != null) {
       void terminalClose(termId).catch(() => {}).finally(() => socket?.close());
@@ -867,17 +946,20 @@
      its own keyboard equivalent -- xterm's own focusable textarea remains the
      real control the user interacts with. -->
 <div
-  class="absolute inset-y-0 left-0 overflow-hidden bg-surface
-    right-0 {active ? '' : 'hidden'}"
-  style:right={sidePanelOpen && active ? `${sidePanelWidth}%` : '0%'}
+  class="absolute overflow-hidden bg-surface {framed
+    ? `bottom-1 left-1 top-1 rounded-xl border-[1.5px] transition-colors ${focused ? 'border-primary' : 'border-default'}`
+    : 'inset-y-0 left-0'} {active ? 'flex flex-col' : 'hidden'}"
+  style:right={framed ? '0.25rem' : sidePanelOpen && active ? `${sidePanelWidth}%` : '0%'}
+  data-pane-focused={framed && focused ? 'true' : undefined}
   onclick={focusOnBlankPaneClick}
   role="presentation"
 >
+  {@render header?.()}
 
   <!-- Inset via this wrapper, not the xterm host: padding on the element xterm mounts
        into makes FitAddon over-size, sliding the last row under the status bar. The top
        inset clears the macOS traffic-light strip; the bottom gap clears the footer. -->
-  <div class="h-full w-full" style="padding: 0.75rem 0.5rem 1rem;">
+  <div class="min-h-0 w-full flex-1" style:padding={header ? '0.5rem 0.5rem 0.75rem' : '0.75rem 0.5rem 1rem'}>
     <div bind:this={terminalFrame} class="relative h-full w-full">
       <!-- Plan-1 (方案一，2026-12-04): the host xterm mounts into stays opacity-gated
            by `terminalExposed`, not merely "underneath" the connect overlay below —
@@ -908,7 +990,7 @@
           class="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-surface p-6"
           role="dialog"
           aria-modal="true"
-          aria-label="SSH connection progress"
+          aria-label={$shellCopy.connectProgress}
         >
           <div class="pointer-events-auto w-full max-w-2xl rounded-2xl border border-default bg-surface-raised p-5 shadow-soft">
             <div class="flex items-start justify-between gap-4">
@@ -1052,7 +1134,7 @@
               role="option"
               aria-selected={historyNavigationActive && index === suggestionIndex}
               class="truncate rounded-lg px-2.5 py-2 font-mono {historyNavigationActive && index === suggestionIndex
-                ? 'bg-accent text-accent-fg'
+                ? 'bg-primary-soft text-primary'
                 : 'text-muted'}"
             >
               {suggestion.command}

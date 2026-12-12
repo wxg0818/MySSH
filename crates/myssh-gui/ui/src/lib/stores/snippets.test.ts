@@ -115,3 +115,20 @@ describe('reduceRunResult', () => {
     expect(reduceRunResult(null, result({}))).toBeNull();
   });
 });
+
+describe('snippet run label', () => {
+  beforeEach(() => snippetRun.set(null));
+
+  it('keeps a template display name beside its builtin key', () => {
+    beginRun('builtin:svc.restart', ['web-1'], '重启服务');
+    expect(get(snippetRun)?.snippetName).toBe('builtin:svc.restart');
+    expect(get(snippetRun)?.label).toBe('重启服务');
+  });
+
+  it('adds no label when it would only repeat the name', () => {
+    beginRun('deploy', ['web-1'], 'deploy');
+    expect(get(snippetRun)).not.toHaveProperty('label');
+    beginRun('deploy', ['web-1']);
+    expect(get(snippetRun)).not.toHaveProperty('label');
+  });
+});

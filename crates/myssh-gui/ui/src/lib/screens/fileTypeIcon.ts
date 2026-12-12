@@ -44,6 +44,73 @@ const LOG_EXT = new Set(['log']);
  *  is no syntax to highlight for these in the preview modal either way. */
 const CERT_EXT = new Set(['pem', 'crt', 'cer', 'key', 'pub', 'p12', 'pfx', 'csr']);
 
+/** Upper bound for opening a file in the online text editor (matches backend 1 MiB cap). */
+export const MAX_INLINE_EDIT_BYTES = 1024 * 1024;
+
+/** Known binary / non-text extensions that should not offer inline text editing. */
+const NON_EDITABLE_EXT = new Set([
+  ...ARCHIVE_EXT,
+  ...IMAGE_EXT,
+  'pdf',
+  'exe',
+  'dll',
+  'so',
+  'dylib',
+  'dmg',
+  'pkg',
+  'deb',
+  'rpm',
+  'jar',
+  'war',
+  'ear',
+  'class',
+  'wasm',
+  'o',
+  'a',
+  'bin',
+  'iso',
+  'img',
+  'mp3',
+  'mp4',
+  'mov',
+  'avi',
+  'mkv',
+  'wav',
+  'flac',
+  'ogg',
+  'webm',
+  'woff',
+  'woff2',
+  'ttf',
+  'otf',
+  'eot',
+  'db',
+  'sqlite',
+  'sqlite3',
+  'pyc',
+  'pyo',
+  'p12',
+  'pfx',
+  'doc',
+  'docx',
+  'xls',
+  'xlsx',
+  'ppt',
+  'pptx'
+]);
+
+/** Whether an SFTP entry can be opened in the online syntax-highlighted editor.
+ *  Known code/config formats always qualify (within the size limit); unknown
+ *  extensions qualify unless they belong to a known binary category, with the
+ *  backend still enforcing strict UTF-8 / no-NUL / 1 MiB validation on read. */
+export function isEditableFile(name: string, isDir: boolean, size?: number): boolean {
+  if (isDir) return false;
+  if (size != null && size > MAX_INLINE_EDIT_BYTES) return false;
+  if (detectLanguage(name) !== 'text') return true;
+  const ext = extensionOf(name);
+  return !NON_EDITABLE_EXT.has(ext);
+}
+
 function extensionOf(name: string): string {
   const base = baseName(name).toLowerCase();
   const dot = base.lastIndexOf('.');
@@ -109,6 +176,8 @@ const ICON_COLOR: Partial<Record<IconName, string>> = {
  *  `''` for `folder`/the generic `'file'` fallback -- both keep inheriting the
  *  row's own color (muted, or fg on hover) exactly as before this feature. */
 export function fileIconColorClass(name: string, isDir: boolean): string {
-  if (isDir) return '';
+  // Folders are blue (2026-12-11) so they stand apart from files at a glance; the
+  // name keeps its dark bold, so it never reads as a link.
+  if (isDir) return 'text-primary';
   return ICON_COLOR[fileIconName(name, isDir)] ?? '';
 }

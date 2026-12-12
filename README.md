@@ -1,12 +1,14 @@
 <div align="center">
 
+**English** · [简体中文](README.zh-CN.md)
+
 # MySSH
 
 ### Every server you manage, in one window. Dashboard, terminal, SFTP, snippets.
 
-<img src="assets/gui.webp" alt="MySSH desktop dashboard with host groups, status and quick-connect buttons" width="900">
+<img src="assets/gui.webp" alt="MySSH dashboard with host status, latency and uptime" width="900">
 
-<sub>MySSH v0.6.0 with example hosts and data.</sub>
+<sub>Example hosts and data.</sub>
 
 [![Downloads](https://img.shields.io/github/downloads/wxg0818/MySSH/total?label=total%20installs&color=2ea44f)](https://github.com/wxg0818/MySSH/releases)
 [![Latest release](https://img.shields.io/github/v/release/wxg0818/MySSH?label=latest)](https://github.com/wxg0818/MySSH/releases/latest)
@@ -16,6 +18,7 @@
 
 **[Install](#install)** •
 **[Features](#what-it-does)** •
+**[Shortcuts](#shortcuts)** •
 **[SSH keys](#ssh-key-setup)** •
 **[Comparison](#comparison)** •
 **[TUI version](#the-tui-version)**
@@ -26,7 +29,7 @@
 
 ## Install
 
-Sign in to GitHub with an account that can access this repository and download your desktop installer from [**Releases**](https://github.com/wxg0818/MySSH/releases/latest). For the terminal app, see [The TUI version](#the-tui-version).
+Download your desktop installer from [**Releases**](https://github.com/wxg0818/MySSH/releases/latest). For the terminal app, see [The TUI version](#the-tui-version).
 
 | Platform | File |
 |----------|------|
@@ -37,12 +40,9 @@ Sign in to GitHub with an account that can access this repository and download y
 
 ### Homebrew on macOS
 
-Install the MySSH desktop app from this repository's Homebrew tap. GitHub CLI uses an account with access to `wxg0818/MySSH` to clone the tap and download the release.
+Install the MySSH desktop app from this repository's Homebrew tap.
 
 ```bash
-brew install gh
-gh auth login --hostname github.com --git-protocol https
-gh auth setup-git --hostname github.com
 brew tap wxg0818/myssh https://github.com/wxg0818/MySSH.git
 brew install --cask wxg0818/myssh/myssh
 ```
@@ -57,20 +57,27 @@ MySSH itself runs without an account and reads your existing `~/.ssh/config`, in
 
 ## What it does
 
-Add a server once and see its connection status, address, uptime and system on the dashboard. Quick connect opens a PTY terminal with a resizable remote file browser and live CPU, memory and disk usage. The card menu also provides editing, cloning and file management.
+Add a server once and the dashboard shows whether it is up, how quickly it answers, how long it has been running and what it runs. Quick connect opens a real terminal with the server's CPU, memory and disk beside it and a remote file browser you can resize.
 
 ### Live dashboard
-Cards show each host's connection status, address, uptime and operating system. Use the sidebar to filter by a saved host group. In View options, group the grid by tag or change its sort order. Drag a server name to set your own order. CPU, memory and disk usage appear beside the terminal after connecting.
+Host cards show connection status, a copyable address and latency, plus uptime and the operating system when available. The header counts all, online, alerting and offline hosts. Set a host's group and tags straight from its card, filter by group, group by tag, sort, or drag a name to set your own order. MySSH measures SSH latency on the monitoring connection it already holds. For a port check, it measures the TCP handshake.
 
-### Real terminals
-Switch between open PTY sessions in the Connections bar at the top of the workspace. A session stays open while you work in the dashboard. Follow the SSH connection progress, inspect its logs, cancel a pending connection or retry after a failure.
+### Terminals and split panes
+Full PTY sessions in tabs, split side by side or top to bottom. Each pane has a header with its host and `user@address`. In a split, the pane that takes your keystrokes has a blue frame and a solid cursor; the others show a hollow one. Move between panes with ⌘[ / ⌘] (Ctrl+Alt+← / → on Windows and Linux); those keys never reach the shell. A second session to the same host is numbered `web-01 #2` and keeps its number. The sidebar counts connected terminals, and the status bar names the focused pane and its latency.
 
-Split a tab side by side or top to bottom, drag the divider to resize panes, or use the terminal's full-screen view. Press Esc to leave full-screen view. The split limit is under **Settings → Terminal panes → Max splits per tab**.
+<img src="assets/terminal.webp" alt="MySSH split terminal panes with highlighted log output" width="900">
 
-<img src="assets/terminal.webp" alt="MySSH Connections bar above a live SSH terminal and its remote file browser and resource cards" width="900">
+### Output highlighting
+Logs that are plain text on the server get colour on your screen: log levels, timestamps, UUIDs, IP addresses, URLs, Java stack frames, exceptions and words such as `failed` or `ok`. Each built-in group can be switched off. Add your own rules in Settings — a regular expression, a colour, bold or underline, the matched text or the whole line — and try them on a log of your own before saving. Copying gives back the text exactly as the server sent it, and full-screen programs such as vim, top and less are left alone. Rules export and import as JSON, so they move between machines.
+
+<img src="assets/highlight.webp" alt="Terminal output highlighting rules and preview in MySSH settings" width="900">
 
 ### Two panel SFTP
-Open file management from the host card's menu to see local files on the left and remote files on the right. Select files and folders to transfer, drag them between panels, or drop local files from your file manager onto the remote panel. The transfer view shows progress, and each file row shows when it was last modified.
+Local on the left, remote on the right. Select files and folders to transfer them in batches, drag them from one side to the other, or drop files from your file manager onto the remote pane. The file list shows modification times, and a progress bar tracks transfers. Edit local or remote UTF-8 text files up to 1 MiB in place. When you delete remote files, MySSH lists the items for confirmation.
+
+Remote saving uses atomic replacement and requires an SFTP server that supports `posix-rename@openssh.com` and permits creating a temporary file in the target directory.
+
+<img src="assets/demo.gif" alt="MySSH demo opening a terminal from the dashboard, then editing a remote file in the docked SFTP browser" width="900">
 
 You can browse remote directories while a file downloads. Large files use concurrent SFTP reads. To tune a new SFTP session, add these values to `config.toml` in your MySSH config directory:
 
@@ -82,20 +89,44 @@ download_concurrency = 16
 
 The chunk size is clamped to 32–256 KiB and further reduced to the server's reported limits. Servers that do not report a read limit use requests of at most 64 KiB. Concurrency is clamped to 1–32 simultaneous reads per file.
 
-### Snippets
-Save the commands you paste every week. Pick a snippet, tick the hosts to send it to, and it runs on all of them at once. Snippets take parameters, so `sudo systemctl restart {{service}}` asks you for the name.
+### Snippets and templates
+Save the commands you paste every week. Snippets take parameters, so `sudo systemctl restart {{service}}` asks you for the name. Run one on many hosts at once — pick them one by one, by dashboard group, or by tag, so hosts you tag later are included — and read each host's output in the results panel.
+
+MySSH ships 26 templates for system checks, services, logs, networking and containers. Template parameters are shell-quoted. Templates marked as changing the host show a warning before they run. The live container log template opens a terminal tab for each selected host, up to five at a time. To customize a built-in template, copy it to your snippets.
+
+In a terminal, **Quick commands** in the tab bar lists your snippets and the built-in templates. Pick a command to fill the focused pane's prompt, then press Enter when you are ready to run it.
+
+<img src="assets/snippets.webp" alt="Built-in snippet templates" width="900">
 
 ### Search everything
-Press ⌘K on macOS or Ctrl+K on Windows and Linux to find hosts and open sessions. Press Enter to open the selected host or switch to the selected session.
+Press ⌘K on macOS or Ctrl+K on Windows and Linux to search hosts and open sessions. Press Enter to connect to the selected host or switch to the selected session.
+
+### Hidden hosts
+Hide a host that keeps failing to connect, such as an old alias in `~/.ssh/config`, from the dashboard, global search and split-pane picker. Restore it from Hidden hosts. You can hide the Hidden hosts page and the dashboard action in Settings.
 
 ### Streamer mode
-Press ⌘⇧S on macOS or Ctrl+Shift+S on Windows and Linux to mask host addresses displayed by the app. Remote command output is displayed as received.
+Masks host addresses in the interface while you record a demo or share your screen (⌘⇧S on macOS, Ctrl+Shift+S on Windows and Linux).
 
-### Themes and settings
-Switch between light and dark themes from the sidebar. Settings includes English and Simplified Chinese, a wheel picker for the dashboard auto-refresh interval, and a hidden-files toggle for the file browser.
+### Themes and languages
+Light and dark themes, switched from the sidebar. The interface follows your system language, English or Simplified Chinese, unless you pick one in Settings.
 
 ### Small
 An earlier M4 Mac comparison reported around 130 MB of RAM for MySSH and 649 MB for Termius. These figures have not been remeasured for the current version; see the [comparison](#comparison).
+
+---
+
+## Shortcuts
+
+| Action | macOS | Windows / Linux |
+|---|---|---|
+| Search hosts and sessions | ⌘K | Ctrl+K |
+| Collapse or expand the sidebar | ⌘B | Ctrl+B |
+| Close the current tab | ⌘W | — (Ctrl+W stays the shell's delete-word) |
+| Previous / next pane in a split | ⌘[ / ⌘] | Ctrl+Alt+← / → |
+| Copy the terminal selection | ⌘C | Ctrl+Shift+C |
+| Streamer mode | ⌘⇧S | Ctrl+Shift+S |
+| Refresh metrics (dashboard) | R | R |
+| Group by tag (dashboard) | G | G |
 
 ---
 
@@ -103,9 +134,9 @@ An earlier M4 Mac comparison reported around 130 MB of RAM for MySSH and 649 MB 
 
 Password auth on a fresh VPS is the thing you always mean to fix and never do. MySSH does it in one click.
 
-Open the key setup action from the menu of a host you added, review the changes, and confirm with **Set up key login**. MySSH generates or reuses an Ed25519 key, adds its public key to `authorized_keys`, and verifies key authentication with a fresh connection. It then attempts to disable SSH password login for the server when the account has passwordless `sudo`.
+Open the key setup action for a host you added, review the changes, and confirm with **Set up key login**. MySSH generates or reuses an Ed25519 key, adds the public key to `authorized_keys`, and verifies key authentication with a fresh connection. It then attempts to disable SSH password login when the account has passwordless `sudo`.
 
-Before editing `sshd_config`, MySSH saves a backup on the server. If the server configuration change fails, MySSH attempts to restore the backup and reports the outcome in the setup dialog. Your private key stays on your machine.
+MySSH backs up `sshd_config` before editing it. If the server configuration change fails, MySSH attempts to restore the backup and reports the result. Your private key stays on your machine.
 
 The code lives in [`crates/myssh-core/src/ssh/key_setup.rs`](crates/myssh-core/src/ssh/key_setup.rs). Read it before you point this at production. That is the whole point of shipping it open source.
 
@@ -123,7 +154,7 @@ The figures below are previously documented measurements on an M4 Mac with both 
 | Processes | 4 | 9 | 1 |
 | Live metrics dashboard | ✅ | ✅ | ❌ |
 | Two panel SFTP | ✅ | ✅ | ❌ |
-| Snippets and broadcast | ✅ | ✅ | ❌ |
+| Snippets on many hosts | ✅ | ✅ | ❌ |
 | One click key setup | ✅ | ❌ | ❌ |
 | Account required | ❌ | ✅ | ❌ |
 | Telemetry | ❌ | ✅ | ❌ |
@@ -140,10 +171,10 @@ Build the terminal version from this repository with Cargo or Nix.
 
 ![MySSH TUI dashboard with example hosts](assets/tui.webp)
 
-Same engine underneath: the repo is a cargo workspace where `crates/myssh-core` holds the logic and the frontends sit on top. Dashboard, SFTP, snippets, multi session tabs, fuzzy search, plus four themes (`default`, `dracula`, `nord`, `gruvbox`) and remappable keys in `config.toml`.
+Same engine underneath: the repo is a cargo workspace where `crates/myssh-core` holds the logic and the frontends sit on top. Dashboard, SFTP, snippets, multi session tabs, fuzzy search, plus four themes (`default`, `dracula`, `nord`, `gruvbox`) and remappable keys in `config.toml`. Split panes, Quick commands, output highlighting and hidden hosts are in the desktop app only.
 
 ```bash
-# From an authenticated checkout
+# From a local checkout
 cargo install --locked --path crates/myssh-tui
 nix run .
 ```

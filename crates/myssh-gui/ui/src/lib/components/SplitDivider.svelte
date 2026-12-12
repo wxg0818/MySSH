@@ -128,9 +128,9 @@
     class:bg-connect-surface={dragging}
   ></span>
   <span
-    class="pointer-events-none absolute border-strong transition-colors group-hover:border-accent {direction === 'row'
+    class="pointer-events-none absolute border-strong transition-colors group-hover:border-primary {direction === 'row'
       ? 'inset-y-0 left-1/2 w-0 -translate-x-1/2 border-l-2'
       : 'inset-x-0 top-1/2 h-0 -translate-y-1/2 border-t-2'}"
-    class:border-accent={dragging}
+    class:border-primary={dragging}
   ></span>
 </div>

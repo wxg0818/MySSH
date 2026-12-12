@@ -29,9 +29,14 @@ interface Transfer {
 }
 
 /** A file preview (a remote `file-preview` event, or a local read) shown in a modal. */
-interface Preview {
+interface PreviewTarget {
+  side: PaneSide;
   path: string;
+}
+
+interface Preview extends PreviewTarget {
   content: string;
+  size: number;
 }
 
 /** The `sftp-op-done` error of a cancelled transfer, in the core's words. */
@@ -55,6 +60,7 @@ export interface SftpSession {
   pending: PendingOp[];
   transfer?: Transfer;
   preview?: Preview;
+  previewRequest?: PreviewTarget & { size: number };
   /** The last operation error, surfaced in the UI until the next successful action. */
   error?: string;
   /** Pane(s) to re-list once `pending` drains (a mutation changed the FS); the
@@ -299,11 +305,18 @@ function createSftp() {
     opDone(id: number, ok: boolean, error?: string): void {
       mut(id, (s) => applyOpDone(s, ok, error));
     },
-    setPreview(id: number, preview: Preview): void {
-      mut(id, (s) => ({ ...s, preview }));
+    beginPreview(id: number, side: PaneSide, path: string, size: number): void {
+      mut(id, (s) => ({ ...s, preview: undefined, previewRequest: { side, path, size } }));
+    },
+    setPreview(id: number, result: PreviewTarget & { content: string }): void {
+      mut(id, (s) => {
+        const request = s.previewRequest;
+        if (request?.side !== result.side || request.path !== result.path) return s;
+        return { ...s, preview: { ...result, size: request.size }, previewRequest: undefined };
+      });
     },
     clearPreview(id: number): void {
-      mut(id, (s) => ({ ...s, preview: undefined }));
+      mut(id, (s) => ({ ...s, preview: undefined, previewRequest: undefined }));
     },
     clearRefresh(id: number): void {
       mut(id, (s) => ({ ...s, refresh: undefined }));

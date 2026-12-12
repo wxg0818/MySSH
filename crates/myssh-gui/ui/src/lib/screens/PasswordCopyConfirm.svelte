@@ -7,9 +7,10 @@
   import { Button, Icon } from '$lib/theme';
 
   let {
+    hostName,
     onConfirm,
     onCancel
-  }: { onConfirm: () => void; onCancel: () => void } = $props();
+  }: { hostName?: string; onConfirm: () => void; onCancel: () => void } = $props();
 
   let actions = $state<HTMLElement>();
   onMount(() => actions?.querySelector('button')?.focus());
@@ -21,7 +22,13 @@
       <span class="mt-0.5 text-status-warn"><Icon name="warning" size={18} /></span>
       <div class="min-w-0 space-y-1">
         <h2 class="text-sm font-semibold">确认复制密码</h2>
-        <p class="text-sm text-muted">密码将写入到系统剪贴板，请确认当前为安全环境。</p>
+        <p class="text-sm text-muted">
+          {#if hostName}
+            将复制 <span class="font-mono text-fg">{hostName}</span> 的密码到系统剪贴板，请确认当前为安全环境。
+          {:else}
+            密码将写入到系统剪贴板，请确认当前为安全环境。
+          {/if}
+        </p>
       </div>
       <button
         type="button"

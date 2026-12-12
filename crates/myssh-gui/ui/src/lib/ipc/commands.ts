@@ -8,6 +8,7 @@ import type {
   HostGroupDto,
   HostInputDto,
   SnippetDto,
+  SnippetTemplateDto,
   TerminalOpenDto,
   TraySupportDto,
   UpdateConfigDto,
@@ -18,6 +19,12 @@ export async function listHosts(): Promise<HostDto[]> {
   const res = await commands.listHosts();
   if (res.status === 'error') throw new Error(res.error.message);
   return res.data;
+}
+
+/** Set a host's dashboard group (`null`: none) and tags; reload the hosts after. */
+export async function setHostMeta(name: string, groupId: string | null, tags: string[]): Promise<void> {
+  const res = await commands.setHostMeta(name, groupId, tags);
+  if (res.status === 'error') throw new Error(res.error.message);
 }
 
 export async function listHostGroups(): Promise<HostGroupDto[]> {
@@ -80,6 +87,23 @@ export async function listSnippets(): Promise<SnippetDto[]> {
   const res = await commands.listSnippets();
   if (res.status === 'error') throw new Error(res.error.message);
   return res.data;
+}
+
+/** A terminal-run template's command, values quoted, ready to type at a prompt. */
+export async function renderSnippetTemplate(
+  key: string,
+  params: Record<string, string>
+): Promise<string> {
+  const res = await commands.renderSnippetTemplate(key, params);
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
+/** The built-in snippet templates; run one by its `key`. */
+export async function listSnippetTemplates(): Promise<SnippetTemplateDto[]> {
+  const res = await commands.listSnippetTemplates();
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data ?? [];
 }
 
 /** Upsert one snippet by name and persist the whole list. */
@@ -188,6 +212,23 @@ export async function sftpPreview(sessionId: number, path: string): Promise<void
   if (res.status === 'error') throw new Error(res.error.message);
 }
 
+/** Read a full remote UTF-8 text file (up to 1 MiB) for inline editing. */
+export async function sftpReadFile(sessionId: number, path: string): Promise<string> {
+  const res = await commands.sftpReadFile(sessionId, path);
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
+/** Overwrite a remote UTF-8 text file from inline editing (up to 1 MiB). */
+export async function sftpWriteFile(
+  sessionId: number,
+  path: string,
+  content: string
+): Promise<void> {
+  const res = await commands.sftpWriteFile(sessionId, path, content);
+  if (res.status === 'error') throw new Error(res.error.message);
+}
+
 /** Cancel the session's running transfer; its `sftp-op-done` says it was cancelled. */
 export async function sftpCancel(sessionId: number): Promise<void> {
   const res = await commands.sftpCancel(sessionId);
@@ -217,6 +258,19 @@ export async function previewLocalFile(path: string): Promise<string> {
   const res = await commands.previewLocalFile(path);
   if (res.status === 'error') throw new Error(res.error.message);
   return res.data;
+}
+
+/** Read a full local UTF-8 text file (up to 1 MiB) for inline editing. */
+export async function readLocalFile(path: string): Promise<string> {
+  const res = await commands.readLocalFile(path);
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
+/** Overwrite a local UTF-8 text file from inline editing (up to 1 MiB). */
+export async function writeLocalFile(path: string, content: string): Promise<void> {
+  const res = await commands.writeLocalFile(path, content);
+  if (res.status === 'error') throw new Error(res.error.message);
 }
 
 /** Start auto SSH-key setup for a host; progress + the outcome arrive as `key-setup-*`

@@ -3,11 +3,13 @@
 //! - [`app_config`]  — main `~/.config/myssh/config.toml`
 //! - [`ssh_config`]  — parser for `~/.ssh/config`
 //! - [`snippets`]    — `~/.config/myssh/snippets.toml`
+//! - [`snippet_templates`] — the built-in snippet templates (`assets/snippet_templates.toml`)
 //!
 //! Top-level functions in this module handle loading and persisting the
 //! host list (`hosts.toml`).
 
 pub mod app_config;
+pub mod snippet_templates;
 pub mod snippets;
 pub mod ssh_config;
 
