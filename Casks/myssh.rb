@@ -2,9 +2,9 @@ cask "myssh" do
   arch arm: "aarch64", intel: "x86_64"
 
   # The optional second component identifies a rebuild of the same app version.
-  version "0.6.0,1"
-  sha256 arm:   "5566f95f11c5c7ac14a223a8505c2de6bd1431e5c1e475aa2e8aaba3ee49420d",
-         intel: "808a171fc68f2576e665ab003b97b5bad5d219ed6ee964638790c340a9974589"
+  version "0.7.0"
+  sha256 arm:   "4b696f9068e1154a8d47974d4371c757367f60e40ccf9b80b785e08bcd721e69",
+         intel: "9d23b6b3c8a741f06ae9b522330079ed8ee7d1f0fad93d2f0a4c559d7ee41ab5"
 
   # Include the rebuild in the cache key so Homebrew fetches the updated DMG.
   revision_query = version.csv.second ? "?revision=#{version.csv.second}" : ""
