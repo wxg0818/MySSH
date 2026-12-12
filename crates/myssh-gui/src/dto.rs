@@ -5,6 +5,9 @@
 use serde::{Deserialize, Serialize};
 
 use myssh_core::config::app_config::UpdateConfig;
+use myssh_core::config::snippet_templates::{
+    RunMode, SnippetTemplate, TemplateCategory, TemplateParam, TEMPLATE_PREFIX,
+};
 use myssh_core::config::snippets::{Snippet, SnippetScope};
 use myssh_core::config::HostGroup;
 use myssh_core::event::{
@@ -271,10 +274,62 @@ pub struct SnippetDto {
     pub scope: SnippetScopeDto,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// More hosts, for a snippet that targets several (see `Snippet::set_targets`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<Vec<String>>,
+    /// Host tags resolved at run time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_tags: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub params: Option<Vec<String>>,
+}
+
+/// Category of a built-in snippet template, mirrors
+/// `myssh_core::config::snippet_templates::TemplateCategory`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum TemplateCategoryDto {
+    System,
+    Service,
+    Logs,
+    Network,
+    Container,
+}
+
+/// How a built-in template runs: one-shot, or typed into a new terminal tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum TemplateRunModeDto {
+    Exec,
+    Terminal,
+}
+
+/// One parameter of a built-in snippet template, with its label and default.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateParamDto {
+    pub name: String,
+    pub label: String,
+    pub label_en: String,
+    pub default: Option<String>,
+}
+
+/// A built-in snippet template. `key` is what `execute_snippet` takes.
+#[derive(Debug, Clone, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SnippetTemplateDto {
+    pub key: String,
+    pub category: TemplateCategoryDto,
+    pub name: String,
+    pub name_en: String,
+    pub description: String,
+    pub description_en: String,
+    pub command: String,
+    pub params: Vec<TemplateParamDto>,
+    pub mutating: bool,
+    pub run_mode: TemplateRunModeDto,
 }
 
 /// A file or directory in an SFTP panel listing (tech-gui.md §4.1). Maps from the
@@ -569,6 +624,8 @@ impl From<&Snippet> for SnippetDto {
             command: snippet.command.clone(),
             scope: (&snippet.scope).into(),
             host: snippet.host.clone(),
+            hosts: snippet.hosts.clone(),
+            host_tags: snippet.host_tags.clone(),
             tags: snippet.tags.clone(),
             params: snippet.params.clone(),
         }
@@ -576,14 +633,106 @@ impl From<&Snippet> for SnippetDto {
 }
 
 impl From<SnippetDto> for Snippet {
+    /// The targets are re-stored through `set_targets`, so whatever the payload's
+    /// shape, one host stays the single `host` key older versions read.
     fn from(dto: SnippetDto) -> Self {
-        Self {
+        let mut snippet = Self {
             name: dto.name,
             command: dto.command,
             scope: (&dto.scope).into(),
-            host: dto.host,
+            host: None,
+            hosts: None,
+            host_tags: None,
             tags: dto.tags,
             params: dto.params,
+        };
+        let hosts = dto.host.into_iter().chain(dto.hosts.into_iter().flatten());
+        snippet.set_targets(hosts, dto.host_tags.unwrap_or_default());
+        snippet
+    }
+}
+
+impl From<RunMode> for TemplateRunModeDto {
+    fn from(mode: RunMode) -> Self {
+        match mode {
+            RunMode::Exec => Self::Exec,
+            RunMode::Terminal => Self::Terminal,
+        }
+    }
+}
+
+impl From<TemplateRunModeDto> for RunMode {
+    fn from(mode: TemplateRunModeDto) -> Self {
+        match mode {
+            TemplateRunModeDto::Exec => Self::Exec,
+            TemplateRunModeDto::Terminal => Self::Terminal,
+        }
+    }
+}
+
+impl From<TemplateCategoryDto> for TemplateCategory {
+    fn from(category: TemplateCategoryDto) -> Self {
+        match category {
+            TemplateCategoryDto::System => Self::System,
+            TemplateCategoryDto::Service => Self::Service,
+            TemplateCategoryDto::Logs => Self::Logs,
+            TemplateCategoryDto::Network => Self::Network,
+            TemplateCategoryDto::Container => Self::Container,
+        }
+    }
+}
+
+/// Trimmed, with a blank default read as none (a required parameter).
+impl From<TemplateParamDto> for TemplateParam {
+    fn from(dto: TemplateParamDto) -> Self {
+        Self {
+            name: dto.name.trim().to_string(),
+            label: dto.label.trim().to_string(),
+            label_en: dto.label_en.trim().to_string(),
+            default: dto
+                .default
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty()),
+        }
+    }
+}
+
+impl From<TemplateCategory> for TemplateCategoryDto {
+    fn from(category: TemplateCategory) -> Self {
+        match category {
+            TemplateCategory::System => Self::System,
+            TemplateCategory::Service => Self::Service,
+            TemplateCategory::Logs => Self::Logs,
+            TemplateCategory::Network => Self::Network,
+            TemplateCategory::Container => Self::Container,
+        }
+    }
+}
+
+impl From<&TemplateParam> for TemplateParamDto {
+    fn from(param: &TemplateParam) -> Self {
+        Self {
+            name: param.name.clone(),
+            label: param.label.clone(),
+            label_en: param.label_en.clone(),
+            default: param.default.clone(),
+        }
+    }
+}
+
+impl From<&SnippetTemplate> for SnippetTemplateDto {
+    fn from(template: &SnippetTemplate) -> Self {
+        Self {
+            key: format!("{TEMPLATE_PREFIX}{}", template.id),
+            category: template.category.into(),
+            name: template.name.clone(),
+            name_en: template.name_en.clone(),
+            description: template.description.clone(),
+            description_en: template.description_en.clone(),
+            command: template.command.clone(),
+            params: template.params.iter().map(TemplateParamDto::from).collect(),
+            mutating: template.mutating,
+            run_mode: template.run_mode.into(),
         }
     }
 }
@@ -915,9 +1064,32 @@ mod tests {
             command: "systemctl restart {{service}}".to_string(),
             scope: SnippetScope::Host,
             host: Some("web-1".to_string()),
+            hosts: None,
+            host_tags: None,
             tags: Some(vec!["ops".to_string()]),
             params: Some(vec!["service".to_string()]),
         }
+    }
+
+    #[test]
+    fn several_targets_cross_the_wire_and_one_host_stays_sparse() {
+        let dto: SnippetDto = serde_json::from_str(
+            r#"{"name":"d","command":"x","scope":"host","hosts":["web","db"],"hostTags":["prod"]}"#,
+        )
+        .unwrap();
+        let snippet: Snippet = dto.into();
+        assert_eq!(snippet.fixed_hosts(), ["web", "db"]);
+        assert_eq!(snippet.host_tags(), ["prod"]);
+
+        // A payload naming one host in `hosts` is stored the old way.
+        let dto: SnippetDto =
+            serde_json::from_str(r#"{"name":"d","command":"x","scope":"host","hosts":["web"]}"#)
+                .unwrap();
+        let snippet: Snippet = dto.into();
+        assert_eq!(
+            (snippet.host.as_deref(), snippet.hosts),
+            (Some("web"), None)
+        );
     }
 
     #[test]
@@ -947,6 +1119,8 @@ mod tests {
             command: "ls -la".to_string(),
             scope: SnippetScope::Global,
             host: None,
+            hosts: None,
+            host_tags: None,
             tags: None,
             params: None,
         });

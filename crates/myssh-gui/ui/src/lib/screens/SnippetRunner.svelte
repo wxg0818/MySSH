@@ -4,17 +4,24 @@
   // status dot via the shared server-state palette. Semantic tokens only.
   import { get } from 'svelte/store';
   import type { SnippetDto } from '$lib/bindings';
-  import { Button, StatusDot, Icon } from '$lib/theme';
+  import { Button, Icon } from '$lib/theme';
   import Modal from '$lib/components/Modal.svelte';
   import { hosts, firstOfEachName } from '$lib/stores/hosts';
-  import { statuses } from '$lib/stores/statuses';
-  import { streamerMode, displayHostname } from '$lib/stores/streamer';
-  import { hostStatusDot } from '$lib/stores/palette';
-  import { declaredParams } from './snippetForm';
+  import { declaredParams, resolveTargets } from './snippetForm';
+  import { snippetCopy } from './snippetCopy';
+  import HostPickerList from './HostPickerList.svelte';
+
+  /** Terminal tabs one run may open: each is a live SSH session. */
+  const MAX_TERMINALS = 5;
 
   let {
     snippet,
     preselectHost,
+    defaults,
+    paramLabels,
+    required,
+    warning,
+    mode = 'exec',
     onExecute,
     onCancel
   }: {
@@ -24,6 +31,16 @@
      *  scoped to the pane it was opened from (doc §6, M4); `Snippets.svelte`'s own
      *  "Run" button omits this and keeps the scope-only behavior unchanged. */
     preselectHost?: string;
+    /** Values the param inputs open with (a template's defaults). */
+    defaults?: Record<string, string>;
+    /** Human names shown beside each `{{param}}`. */
+    paramLabels?: Record<string, string>;
+    /** Params that must not be blank: Run stays disabled until they are filled. */
+    required?: string[];
+    /** Shown above the form, for a command that changes the host. */
+    warning?: string;
+    /** `terminal`: the caller opens a terminal tab per host instead of running it. */
+    mode?: 'exec' | 'terminal';
     onExecute: (hostNames: string[], params: Record<string, string>) => void;
     onCancel: () => void;
   } = $props();
@@ -32,21 +49,23 @@
   // changes under a live instance.
   // svelte-ignore state_referenced_locally
   const params = declaredParams(snippet);
-  let values = $state<Record<string, string>>(Object.fromEntries(params.map((p) => [p, ''])));
-  // A host-scoped snippet pre-selects its own host — but only if it is actually a
-  // configured host, so we never seed a target the backend can't resolve (which would
-  // strand the results panel on "Running…"). Broadcast still lets the user add more.
+  // svelte-ignore state_referenced_locally
+  let values = $state<Record<string, string>>(
+    Object.fromEntries(params.map((p) => [p, defaults?.[p] ?? '']))
+  );
+  const missing = $derived((required ?? []).some((p) => !values[p]?.trim()));
+  // A host-scoped snippet pre-selects its targets — named hosts and the hosts its
+  // tags match — but only configured ones, so we never seed a target the backend
+  // can't resolve (which would strand the results panel on "Running…"). Broadcast
+  // still lets the user add more.
   // svelte-ignore state_referenced_locally
   let selected = $state<Set<string>>(
-    new Set(
-      [
-        snippet.scope === 'host' && snippet.host && get(hosts).some((h) => h.name === snippet.host)
-          ? snippet.host
-          : undefined,
-        preselectHost && get(hosts).some((h) => h.name === preselectHost) ? preselectHost : undefined
-      ].filter((name): name is string => name != null)
-    )
+    new Set([
+      ...resolveTargets(snippet, get(hosts)),
+      ...(preselectHost && get(hosts).some((h) => h.name === preselectHost) ? [preselectHost] : [])
+    ])
   );
+  const tooMany = $derived(mode === 'terminal' && selected.size > MAX_TERMINALS);
 
   // One row per name, the first: the backend runs a name on its first host, so a
   // second row would only toggle along with it.
@@ -64,31 +83,56 @@
     selected = next;
   }
 
+  function selectMany(names: string[]): void {
+    selected = new Set([...selected, ...names]);
+  }
+
+  function deselectMany(names: string[]): void {
+    selected = new Set([...selected].filter((n) => !names.includes(n)));
+  }
+
   function run(): void {
-    if (selected.size === 0) return;
+    if (selected.size === 0 || missing || tooMany) return;
     onExecute([...selected], { ...values });
   }
+
+  const copy = $derived($snippetCopy);
 
   const field =
     'w-full rounded-lg bg-surface-inset px-3 py-2 text-sm text-fg outline-none ' +
     'focus-visible:ring-2 focus-visible:ring-focus placeholder:text-faint';
 </script>
 
-<Modal label="Run snippet" onClose={onCancel}>
+<Modal label={copy.runDialog} onClose={onCancel}>
   <header class="border-b border-default px-5 py-3.5">
-    <h2 class="truncate text-sm font-semibold">Run “{snippet.name}”</h2>
+    <h2 class="truncate text-sm font-semibold">{copy.runTitle(snippet.name)}</h2>
     <p class="mt-0.5 truncate font-mono text-xs text-faint">{snippet.command}</p>
+    {#if warning}
+      <p class="mt-2 flex items-center gap-1.5 text-xs font-medium text-status-warn">
+        <Icon name="warning" size={13} />
+        {warning}
+      </p>
+    {/if}
+    {#if mode === 'terminal'}
+      <p class="mt-2 flex items-center gap-1.5 text-xs text-muted">
+        <Icon name="terminal" size={13} />
+        {copy.runsInTerminalHint}
+      </p>
+    {/if}
   </header>
 
   <div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
     {#if params.length}
       <div class="space-y-3">
-        <h3 class="text-[11px] font-medium uppercase tracking-[0.18em] text-faint">Parameters</h3>
+        <h3 class="text-[11px] font-medium uppercase tracking-[0.18em] text-faint">{copy.parameters}</h3>
         <!-- Keyed by position: params come from snippets.toml unchanged and the core
              never dedups them, so a name key could throw each_key_duplicate. -->
         {#each params as name, i (i)}
           <label class="block space-y-1 text-xs font-medium text-muted">
-            <span class="font-mono">{'{{'}{name}{'}}'}</span>
+            <span class="flex items-baseline gap-2">
+              {#if paramLabels?.[name]}<span>{paramLabels[name]}</span>{/if}
+              <span class="font-mono {paramLabels?.[name] ? 'text-faint' : ''}">{'{{'}{name}{'}}'}</span>
+            </span>
             <input use:autofocus={i === 0} bind:value={values[name]} class={field} placeholder={name} />
           </label>
         {/each}
@@ -97,45 +141,25 @@
 
     <div class="space-y-2">
       <h3 class="text-[11px] font-medium uppercase tracking-[0.18em] text-faint">
-        Run on {selected.size} of {choices.length}
+        {copy.selectedOf(selected.size, choices.length)}
       </h3>
-      {#if $hosts.length === 0}
-        <p class="text-sm text-muted">No hosts configured.</p>
-      {:else}
-        <ul class="space-y-1">
-          {#each choices as host (host.name)}
-            {@const checked = selected.has(host.name)}
-            <li>
-              <button
-                type="button"
-                role="checkbox"
-                aria-checked={checked}
-                aria-label={host.name}
-                class="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm transition
-                  focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus
-                  {checked ? 'bg-accent text-accent-fg' : 'text-muted hover:bg-surface-inset hover:text-fg'}"
-                onclick={() => toggleHost(host.name)}
-              >
-                <span class="grid h-4 w-4 shrink-0 place-items-center rounded border border-current">
-                  {#if checked}<Icon name="check" size={11} />{/if}
-                </span>
-                <StatusDot status={hostStatusDot($statuses.get(host.name))} />
-                <span class="min-w-0 flex-1 truncate font-medium">{host.name}</span>
-                <span class="shrink-0 truncate font-mono text-xs {checked ? '' : 'text-faint'}">
-                  {host.user}@{displayHostname(host.hostname, $streamerMode)}
-                </span>
-              </button>
-            </li>
-          {/each}
-        </ul>
+      <HostPickerList
+        {choices}
+        {selected}
+        onToggle={toggleHost}
+        onSelectMany={selectMany}
+        onDeselectMany={deselectMany}
+      />
+      {#if tooMany}
+        <p class="text-xs font-medium text-status-warn">{copy.terminalLimit(MAX_TERMINALS)}</p>
       {/if}
     </div>
   </div>
 
   <footer class="flex justify-end gap-2 border-t border-default px-5 py-3">
-    <Button variant="ghost" onclick={onCancel}>Cancel</Button>
-    <Button variant="primary" onclick={run} disabled={selected.size === 0}>
-      Run on {selected.size} {selected.size === 1 ? 'host' : 'hosts'}
+    <Button variant="ghost" onclick={onCancel}>{copy.cancel}</Button>
+    <Button variant="primary" onclick={run} disabled={selected.size === 0 || missing || tooMany}>
+      {mode === 'terminal' ? copy.openInTerminals(selected.size) : copy.runOn(selected.size)}
     </Button>
   </footer>
 </Modal>

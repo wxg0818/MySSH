@@ -6,8 +6,12 @@ import {
   filterSnippets,
   formFromSnippet,
   formToSnippet,
+  fixedHosts,
+  withUsedParams,
+  resolveTargets,
   type SnippetFormFields
 } from './snippetForm';
+import type { HostDto } from '$lib/bindings';
 
 function fields(partial: Partial<SnippetFormFields>): SnippetFormFields {
   return { ...emptyForm(), ...partial };
@@ -20,21 +24,21 @@ function snippet(partial: Partial<SnippetDto>): SnippetDto {
 describe('formToSnippet — mirrors the TUI to_snippet', () => {
   it('rejects an empty name', () => {
     const r = formToSnippet(fields({ name: '  ', command: 'ls' }));
-    expect(r).toEqual({ ok: false, error: 'Name cannot be empty' });
+    expect(r).toEqual({ ok: false, error: 'nameEmpty' });
   });
 
   it('rejects an empty command', () => {
     const r = formToSnippet(fields({ name: 'n', command: '   ' }));
-    expect(r).toEqual({ ok: false, error: 'Command cannot be empty' });
+    expect(r).toEqual({ ok: false, error: 'commandEmpty' });
   });
 
   it('requires a host when scope is host', () => {
-    const r = formToSnippet(fields({ name: 'n', command: 'ls', scope: 'host', host: '' }));
-    expect(r).toEqual({ ok: false, error: "Host is required when scope is 'host'" });
+    const r = formToSnippet(fields({ name: 'n', command: 'ls', scope: 'host', hosts: [' '], hostTags: [] }));
+    expect(r).toEqual({ ok: false, error: 'hostRequired' });
   });
 
   it('keeps a host provided under global scope (matches the TUI)', () => {
-    const r = formToSnippet(fields({ name: 'n', command: 'ls', scope: 'global', host: 'web' }));
+    const r = formToSnippet(fields({ name: 'n', command: 'ls', scope: 'global', hosts: ['web'] }));
     expect(r.ok && r.snippet.host).toBe('web');
   });
 
@@ -108,5 +112,79 @@ describe('filterSnippets — mirrors the TUI filter_snippets', () => {
 
   it('returns nothing when there is no match', () => {
     expect(filterSnippets(list, 'zzz')).toEqual([]);
+  });
+});
+
+describe('formToSnippet — the template prefix is reserved', () => {
+  it('refuses a name that would shadow a built-in template key', () => {
+    const r = formToSnippet(fields({ name: 'builtin:svc.restart', command: 'ls' }));
+    expect(r).toEqual({ ok: false, error: 'reservedPrefix' });
+  });
+
+  it('accepts the word builtin anywhere else in a name', () => {
+    expect(formToSnippet(fields({ name: 'my builtin:x', command: 'ls' })).ok).toBe(true);
+  });
+});
+
+describe('snippet targets', () => {
+  const host = (name: string, tags: string[] = []): HostDto => ({
+    name,
+    hostname: `${name}.example.com`,
+    user: 'root',
+    port: 22,
+    tags,
+    source: 'manual',
+    hasKey: false,
+    monitoring: 'ssh',
+    localForwards: [],
+    tunnelAutostart: false,
+    forwardAgent: false
+  });
+
+  it('accepts a tag alone as the target of a host-scoped snippet', () => {
+    const r = formToSnippet(fields({ name: 'n', command: 'ls', scope: 'host', hostTags: ['prod'] }));
+    expect(r).toEqual({
+      ok: true,
+      snippet: { name: 'n', command: 'ls', scope: 'host', hostTags: ['prod'] }
+    });
+  });
+
+  it('stores one host as `host`, several as `hosts`, without repeats', () => {
+    const one = formToSnippet(fields({ name: 'n', command: 'ls', scope: 'host', hosts: ['web'] }));
+    expect(one.ok && one.snippet).toMatchObject({ host: 'web' });
+    expect(one.ok && 'hosts' in one.snippet).toBe(false);
+    const many = formToSnippet(
+      fields({ name: 'n', command: 'ls', scope: 'host', hosts: ['web', 'db', 'web'], hostTags: ['prod'] })
+    );
+    expect(many.ok && many.snippet).toMatchObject({ hosts: ['web', 'db'], hostTags: ['prod'] });
+    expect(many.ok && many.snippet.host).toBeUndefined();
+  });
+
+  it('reads both target keys back into the form', () => {
+    const form = formFromSnippet(snippet({ scope: 'host', host: 'web', hosts: ['db', 'web'], hostTags: ['prod'] }));
+    expect(form.hosts).toEqual(['web', 'db']);
+    expect(form.hostTags).toEqual(['prod']);
+    expect(fixedHosts({ host: null, hosts: null })).toEqual([]);
+  });
+
+  it('resolves named hosts that still exist, then tagged ones, once each', () => {
+    const known = [host('web', ['prod']), host('db', ['prod']), host('dev', ['test'])];
+    const s = snippet({ scope: 'host', hosts: ['db', 'gone'], hostTags: ['prod'] });
+    expect(resolveTargets(s, known)).toEqual(['db', 'web']);
+    expect(resolveTargets({ ...s, scope: 'global' }, known)).toEqual([]);
+  });
+});
+
+describe('withUsedParams', () => {
+  it('adds the params the command uses, once each, after the listed ones', () => {
+    const f = fields({ command: 'tail -n {{lines}} {{path}} {{lines}}', params: 'path' });
+    expect(withUsedParams(f).params).toBe('path, lines');
+  });
+
+  it('leaves docker templates and a complete list alone', () => {
+    const docker = fields({ command: "docker ps --format '{{.Names}}'", params: '' });
+    expect(withUsedParams(docker)).toBe(docker);
+    const done = fields({ command: 'echo {{a}}', params: 'a' });
+    expect(withUsedParams(done)).toBe(done);
   });
 });

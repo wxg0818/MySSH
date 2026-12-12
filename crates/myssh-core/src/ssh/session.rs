@@ -740,6 +740,42 @@ impl SshSession {
         }
     }
 
+    /// Round-trip time over this connection, the best of `samples`.
+    ///
+    /// Opening a session channel is one request/confirmation exchange with the
+    /// target, so it measures one RTT end to end — through every ProxyJump hop —
+    /// without a new TCP handshake the server would log as a probe.
+    ///
+    /// # Errors
+    /// No confirmation within 5 s, or the channel could not be opened.
+    pub async fn rtt(&self, samples: usize) -> anyhow::Result<Duration> {
+        let mut best: Option<Duration> = None;
+        for _ in 0..samples.max(1) {
+            let started = std::time::Instant::now();
+            let channel = time::timeout(Duration::from_secs(5), self.handle.channel_open_session())
+                .await
+                .map_err(|_| anyhow!("no answer within 5 s"))?
+                .context("open SSH channel")?;
+            let elapsed = started.elapsed();
+            // A channel does not close when dropped.
+            let _ = channel.close().await;
+            best = Some(best.map_or(elapsed, |b| b.min(elapsed)));
+        }
+        Ok(best.expect("at least one sample"))
+    }
+
+    /// Like [`SshSession::run_command`] but also returns the remote exit status,
+    /// so a caller can fail a non-zero exit and still show what the command printed.
+    ///
+    /// # Errors
+    /// As [`SshSession::run_command`].
+    pub async fn run_command_with_status(
+        &self,
+        cmd: &str,
+    ) -> anyhow::Result<(String, Option<u32>)> {
+        self.exec(cmd).await
+    }
+
     /// Opens a channel, runs `cmd`, and returns its stdout and exit status.
     async fn exec(&self, cmd: &str) -> anyhow::Result<(String, Option<u32>)> {
         let mut channel = self

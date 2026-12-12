@@ -23,6 +23,13 @@ pub async fn forward_core_events(app: AppHandle, mut rx: mpsc::Receiver<CoreEven
                 }
                 .emit(&app);
             }
+            CoreEvent::HostLatency(host_name, latency) => {
+                let _ = events::HostLatencyUpdated {
+                    host_name,
+                    latency_ms: latency.map(|d| d.as_secs_f64() * 1000.0),
+                }
+                .emit(&app);
+            }
             CoreEvent::MetricsUpdate(host_name, metrics) => {
                 let _ = events::MetricsUpdated {
                     host_name,

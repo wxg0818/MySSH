@@ -220,6 +220,64 @@ pub async fn save_host(
     .await
 }
 
+/// Set one host's dashboard group and tags, from the card's "+" (2026-12-11). Only
+/// those two fields change, so no secret has to travel back through the frontend
+/// the way a full `save_host` would need. An SSH-config import is adopted into
+/// `hosts.toml` as an edit would adopt it. The frontend reloads afterwards.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_host_meta(
+    name: String,
+    group_id: Option<String>,
+    tags: Vec<String>,
+    state: State<'_, GuiState>,
+) -> Result<(), CommandError> {
+    let current = state.host_by_name(&name).ok_or_else(|| CommandError {
+        message: format!("unknown host '{name}'"),
+    })?;
+    persist(move |file| {
+        let group_id = group_id.filter(|id| !id.is_empty());
+        if group_id
+            .as_ref()
+            .is_some_and(|id| !file.groups.iter().any(|group| group.id == *id))
+        {
+            return Err("所选分组已不存在，请重新选择".into());
+        }
+        set_meta(&mut file.hosts, current, group_id, tags);
+        Ok(())
+    })
+    .await
+}
+
+/// Set `current`'s group and tags in the manual list: in place, or — for an
+/// SSH-config import with no manual record yet — as an adopted copy that keeps every
+/// connection field the import carries. Tags are trimmed, blanks and repeats dropped.
+fn set_meta(hosts: &mut Vec<Host>, current: Host, group_id: Option<String>, tags: Vec<String>) {
+    let mut clean: Vec<String> = Vec::new();
+    for tag in tags {
+        let tag = tag.trim().to_string();
+        if !tag.is_empty() && !clean.contains(&tag) {
+            clean.push(tag);
+        }
+    }
+    match hosts.iter_mut().find(|h| h.name == current.name) {
+        Some(host) => {
+            host.group_id = group_id;
+            host.tags = clean;
+        }
+        None => {
+            let mut host = current;
+            if host.source == HostSource::SshConfig {
+                host.original_ssh_host = Some(host.name.clone());
+            }
+            host.source = HostSource::Manual;
+            host.group_id = group_id;
+            host.tags = clean;
+            hosts.push(host);
+        }
+    }
+}
+
 /// Delete a manual host by name and persist (tech-gui.md §4.2, Stage 4.1). Only manual
 /// entries live in `hosts.toml`, so an SSH-config name — or a missing one — is a no-op
 /// success: the desired end state (absent) already holds.
@@ -445,6 +503,52 @@ mod tests {
             .await
             .expect_err("port 1 should refuse a local SSH connection");
         assert!(error.contains("SSH connection failed"), "{error}");
+    }
+
+    #[test]
+    fn set_meta_changes_only_group_and_tags_of_a_manual_host() {
+        let mut hosts = vec![Host {
+            name: "web".to_string(),
+            password: Some("keep".to_string()),
+            tags: vec!["old".to_string()],
+            ..Host::default()
+        }];
+        let current = hosts[0].clone();
+        set_meta(
+            &mut hosts,
+            current,
+            Some("prod".to_string()),
+            vec![
+                " a ".to_string(),
+                "".to_string(),
+                "a".to_string(),
+                "b".to_string(),
+            ],
+        );
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].group_id.as_deref(), Some("prod"));
+        assert_eq!(hosts[0].tags, ["a", "b"]);
+        assert_eq!(hosts[0].password.as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn set_meta_adopts_an_import_with_its_connection_fields() {
+        let import = Host {
+            name: "bastioned".to_string(),
+            proxy_jump: Some("jump".to_string()),
+            identity_file: Some("/keys/a".to_string()),
+            source: HostSource::SshConfig,
+            ..Host::default()
+        };
+        let mut hosts = vec![];
+        set_meta(&mut hosts, import, None, vec!["db".to_string()]);
+        assert_eq!(hosts.len(), 1);
+        let adopted = &hosts[0];
+        assert_eq!(adopted.source, HostSource::Manual);
+        assert_eq!(adopted.original_ssh_host.as_deref(), Some("bastioned"));
+        assert_eq!(adopted.proxy_jump.as_deref(), Some("jump"));
+        assert_eq!(adopted.identity_file.as_deref(), Some("/keys/a"));
+        assert_eq!(adopted.tags, ["db"]);
     }
 
     #[test]

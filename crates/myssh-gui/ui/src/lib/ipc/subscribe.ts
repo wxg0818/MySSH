@@ -7,6 +7,7 @@ import { events } from '$lib/bindings';
 import {
   applyError,
   applyFilePreview,
+  applyHostLatencyUpdated,
   applyHostStatusChanged,
   applyHostsLoaded,
   applyKeySetupComplete,
@@ -35,6 +36,7 @@ export async function startEventBridge(): Promise<() => void> {
   try {
     offs.push(await events.hostsLoaded.listen((e) => applyHostsLoaded(e.payload)));
     offs.push(await events.hostStatusChanged.listen((e) => applyHostStatusChanged(e.payload)));
+    offs.push(await events.hostLatencyUpdated.listen((e) => applyHostLatencyUpdated(e.payload)));
     offs.push(await events.metricsUpdated.listen((e) => applyMetricsUpdated(e.payload)));
     offs.push(await events.servicesDetected.listen((e) => applyServicesDetected(e.payload)));
     offs.push(await events.servicesFailed.listen((e) => applyServicesFailed(e.payload)));

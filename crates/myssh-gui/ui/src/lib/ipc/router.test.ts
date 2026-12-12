@@ -4,6 +4,7 @@ import type { HostDto } from '$lib/bindings';
 import { hosts } from '$lib/stores/hosts';
 import { statuses } from '$lib/stores/statuses';
 import { metrics } from '$lib/stores/metrics';
+import { latencies } from '$lib/stores/latency';
 import { services } from '$lib/stores/services';
 import { tunnels } from '$lib/stores/tunnels';
 import { snippetRun, beginRun, clearRun } from '$lib/stores/snippets';
@@ -13,6 +14,7 @@ import { keySetup, dismissKeySetup, beginKeySetup } from '$lib/stores/keySetup';
 import { passphrasePrompt, passphraseQueue } from '$lib/stores/passphrase';
 import {
   applyError,
+  applyHostLatencyUpdated,
   applyHostStatusChanged,
   applyHostsLoaded,
   applyKeyPassphraseRequired,
@@ -36,6 +38,7 @@ describe('ipc event router', () => {
     hosts.set([]);
     statuses.set(new Map());
     metrics.set(new Map());
+    latencies.set(new Map());
     services.set(new Map());
     tunnels.set(new Map());
     lastError.set(null);
@@ -79,6 +82,38 @@ describe('ipc event router', () => {
 
     expect(get(statuses).get('web-1')).toEqual({ kind: 'connected' });
     expect(get(statuses).size).toBe(1);
+  });
+
+  it('routes a host-latency-updated payload, a timeout replacing the last reading', () => {
+    applyHostLatencyUpdated({ hostName: 'web-1', latencyMs: 4.2 });
+    expect(get(latencies).get('web-1')).toBe(4.2);
+
+    applyHostLatencyUpdated({ hostName: 'web-1', latencyMs: null });
+    expect(get(latencies).get('web-1')).toBeNull();
+    expect(get(latencies).size).toBe(1);
+  });
+
+  it('drops the latency of a host that is gone from the list', () => {
+    applyHostLatencyUpdated({ hostName: 'web-1', latencyMs: 3 });
+    applyHostLatencyUpdated({ hostName: 'gone', latencyMs: 5 });
+
+    applyHostsLoaded([
+      {
+        name: 'web-1',
+        hostname: '10.0.0.1',
+        user: 'root',
+        port: 22,
+        tags: [],
+        source: 'manual',
+        hasKey: false,
+        monitoring: 'ssh',
+        localForwards: [],
+        tunnelAutostart: false,
+        forwardAgent: false
+      }
+    ]);
+
+    expect([...get(latencies).keys()]).toEqual(['web-1']);
   });
 
   it('routes a metrics-updated payload into the metrics store', () => {

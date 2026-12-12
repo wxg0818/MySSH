@@ -14,7 +14,10 @@
   import Select from '$lib/components/Select.svelte';
   import HostResources from './HostResources.svelte';
   import SftpPane from './SftpPane.svelte';
+  import FileEditorModal from './FileEditorModal.svelte';
+  import SftpDeleteConfirm from './SftpDeleteConfirm.svelte';
   import { DEFAULT_PANEL_WIDTH } from './sftpPanel';
+  import { isEditableFile } from './fileTypeIcon';
   import type { FileEntryDto } from '$lib/bindings';
   import { sessions, type Session } from '$lib/stores/sessions';
   import {
@@ -47,10 +50,14 @@
     sftpRename,
     sftpDelete,
     sftpPreview,
+    sftpReadFile,
+    sftpWriteFile,
     sftpCancel,
     listLocalDir,
     listLocalRoots,
-    previewLocalFile
+    previewLocalFile,
+    readLocalFile,
+    writeLocalFile
   } from '$lib/ipc/commands';
 
   let {
@@ -96,6 +103,7 @@
     en: {
       open: 'Open',
       onlineView: 'Online view',
+      onlineEdit: 'Edit online',
       upload: 'Upload',
       download: 'Download',
       newFolder: 'New folder',
@@ -131,12 +139,32 @@
       sftpUnavailable: (host: string) => `SFTP unavailable on ${host}`,
       settingUp: (host: string) => `Setting up the file panel for ${host}…`,
       filePreview: 'File preview',
+      fileEditor: 'Online editor',
+      loadingFile: 'Loading file…',
+      unsaved: 'Unsaved',
+      saveHint: '⌘S / Ctrl+S to save',
+      save: 'Save',
+      saving: 'Saving…',
       emptyFile: 'Empty file.',
-      close: 'Close'
+      close: 'Close',
+      deleteConfirm: {
+        title: 'Delete from the server?',
+        bodyOne: { before: 'This deletes ', middle: ' → ', after: '. It cannot be undone.' },
+        body: (count: number) => ({
+          before: `This deletes ${count} items from `,
+          after: '. It cannot be undone.'
+        }),
+        more: (count: number) => `and ${count} more`,
+        folderNote: 'Only empty folders can be deleted; a folder with files in it will fail.',
+        cancel: 'Cancel',
+        confirm: 'Delete',
+        close: 'Close'
+      }
     },
     zh: {
       open: '打开',
       onlineView: '在线预览',
+      onlineEdit: '在线编辑',
       upload: '上传',
       download: '下载',
       newFolder: '新建文件夹',
@@ -168,8 +196,24 @@
       sftpUnavailable: (host: string) => `${host} 不支持 SFTP`,
       settingUp: (host: string) => `正在为 ${host} 准备文件面板…`,
       filePreview: '文件预览',
+      fileEditor: '在线编辑',
+      loadingFile: '正在读取文件…',
+      unsaved: '未保存',
+      saveHint: '⌘S / Ctrl+S 保存',
+      save: '保存',
+      saving: '保存中…',
       emptyFile: '空文件。',
-      close: '关闭'
+      close: '关闭',
+      deleteConfirm: {
+        title: '确认删除远程文件',
+        bodyOne: { before: '将从 ', middle: ' 删除 ', after: '，此操作无法撤销。' },
+        body: (count: number) => ({ before: '将从 ', after: ` 删除以下 ${count} 项，此操作无法撤销。` }),
+        more: (count: number) => `等另外 ${count} 项`,
+        folderNote: '只能删除空文件夹，包含文件的文件夹会删除失败。',
+        cancel: '取消',
+        confirm: '删除',
+        close: '关闭'
+      }
     }
   } as const;
   const copy = $derived($language === 'zh-CN' ? COPY.zh : COPY.en);
@@ -196,11 +240,22 @@
   type ContextAction =
     | 'open'
     | 'preview'
+    | 'edit'
     | 'upload'
     | 'download'
     | 'mkdir'
     | 'rename'
     | 'delete';
+  let editor = $state<{
+    side: PaneSide;
+    path: string;
+    content: string;
+    loading: boolean;
+    loaded: boolean;
+    saving: boolean;
+    error: string | null;
+  } | null>(null);
+  let editorGeneration = 0;
   let contextMenu = $state<{
     side: PaneSide;
     entry?: FileEntryDto;
@@ -395,16 +450,86 @@
   async function preview(side: PaneSide, entry: FileEntryDto): Promise<void> {
     const id = backendId;
     if (id == null) return;
+    sftp.beginPreview(id, side, entry.path, entry.size);
     if (side === 'local') {
       try {
         const content = await previewLocalFile(entry.path);
-        sftp.setPreview(id, { path: entry.path, content });
+        sftp.setPreview(id, { side, path: entry.path, content });
       } catch (err) {
         lastError.set(errMsg(err));
       }
     } else {
       void sftpPreview(id, entry.path).catch((err) => lastError.set(errMsg(err)));
     }
+  }
+
+  async function openEditor(side: PaneSide, path: string): Promise<void> {
+    const id = backendId;
+    if (id == null) return;
+    closePreview();
+    const generation = ++editorGeneration;
+    editor = {
+      side,
+      path,
+      content: '',
+      loading: true,
+      loaded: false,
+      saving: false,
+      error: null
+    };
+    try {
+      const content =
+        side === 'local' ? await readLocalFile(path) : await sftpReadFile(id, path);
+      if (destroyed || generation !== editorGeneration || !editor) return;
+      editor = {
+        ...editor,
+        content,
+        loading: false,
+        loaded: true,
+        error: null
+      };
+    } catch (err) {
+      if (destroyed || generation !== editorGeneration || !editor) return;
+      editor = {
+        ...editor,
+        loading: false,
+        loaded: false,
+        error: errMsg(err)
+      };
+    }
+  }
+
+  async function saveEditor(nextContent: string): Promise<void> {
+    const id = backendId;
+    const current = editor;
+    if (id == null || !current || current.loading || !current.loaded || current.saving) return;
+    const generation = editorGeneration;
+    editor = { ...current, saving: true, error: null };
+    try {
+      if (current.side === 'local') {
+        await writeLocalFile(current.path, nextContent);
+      } else {
+        await sftpWriteFile(id, current.path, nextContent);
+      }
+      if (destroyed || generation !== editorGeneration) return;
+      editor = null;
+      if (view) {
+        if (current.side === 'local') void refreshLocal(view.local.path);
+        else refreshRemote(view.remote.path);
+      }
+    } catch (err) {
+      if (destroyed || generation !== editorGeneration || !editor) return;
+      editor = {
+        ...editor,
+        saving: false,
+        error: errMsg(err)
+      };
+    }
+  }
+
+  function closeEditor(): void {
+    editorGeneration += 1;
+    editor = null;
   }
 
   // If a mutating invoke itself rejects (it never does for a normal enqueue, but an IPC
@@ -437,6 +562,14 @@
 
   // A transfer held back until the user agrees to replace what is there.
   let overwrite = $state<{ count: number; dir: string; run: () => void } | null>(null);
+  // Remote entries waiting on the delete confirmation; nothing is sent until it is given.
+  let pendingDelete = $state<FileEntryDto[] | null>(null);
+
+  function confirmDelete(): void {
+    const entries = pendingDelete;
+    pendingDelete = null;
+    if (entries?.length) remove(entries);
+  }
 
   // Runs a transfer of `names` into `dir`, asking first when the destination listing
   // already has some of them. A folder row's listing is unknown, so a drop on one goes.
@@ -584,6 +717,7 @@
       endGesture();
       osDrop = null;
       overwrite = null;
+      pendingDelete = null;
       closeContextMenu();
     }
   });
@@ -751,7 +885,7 @@
     files: FileEntryDto[] = []
   ): void {
     const menuWidth = 190;
-    const menuHeight = 300;
+    const menuHeight = 360;
     contextReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     contextMenu = {
       side,
@@ -804,6 +938,9 @@
       case 'preview':
         if (menu.entry && !menu.entry.isDir) void preview(menu.side, menu.entry);
         break;
+      case 'edit':
+        if (menu.entry && !menu.entry.isDir) void openEditor(menu.side, menu.entry.path);
+        break;
       case 'upload':
         if (menu.side === 'local') upload(menu.files);
         break;
@@ -817,7 +954,8 @@
         if (menu.side === 'remote' && menu.files.length === 1) renameEntry(menu.files[0]);
         break;
       case 'delete':
-        if (menu.side === 'remote') remove(menu.files);
+        // Asked first: a server-side delete has no undo.
+        if (menu.side === 'remote' && menu.files.length) pendingDelete = menu.files;
         break;
     }
   }
@@ -867,7 +1005,7 @@
 
   const toolBtn =
     'inline-flex items-center gap-1 rounded-full border border-default px-2 py-1 text-xs ' +
-    'font-medium text-muted transition hover:border-strong hover:bg-accent hover:text-accent-fg ' +
+    'font-medium text-muted transition hover:border-primary-border hover:bg-primary-soft hover:text-primary ' +
     'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus ' +
     'disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent ' +
     'disabled:hover:text-muted disabled:hover:border-default';
@@ -907,13 +1045,19 @@
 
 {#if active && contextMenu}
   {@const menu = contextMenu}
+  <!-- Explicit `pointer-events-auto` mirrors `<div bind:this={root}>` below:
+       when docked beside a terminal, +page.svelte's full-bleed wrapper sets
+       `pointer-events-none` so clicks on the terminal area fall through, and
+       because this menu is a sibling of `root` it otherwise inherits
+       `pointer-events: none` and every right-click action becomes unclickable. -->
   <div
     bind:this={contextMenuElement}
     role="menu"
     aria-label="File actions"
     tabindex="-1"
-    class="fixed z-[60] min-w-44 rounded-xl border border-default bg-surface p-1.5 shadow-soft"
+    class="pointer-events-auto fixed z-[60] min-w-44 rounded-xl border border-default bg-surface p-1.5 shadow-soft"
     style="left: {menu.x}px; top: {menu.y}px"
+    onclick={(e) => e.stopPropagation()}
     onkeydown={onContextMenuKeyDown}
   >
     {#if menu.entry?.isDir}
@@ -936,8 +1080,20 @@
         <Icon name="eye" size={14} />
         {copy.onlineView}
       </button>
+      {#if menu.files.length <= 1 && isEditableFile(menu.entry.name, false, menu.entry.size)}
+        <button
+          type="button"
+          role="menuitem"
+          class="{contextItem}"
+          onclick={() => runContextAction('edit')}
+        >
+          <Icon name="fileEdit" size={14} />
+          {copy.onlineEdit}
+        </button>
+      {/if}
     {/if}
     {#if menu.side === 'local' && menu.entry}
+      <div class="my-1.5 h-0 border-t border-default"></div>
       <button
         type="button"
         role="menuitem"
@@ -949,6 +1105,7 @@
       </button>
     {:else if menu.side === 'remote'}
       {#if menu.entry}
+        <div class="my-1.5 h-0 border-t border-default"></div>
         <button
           type="button"
           role="menuitem"
@@ -958,16 +1115,8 @@
           <Icon name="download" size={14} />
           {copy.download}
         </button>
+        <div class="my-1.5 h-0 border-t border-default"></div>
       {/if}
-      <button
-        type="button"
-        role="menuitem"
-        class="{contextItem}"
-        onclick={() => runContextAction('mkdir')}
-      >
-        <Icon name="plus" size={14} />
-        {copy.newFolder}
-      </button>
       {#if menu.entry && menu.files.length === 1}
         <button
           type="button"
@@ -979,7 +1128,17 @@
           {copy.rename}
         </button>
       {/if}
+      <button
+        type="button"
+        role="menuitem"
+        class="{contextItem}"
+        onclick={() => runContextAction('mkdir')}
+      >
+        <Icon name="plus" size={14} />
+        {copy.newFolder}
+      </button>
       {#if menu.entry}
+        <div class="my-1.5 h-0 border-t border-default"></div>
         <button
           type="button"
           role="menuitem"
@@ -1019,7 +1178,7 @@
       <Icon name="sftp" size={28} />
       <p class="font-medium">{copy.sftpUnavailable(session.hostName)}</p>
       <p class="font-mono text-xs text-faint">
-        {session.hostName}
+        {$maskText(openError)}
       </p>
     </div>
   {:else if !view || view.status === 'connecting' || (compact && !revealed)}
@@ -1165,10 +1324,10 @@
         <div class="mt-1.5 h-1.5 overflow-hidden rounded-full bg-surface-inset">
           {#if transfer.preparing}
             <!-- No size yet, so no fraction to show: a pulse says it is working. -->
-            <div class="h-full w-1/3 rounded-full bg-accent motion-safe:animate-pulse"></div>
+            <div class="h-full w-1/3 rounded-full bg-primary motion-safe:animate-pulse"></div>
           {:else}
             <div
-              class="h-full rounded-full bg-accent transition-[width]"
+              class="h-full rounded-full bg-primary transition-[width]"
               style="width: {transferPercent(transfer.done, transfer.total)}%"
             ></div>
           {/if}
@@ -1219,7 +1378,7 @@
         </button>
         <button
           type="submit"
-          class="rounded-full bg-accent px-5 py-2 text-sm font-medium text-accent-fg transition hover:opacity-90 disabled:opacity-50"
+          class="rounded-full bg-primary px-5 py-2 text-sm font-medium text-primary-fg transition hover:opacity-90 disabled:opacity-50"
           disabled={!prompt.value.trim()}
         >
           {prompt.kind === 'mkdir' ? copy.create : copy.rename}
@@ -1245,12 +1404,23 @@
   </Modal>
 {/if}
 
+{#if active && pendingDelete}
+  <SftpDeleteConfirm
+    hostName={session.hostName}
+    entries={pendingDelete}
+    copy={copy.deleteConfirm}
+    onConfirm={confirmDelete}
+    onCancel={() => (pendingDelete = null)}
+  />
+{/if}
+
 {#if active && view?.preview}
-  <Modal label={copy.filePreview} onClose={closePreview}>
+  {@const { path: previewPath, side, size } = view.preview}
+  <Modal label={copy.filePreview} size="wide" onClose={closePreview}>
     <header class="border-b border-default px-5 py-3.5">
       <div class="flex min-w-0 items-center justify-between gap-3">
-        <h2 class="min-w-0 truncate font-mono text-xs text-muted" title={view.preview.path}>
-          {view.preview.path}
+        <h2 class="min-w-0 truncate font-mono text-xs text-muted" title={previewPath}>
+          {previewPath}
         </h2>
         {#if rendered && rendered.language !== 'text'}
           <span class="shrink-0 rounded-full bg-surface-inset px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-faint">
@@ -1266,7 +1436,17 @@
         <pre class="select-text whitespace-pre-wrap break-words font-mono text-xs text-fg">{@html rendered?.html ?? ''}</pre>
       {/if}
     </div>
-    <footer class="flex justify-end border-t border-default px-5 py-3">
+    <footer class="flex justify-end gap-2 border-t border-default px-5 py-3">
+      {#if isEditableFile(previewPath, false, size)}
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-full border border-default px-4 py-2 text-sm text-fg transition hover:bg-surface-inset"
+          onclick={() => void openEditor(side, previewPath)}
+        >
+          <Icon name="fileEdit" size={14} />
+          {copy.onlineEdit}
+        </button>
+      {/if}
       <button
         type="button"
         class="rounded-full px-4 py-2 text-sm text-muted transition hover:bg-surface-inset hover:text-fg"
@@ -1276,6 +1456,29 @@
       </button>
     </footer>
   </Modal>
+{/if}
+
+{#if active && editor}
+  <FileEditorModal
+    path={editor.path}
+    content={editor.content}
+    loading={editor.loading}
+    loaded={editor.loaded}
+    saving={editor.saving}
+    error={editor.error}
+    copy={{
+      title: copy.fileEditor,
+      loading: copy.loadingFile,
+      unsaved: copy.unsaved,
+      saveHint: copy.saveHint,
+      cancel: copy.cancel,
+      save: copy.save,
+      saving: copy.saving,
+      close: copy.close
+    }}
+    onSave={(nextContent) => void saveEditor(nextContent)}
+    onClose={closeEditor}
+  />
 {/if}
 
 <style>

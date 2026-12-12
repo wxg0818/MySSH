@@ -414,7 +414,7 @@ impl App {
                     let state = self.state.read().await;
                     if let Some(s) = state.snippets.get(snippet_idx) {
                         if s.scope == SnippetScope::Host {
-                            s.host.iter().cloned().collect()
+                            s.target_hosts(&state.hosts)
                         } else {
                             self.view
                                 .host_list

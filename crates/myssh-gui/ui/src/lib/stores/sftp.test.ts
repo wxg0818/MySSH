@@ -341,6 +341,25 @@ describe('baseName', () => {
 });
 
 describe('sftp store', () => {
+  it('matches previews to the requested pane and path before exposing them to the editor', () => {
+    const id = 19;
+    const path = '/srv/config.yml';
+    sftp.open(id, 'web-1');
+    try {
+      sftp.beginPreview(id, 'remote', path, 36);
+      sftp.beginPreview(id, 'local', path, 24);
+      sftp.setPreview(id, { side: 'remote', path, content: 'remote' });
+      expect(get(sftp).get(id)?.preview).toBeUndefined();
+      sftp.setPreview(id, { side: 'local', path: '/srv/stale.yml', content: 'stale' });
+      expect(get(sftp).get(id)?.preview).toBeUndefined();
+      sftp.setPreview(id, { side: 'local', path, content: 'local' });
+      expect(get(sftp).get(id)?.preview).toEqual({ side: 'local', path, content: 'local', size: 24 });
+      sftp.setPreview(id, { side: 'remote', path, content: 'late' });
+      expect(get(sftp).get(id)?.preview?.content).toBe('local');
+    } finally {
+      sftp.remove(id);
+    }
+  });
   it('keeps concurrent sessions isolated and prunes on close', () => {
     sftp.open(1, 'web-1');
     sftp.open(2, 'db-1');
