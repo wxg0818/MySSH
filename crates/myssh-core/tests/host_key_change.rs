@@ -39,13 +39,23 @@ fn isolated_env() -> &'static IsolatedEnv {
     ENV.get_or_init(|| {
         let dir = tempfile::tempdir().expect("tempdir").keep();
         let home = dir.join("home");
+        // The Windows known-folder lookup checks that Roaming exists in the
+        // temporary profile before returning a config path.
+        #[cfg(windows)]
+        let cfg = home.join("AppData").join("Roaming");
+        #[cfg(not(windows))]
         let cfg = dir.join("config");
         std::fs::create_dir_all(home.join(".ssh")).expect("create .ssh");
         std::fs::create_dir_all(&cfg).expect("create config");
         std::env::set_var("HOME", &home);
         std::env::set_var("USERPROFILE", &home);
         std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        #[cfg(windows)]
+        std::env::set_var("APPDATA", &cfg);
         std::env::remove_var("SSH_AUTH_SOCK");
+        let path = myssh_core::utils::platform::hosts_config_path().expect("test hosts path");
+        assert!(path.starts_with(&dir), "refusing to use a real hosts file");
+        assert_eq!(std::env::home_dir().as_ref(), Some(&home));
         IsolatedEnv {
             home,
             lock: tokio::sync::Mutex::new(()),
