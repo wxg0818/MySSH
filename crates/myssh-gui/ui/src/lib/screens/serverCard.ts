@@ -6,6 +6,7 @@ import { derived } from 'svelte/store';
 import type {
   ConnectionStatusDto,
   HostDto,
+  HostKeyChangeDto,
   LocalForwardDto,
   MetricsDto,
   ProcessDto,
@@ -16,6 +17,7 @@ import type {
 import type { Status } from '$lib/theme';
 import type { SessionKind } from '$lib/stores/sessions';
 import { hosts } from '$lib/stores/hosts';
+import { monitorHostKeyChanges } from '$lib/stores/hostKeyChanges';
 import { statuses } from '$lib/stores/statuses';
 import { metrics } from '$lib/stores/metrics';
 import { services, type HostServices } from '$lib/stores/services';
@@ -49,6 +51,8 @@ export interface ServerCard {
   reachability?: Reachability;
   /** Why the last connection attempt failed; unset unless it did. */
   failure?: string;
+  /** Structured host key change when the SSH monitor rejected a changed host key. */
+  hostKey?: HostKeyChangeDto;
   metricRows: MetricRow[];
   uptime?: string;
   osInfo?: string;
@@ -151,7 +155,8 @@ export function deriveCard(
   status: ConnectionStatusDto | undefined,
   m: MetricsDto | undefined,
   svc: HostServices | undefined,
-  tunnel?: TunnelStatusDto
+  tunnel?: TunnelStatusDto,
+  hostKey?: HostKeyChangeDto
 ): ServerCard {
   // A reachability host is probed by a TCP connect and never reports metrics, so
   // the tiles would be a fiction — the card shows the probe result instead.
@@ -193,6 +198,7 @@ export function deriveCard(
     overall,
     offline,
     failure: failureOf(status),
+    hostKey,
     metricRows,
     uptime: m?.uptime ?? undefined,
     osInfo: m?.osInfo ?? undefined,
@@ -209,15 +215,16 @@ function failureOf(status: ConnectionStatusDto | undefined): string | undefined 
 
 /** Live dashboard cards, one per host, recomputed as any live store changes. */
 export const serverCards = derived(
-  [hosts, statuses, metrics, services, tunnels],
-  ([$hosts, $statuses, $metrics, $services, $tunnels]) =>
+  [hosts, statuses, metrics, services, tunnels, monitorHostKeyChanges],
+  ([$hosts, $statuses, $metrics, $services, $tunnels, $hostKeys]) =>
     $hosts.map((host) =>
       deriveCard(
         host,
         $statuses.get(host.name),
         $metrics.get(host.name),
         $services.get(host.name),
-        $tunnels.get(host.name)
+        $tunnels.get(host.name),
+        $hostKeys.get(host.name)
       )
     )
 );

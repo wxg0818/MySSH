@@ -740,14 +740,23 @@ test('Cancel stops the running transfer and drops the queued ones', async ({ pag
   const strip = page.getByLabel('transfer progress');
   await expect(strip).toBeVisible();
 
-  await strip.getByRole('button', { name: 'Cancel transfer' }).click();
+  await page.getByRole('button', { name: 'Transfer history' }).click();
+  const history = page.getByRole('region', { name: 'Transfer history' });
+  await history.getByRole('button', { name: 'Cancel' }).click();
   await expect(strip).toHaveCount(0);
-  await expect(page.getByText('Transfer cancelled')).toBeVisible();
+  await expect(history.getByText('Cancelled')).toBeVisible();
   const sent = await page.evaluate(() => {
     const w = window as unknown as { __uploads: string[]; __cancels: number[] };
     return { uploads: w.__uploads, cancels: w.__cancels };
   });
   expect(sent).toEqual({ uploads: ['/notes.txt'], cancels: [1] });
+  await history.getByRole('button', { name: 'Retry' }).click();
+  await expect(strip).toBeVisible();
+  expect(await uploads(page)).toEqual(['/notes.txt', '/notes.txt']);
+  await complete(page);
+  await expect(history.getByText('Succeeded', { exact: true }).last()).toBeVisible();
+  await history.getByRole('button', { name: 'Clear completed' }).click();
+  await expect(history.getByText('notes.txt')).toHaveCount(0);
 });
 
 test('closing the tab mid-transfer closes its session, which stops the transfer', async ({
@@ -780,20 +789,50 @@ test('a transfer shows as preparing until its first tick, a folder of empty file
 
   await localPane.getByRole('checkbox', { name: 'Mark work' }).click();
   await contextMarkedAction(page, localPane, 'Upload');
-  const strip = page.getByLabel('transfer progress');
-  await expect(strip).toContainText('Preparing work…');
-  await expect(strip.getByRole('button', { name: 'Cancel transfer' })).toBeVisible();
+  await page.getByRole('button', { name: 'Transfer history' }).click();
+  const history = page.getByRole('region', { name: 'Transfer history' });
+  await expect(history).toContainText('Preparing');
+  await expect(history.getByRole('progressbar', { name: 'work' })).toBeVisible();
+  await expect(history.getByRole('button', { name: 'Cancel' })).toBeVisible();
 
   // Planned, and nothing in it has a byte: the core's first tick is 0 of 0.
   await page.evaluate(() => {
     (window as unknown as { __tick: (done: number, total: number) => void }).__tick(0, 0);
   });
-  await expect(strip).toContainText('Uploading work');
-  await expect(strip).toContainText('0 B');
+  await expect(history).toContainText('Transferring 0%');
+  await expect(history).toContainText('0 B');
 
   await complete(page);
-  await expect(strip).toHaveCount(0);
+  await expect(history.getByRole('progressbar')).toHaveCount(0);
   await expect(remotePane.getByText('work')).toBeVisible();
+});
+
+test('a burst of ticks keeps the bar on the count, and history records success', async ({
+  page
+}) => {
+  await boot(page, { holdProgress: true });
+  await openHostFiles(page, 'web-1');
+  const localPane = page.getByRole('region', { name: 'Local' });
+  await expect(localPane.getByText('notes.txt')).toBeVisible();
+  await localPane.getByRole('checkbox', { name: 'Mark notes.txt' }).click();
+  await contextMarkedAction(page, localPane, 'Upload');
+  await page.getByRole('button', { name: 'Transfer history' }).click();
+  const history = page.getByRole('region', { name: 'Transfer history' });
+  await expect(history).toContainText('Preparing');
+
+  // Hundreds of ticks at once, as a fast link sent them: the strip takes the last.
+  await page.evaluate(() => {
+    const tick = (window as unknown as { __tick: (done: number, total: number) => void }).__tick;
+    for (let done = 0; done <= 400; done += 1) tick(done, 1000);
+  });
+  const bar = history.getByRole('progressbar', { name: 'notes.txt' });
+  await expect(bar).toHaveAttribute('aria-valuenow', '40');
+
+  await complete(page);
+  await expect(history.getByRole('button', { name: /Succeeded\s*1/ })).toBeVisible();
+  await expect(bar).toHaveCount(0);
+  await expect(history.getByRole('button', { name: 'Cancel' })).toHaveCount(0);
+  await expect(page.getByLabel('transfer progress')).toHaveCount(0);
 });
 
 test('the remote path and parent directory work while a download is running', async ({ page }) => {
@@ -806,7 +845,10 @@ test('the remote path and parent directory work while a download is running', as
   await remotePane.getByRole('checkbox', { name: 'Mark config.yml' }).click();
   await contextMarkedAction(page, remotePane, 'Download');
   const progress = page.getByLabel('transfer progress');
-  await expect(progress).toContainText('Downloading config.yml');
+  await expect(progress).toBeVisible();
+  await page.getByRole('button', { name: 'Transfer history' }).click();
+  await expect(page.getByRole('progressbar', { name: 'config.yml' })).toBeVisible();
+  await page.keyboard.press('Escape');
 
   const path = remotePane.getByRole('button', { name: '编辑目录路径' });
   await path.click();
@@ -815,11 +857,11 @@ test('the remote path and parent directory work while a download is running', as
   await editor.press('Enter');
   await expect(path).toHaveText('/var');
   await expect(remotePane.getByText('ok.log')).toBeVisible();
-  await expect(progress).toContainText('Downloading config.yml');
+  await expect(progress).toBeVisible();
 
   await remotePane.getByTitle('..', { exact: true }).click();
   await expect(path).toHaveText('/');
-  await expect(progress).toContainText('Downloading config.yml');
+  await expect(progress).toBeVisible();
   await complete(page);
   await expect(progress).toHaveCount(0);
   await expect(localPane.getByText('config.yml')).toBeVisible();
@@ -1078,7 +1120,7 @@ test('drag and drop: `..` dragged away and back does not go up, like any row', a
   await expect(localPane.getByRole('button', { name: '编辑目录路径' })).toHaveText('/home/user/work');
 });
 
-test('drag and drop: a drop on the transfer strip goes to the pane above it', async ({ page }) => {
+test('drag and drop: queue a download at the bottom of the local pane during an upload', async ({ page }) => {
   await boot(page);
   await openHostFiles(page, 'web-1');
   const localPane = page.getByRole('region', { name: 'Local' });
@@ -1091,10 +1133,9 @@ test('drag and drop: a drop on the transfer strip goes to the pane above it', as
   const strip = page.getByLabel('transfer progress');
   await expect(strip).toBeVisible();
 
-  // Released on the strip's local half: a download into the local pane's directory,
-  // queued behind the upload.
+  // The panes now extend all the way down to the status bar.
   const x = (await centre(localPane)).x;
-  const y = (await centre(strip)).y;
+  const y = await localPane.evaluate((pane) => pane.getBoundingClientRect().bottom - 8);
   await dragOnto(page, remotePane.getByTitle('config.yml', { exact: true }), { x, y });
   await complete(page);
   await expect

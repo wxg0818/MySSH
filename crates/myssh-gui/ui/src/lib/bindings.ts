@@ -291,7 +291,7 @@ async terminalPaste() : Promise<Result<null, CommandError>> {
  * registers the manager under a fresh public id, and spawns the per-session
  * forwarder; the `sftp-connected` ack then arrives stamped with that id (§3.4).
  */
-async sftpOpen(hostName: string) : Promise<Result<number, CommandError>> {
+async sftpOpen(hostName: string) : Promise<Result<number, SftpOpenErrorDto>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("sftp_open", { hostName }) };
 } catch (e) {
@@ -530,6 +530,32 @@ async refreshMetrics() : Promise<Result<null, CommandError>> {
 }
 },
 /**
+ * Wake a single host's SSH monitor poller to re-check after a host key change.
+ */
+async refreshHostMetrics(name: string) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("refresh_host_metrics", { name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Verify and commit a pending host key change registered from a live SSH handshake.
+ *
+ * Runs blocking `known_hosts` locking, host-route revalidation, backup, and
+ * atomic replacement inside `spawn_blocking`. On first settlement, wakes only
+ * the registered SSH monitor pollers for this candidate.
+ */
+async trustChangedHostKey(input: ConfirmHostKeyInput) : Promise<Result<HostKeyUpdateDto, HostKeyUpdateErrorDto>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("trust_changed_host_key", { input }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Decrypt `key_path` with `passphrase` and remember it for this process. Only a
  * key the core reported in `key-passphrase-required` is accepted; connections
  * waiting on it retry at once.
@@ -625,6 +651,7 @@ async saveUpdateConfig(config: UpdateConfigDto) : Promise<Result<null, CommandEr
 export const events = __makeEvents__<{
 error: Error,
 filePreview: FilePreview,
+hostKeyChangeInvalidated: HostKeyChangeInvalidated,
 hostLatencyUpdated: HostLatencyUpdated,
 hostStatusChanged: HostStatusChanged,
 hostsLoaded: HostsLoaded,
@@ -650,6 +677,7 @@ updateAvailable: UpdateAvailable
 }>({
 error: "error",
 filePreview: "file-preview",
+hostKeyChangeInvalidated: "host-key-change-invalidated",
 hostLatencyUpdated: "host-latency-updated",
 hostStatusChanged: "host-status-changed",
 hostsLoaded: "hosts-loaded",
@@ -681,6 +709,10 @@ updateAvailable: "update-available"
 /** user-defined types **/
 
 export type CommandError = { message: string }
+/**
+ * Inbound confirmation request submitted by the verification dialog.
+ */
+export type ConfirmHostKeyInput = { changeId: string; targetName: string; oldFingerprint: string; newFingerprint: string; manualConfirmed: boolean; verificationText: string }
 /**
  * Live connection state for a host (tech-gui.md §4.1). Internally tagged so the
  * frontend consumes a discriminated union keyed on `kind`.
@@ -721,6 +753,42 @@ export type HostGroupDto = { id: string; name: string; icon: string; color: stri
  */
 export type HostInputDto = { name: string; hostname: string; user: string; port: number; identityFile?: string | null; password?: string | null; proxyJump?: string | null; tags: string[]; groupId?: string | null; notes?: string | null; monitoring?: MonitorModeDto | null; monitorPort?: number | null; localForwards: LocalForwardDto[]; tunnelAutostart: boolean; forwardAgent: boolean }
 /**
+ * Action available for a host key mismatch.
+ */
+export type HostKeyActionDto = "replace" | "pinPrimary" | "reviewOnly"
+/**
+ * Structured host key change payload sent to the frontend for verification.
+ */
+export type HostKeyChangeDto = { changeId: string | null; targetName: string; host: string; port: number; isJump: boolean; hopIndex: number; keyType: string; newFingerprint: string; savedKeys: SavedHostKeyDto[]; oldFingerprint: string | null; file: string; writeFile: string | null; legacy: boolean; verifyCommand: string | null; action: HostKeyActionDto; reason: HostKeyReasonDto | null; remainingMs: number }
+/**
+ * A previously issued host key change candidate became invalid.
+ */
+export type HostKeyChangeInvalidated = { changeId: string; reason: HostKeyInvalidatedReasonDto }
+/**
+ * Why a previously issued host key `changeId` was invalidated.
+ */
+export type HostKeyInvalidatedReasonDto = "conflict" | "stale" | "routeChanged" | "expired"
+/**
+ * Reason a host key mismatch cannot be automatically replaced.
+ */
+export type HostKeyReasonDto = "differentType" | "multipleKeys" | "protected" | "legacyMultiple" | "conflict" | "capacity" | "routeChanged" | "expired" | "stale"
+/**
+ * Result returned by `trust_changed_host_key` on success.
+ */
+export type HostKeyUpdateDto = { changeId: string; outcome: HostKeyUpdateOutcomeDto; backupPath: string | null; retryTargets: string[] }
+/**
+ * Machine-readable error code returned by `trust_changed_host_key`.
+ */
+export type HostKeyUpdateErrorCodeDto = "expired" | "stale" | "conflict" | "routeChanged" | "protected" | "invalidConfirmation" | "fingerprintMismatch" | "busy" | "readFailed" | "backupFailed" | "writeFailed" | "commitUncertain"
+/**
+ * Structured error returned by `trust_changed_host_key`.
+ */
+export type HostKeyUpdateErrorDto = { code: HostKeyUpdateErrorCodeDto; message: string; backupPath: string | null }
+/**
+ * Outcome of a committed host key update.
+ */
+export type HostKeyUpdateOutcomeDto = "applied" | "alreadyApplied"
+/**
  * A host's round-trip latency, sent every poll cycle (tech-gui.md §4.3).
  * `latencyMs: null` means the last probe got no answer.
  */
@@ -732,7 +800,7 @@ export type HostSourceDto = "sshConfig" | "manual"
 /**
  * A host's connection status changed (tech-gui.md §4.3).
  */
-export type HostStatusChanged = { hostName: string; status: ConnectionStatusDto }
+export type HostStatusChanged = { hostName: string; status: ConnectionStatusDto; hostKey: HostKeyChangeDto | null }
 /**
  * Full host list broadcast. Emitted by `reload_hosts` after refreshing the
  * cache; the bridge does not map `HostsLoaded` (tech-gui.md §3.4).
@@ -803,6 +871,10 @@ export type PasswordRequired = { requestId: number; hostName: string; login: str
  */
 export type ProcessDto = { name: string; cpuPercent: number; memPercent: number }
 /**
+ * One saved host key entry displayed in the host key verification dialog.
+ */
+export type SavedHostKeyDto = { keyType: string; fingerprint: string }
+/**
  * A service detected on a host with its quick-scan metrics (tech-gui.md §4.1).
  */
 export type ServiceDto = { kind: ServiceKindDto; metrics: ServiceMetricDto[] }
@@ -847,6 +919,11 @@ export type SftpDisconnected = { sessionId: number; reason: string }
  * §4.3). The core's `Result<(), String>` is flattened to `ok` + an optional `error`.
  */
 export type SftpOpDone = { sessionId: number; ok: boolean; error?: string | null }
+/**
+ * Structured error returned by `sftp_open`, carrying host key change details
+ * when the connection was refused for a changed host key.
+ */
+export type SftpOpenErrorDto = { message: string; hostKey: HostKeyChangeDto | null }
 /**
  * A saved command snippet as the frontend sees it (tech-gui.md §4.1). Crosses the
  * boundary both ways — outbound for `list_snippets`, inbound for `save_snippet` —
@@ -895,7 +972,7 @@ export type TemplateRunModeDto = "exec" | "terminal"
 /**
  * A terminal connection advanced through its user-visible phases.
  */
-export type TerminalConnectProgress = { sessionId: number; stage: TerminalConnectStage; message: string }
+export type TerminalConnectProgress = { sessionId: number; stage: TerminalConnectStage; message: string; hostKey: HostKeyChangeDto | null }
 export type TerminalConnectStage = "connecting" | "authenticating" | "openingChannel" | "ready" | "failed" | "cancelled"
 /**
  * A terminal session's remote shell exited or its connection dropped (tech-gui.md
@@ -903,7 +980,7 @@ export type TerminalConnectStage = "connecting" | "authenticating" | "openingCha
  * id, §3.4). A failed connect includes its reason so the frontend can preserve the
  * failure panel even when the exit forwarder wins the event race.
  */
-export type TerminalExited = { sessionId: number; hadOutput: boolean; connectError: string | null }
+export type TerminalExited = { sessionId: number; hadOutput: boolean; connectError: string | null; hostKey: HostKeyChangeDto | null }
 /**
  * Returned by `terminal_open`: public session id and the authenticated loopback
  * WebSocket URL used to stream terminal I/O directly to xterm.js.

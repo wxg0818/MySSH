@@ -12,15 +12,17 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tokio::time;
 
-use crate::event::{CoreEvent, Metrics, ProcessInfo};
+use crate::event::{CoreEvent, HostKeyChangeSource, Metrics, ProcessInfo};
 use crate::ssh::client::{ConnectionStatus, Host, MonitorMode};
+use crate::ssh::host_key_change;
 use crate::ssh::identity;
 use crate::ssh::metrics::{
     parse_cpu_cp_time, parse_cpu_proc_stat, parse_cpu_top, parse_cpu_top_macos, parse_disk_df,
@@ -65,6 +67,22 @@ const CPU_FREEBSD_CMD: &str =
 // `LC_ALL=C` GNU ps replaces every non-ASCII byte of a process name with '?'.
 const PS_LOCALE: &str = "env LC_ALL= LC_NUMERIC=C LC_MESSAGES=C";
 
+/// Single lightweight preflight probe sent before any metrics or discovery commands.
+/// Works under POSIX shells as well as csh/tcsh/fish, while failing cleanly on
+/// network appliances whose login shell is a restricted CLI (e.g. `/bin/cli`).
+const SHELL_PROBE_CMD: &str = "sh -c 'echo __MYSSH_OK__'";
+const SHELL_PROBE_EXPECTED: &str = "__MYSSH_OK__";
+const SHELL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Consecutive empty or timed-out metric cycles before tripping the circuit breaker.
+const MAX_EMPTY_METRIC_CYCLES: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellCapability {
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
 struct BackoffState {
     step: usize,
 }
@@ -96,6 +114,8 @@ pub struct PollManager {
     task_handles: Vec<JoinHandle<()>>,
     /// Per-host channel to send an immediate-refresh signal.
     refresh_txs: HashMap<String, mpsc::Sender<()>>,
+    /// Per-SSH-host wakeup used after host-key verification or manual re-check.
+    host_key_wakeups: HashMap<String, Arc<Notify>>,
 }
 
 impl PollManager {
@@ -103,20 +123,35 @@ impl PollManager {
     pub fn start(hosts: Vec<Host>, tx: mpsc::Sender<CoreEvent>, poll_interval: Duration) -> Self {
         let mut task_handles = Vec::with_capacity(hosts.len());
         let mut refresh_txs = HashMap::with_capacity(hosts.len());
+        let mut host_key_wakeups = HashMap::new();
 
         for host in hosts {
             let (refresh_tx, refresh_rx) = mpsc::channel::<()>(4);
             refresh_txs.insert(host.name.clone(), refresh_tx);
+            let host_key_wakeup = if host.monitoring == MonitorMode::Ssh {
+                let notify = Arc::new(Notify::new());
+                host_key_wakeups.insert(host.name.clone(), Arc::clone(&notify));
+                Some(notify)
+            } else {
+                None
+            };
 
             let event_tx = tx.clone();
             let interval = poll_interval;
-            let handle = tokio::spawn(run_host_poller(host, event_tx, interval, refresh_rx));
+            let handle = tokio::spawn(run_host_poller(
+                host,
+                event_tx,
+                interval,
+                refresh_rx,
+                host_key_wakeup,
+            ));
             task_handles.push(handle);
         }
 
         Self {
             task_handles,
             refresh_txs,
+            host_key_wakeups,
         }
     }
 
@@ -126,6 +161,17 @@ impl PollManager {
             if tx.try_send(()).is_err() {
                 tracing::debug!(host = %name, "refresh signal dropped — channel full or closed");
             }
+        }
+    }
+
+    /// Wake a single SSH poller that is currently waiting after a host-key failure.
+    /// Returns `true` if a matching SSH poller exists.
+    pub fn refresh_one(&self, name: &str) -> bool {
+        if let Some(notify) = self.host_key_wakeups.get(name) {
+            notify.notify_waiters();
+            true
+        } else {
+            false
         }
     }
 
@@ -148,9 +194,19 @@ async fn run_host_poller(
     tx: mpsc::Sender<CoreEvent>,
     poll_interval: Duration,
     refresh_rx: mpsc::Receiver<()>,
+    host_key_wakeup: Option<Arc<Notify>>,
 ) {
     match host.monitoring {
-        MonitorMode::Ssh => run_ssh_poller(host, tx, poll_interval, refresh_rx).await,
+        MonitorMode::Ssh => {
+            run_ssh_poller(
+                host,
+                tx,
+                poll_interval,
+                refresh_rx,
+                host_key_wakeup.unwrap_or_else(|| Arc::new(Notify::new())),
+            )
+            .await
+        }
         MonitorMode::TcpPort => run_tcp_poller(host, tx, poll_interval, refresh_rx).await,
     }
 }
@@ -288,10 +344,13 @@ async fn run_ssh_poller(
     tx: mpsc::Sender<CoreEvent>,
     poll_interval: Duration,
     mut refresh_rx: mpsc::Receiver<()>,
+    host_key_wakeup: Arc<Notify>,
 ) {
     let mut backoff = BackoffState::new();
     let mut session: Option<SshSession> = None;
     let mut discovery_done = false; // Track if we've done Quick Scan
+    let mut shell_cap = ShellCapability::Unknown;
+    let mut empty_metric_cycles: u8 = 0;
 
     loop {
         // Ensure we have a live session.
@@ -304,6 +363,24 @@ async fn run_ssh_poller(
                     discovery_done = false; // Reset discovery flag on new connection
                 }
                 Err(e) => {
+                    if let Some(change) = host_key_change::from_error(&e) {
+                        tracing::warn!(host = %host.name, "SSH host key changed");
+                        let woken = host_key_wakeup.notified();
+                        tokio::pin!(woken);
+                        let _ = tx
+                            .send(CoreEvent::HostKeyChanged {
+                                source: HostKeyChangeSource::Monitor(host.name.clone()),
+                                change,
+                            })
+                            .await;
+                        send_latency(&tx, &host.name, None).await;
+                        let delay = backoff.next_delay();
+                        tokio::select! {
+                            () = &mut woken => {}
+                            () = wait_backoff(delay, &mut refresh_rx) => {}
+                        }
+                        continue;
+                    }
                     // The whole chain: "SSH connection failed" alone does not say
                     // whether the port was closed, the name did not resolve or the
                     // host key changed.
@@ -337,6 +414,40 @@ async fn run_ssh_poller(
                     continue;
                 }
             }
+        }
+
+        // Preflight check once per poller lifecycle: verify the remote login shell can
+        // execute standard POSIX `sh` commands before launching quick_scan or metrics.
+        // Non-standard appliance CLIs (e.g. `/bin/cli`) degrade to reachability-only.
+        if shell_cap == ShellCapability::Unknown {
+            if let Some(sess) = &session {
+                shell_cap = probe_shell_capability(sess, &host.name).await;
+            }
+        }
+
+        if shell_cap == ShellCapability::Unsupported {
+            let sess = session.as_ref().expect("session is Some here");
+            match sess.rtt(LATENCY_SAMPLES).await {
+                Ok(latency) => {
+                    backoff.reset();
+                    send_latency(&tx, &host.name, Some(latency)).await;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        host = %host.name,
+                        error = %e,
+                        "SSH reachability check failed"
+                    );
+                    session.take();
+                    send_status(&tx, &host.name, ConnectionStatus::Failed(e.to_string())).await;
+                    send_latency(&tx, &host.name, None).await;
+                    let delay = backoff.next_delay();
+                    wait_backoff(delay, &mut refresh_rx).await;
+                    continue;
+                }
+            }
+            wait_or_refresh(poll_interval, &mut refresh_rx).await;
+            continue;
         }
 
         // Run Quick Scan once per connection (don't block UI)
@@ -383,6 +494,19 @@ async fn run_ssh_poller(
                 // on connect instead pins a host that authenticates but cannot run
                 // commands (a network appliance) to the first backoff step forever.
                 backoff.reset();
+                if metrics_empty(&metrics) {
+                    empty_metric_cycles = empty_metric_cycles.saturating_add(1);
+                    if empty_metric_cycles >= MAX_EMPTY_METRIC_CYCLES {
+                        tracing::warn!(
+                            host = %host.name,
+                            cycles = empty_metric_cycles,
+                            "SSH metrics repeatedly empty; degrading monitoring to reachability-only"
+                        );
+                        shell_cap = ShellCapability::Unsupported;
+                    }
+                } else {
+                    empty_metric_cycles = 0;
+                }
                 if tx
                     .send(CoreEvent::MetricsUpdate(host.name.clone(), metrics))
                     .await
@@ -395,10 +519,22 @@ async fn run_ssh_poller(
                 send_latency(&tx, &host.name, latency).await;
             }
             Err(e) => {
-                tracing::warn!(host = %host.name, error = %e, "SSH metric collection failed");
+                let reason = e.to_string();
+                tracing::warn!(host = %host.name, error = %reason, "SSH metric collection failed");
+                if reason.contains("timed out") {
+                    empty_metric_cycles = empty_metric_cycles.saturating_add(1);
+                    if empty_metric_cycles >= MAX_EMPTY_METRIC_CYCLES {
+                        tracing::warn!(
+                            host = %host.name,
+                            cycles = empty_metric_cycles,
+                            "SSH metrics repeatedly timed out; degrading monitoring to reachability-only"
+                        );
+                        shell_cap = ShellCapability::Unsupported;
+                    }
+                }
                 // Session is broken — drop it and reconnect next iteration.
                 session.take();
-                send_status(&tx, &host.name, ConnectionStatus::Failed(e.to_string())).await;
+                send_status(&tx, &host.name, ConnectionStatus::Failed(reason)).await;
                 send_latency(&tx, &host.name, None).await;
                 let delay = backoff.next_delay();
                 wait_backoff(delay, &mut refresh_rx).await;
@@ -449,6 +585,47 @@ async fn wait_backoff(delay: Duration, refresh_rx: &mut mpsc::Receiver<()>) {
             }
         }
     }
+}
+
+async fn probe_shell_capability(session: &SshSession, host_name: &str) -> ShellCapability {
+    match session
+        .run_command_with_timeout(SHELL_PROBE_CMD, SHELL_PROBE_TIMEOUT)
+        .await
+    {
+        Ok((stdout, status))
+            if matches!(status, None | Some(0))
+                && stdout
+                    .lines()
+                    .any(|line| line.trim() == SHELL_PROBE_EXPECTED) =>
+        {
+            ShellCapability::Supported
+        }
+        Ok((stdout, status)) => {
+            tracing::warn!(
+                host = %host_name,
+                ?status,
+                output_len = stdout.len(),
+                "non-POSIX or appliance shell detected; degrading monitoring to reachability-only"
+            );
+            ShellCapability::Unsupported
+        }
+        Err(e) => {
+            tracing::warn!(
+                host = %host_name,
+                error = %e,
+                "shell capability probe failed; degrading monitoring to reachability-only"
+            );
+            ShellCapability::Unsupported
+        }
+    }
+}
+
+fn metrics_empty(m: &Metrics) -> bool {
+    m.cpu_percent.is_none()
+        && m.ram_percent.is_none()
+        && m.disk_percent.is_none()
+        && m.uptime.is_none()
+        && m.load_avg.is_none()
 }
 
 async fn send_status(tx: &mpsc::Sender<CoreEvent>, name: &str, status: ConnectionStatus) {

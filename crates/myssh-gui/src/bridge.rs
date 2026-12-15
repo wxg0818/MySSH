@@ -3,12 +3,13 @@
 //! and discovered services land here. Each terminal forwards its own raw bytes
 //! and publishes its exit after delivering its last output.
 
-use myssh_core::event::{CoreEvent, SessionId, TerminalConnectStage};
+use myssh_core::event::{CoreEvent, HostKeyChangeSource, SessionId, TerminalConnectStage};
+use myssh_core::ssh::host_key_change::ChangeSourceKind;
 use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
 use tokio::sync::mpsc;
 
-use crate::dto::{FileEntryDto, TransferProgressDto, TunnelStatusDto};
+use crate::dto::{ConnectionStatusDto, FileEntryDto, TransferProgressDto, TunnelStatusDto};
 use crate::events;
 use crate::state::GuiState;
 
@@ -20,9 +21,44 @@ pub async fn forward_core_events(app: AppHandle, mut rx: mpsc::Receiver<CoreEven
                 let _ = events::HostStatusChanged {
                     host_name,
                     status: (&status).into(),
+                    host_key: None,
                 }
                 .emit(&app);
             }
+            CoreEvent::HostKeyChanged { source, change } => match source {
+                HostKeyChangeSource::Terminal(inner_id) => {
+                    if let Some((session_id, message, dto, invalidated)) = app
+                        .state::<GuiState>()
+                        .register_terminal_host_key_change(inner_id, change)
+                    {
+                        for inv in invalidated {
+                            let _ = inv.emit(&app);
+                        }
+                        let _ = events::TerminalConnectProgress {
+                            session_id,
+                            stage: events::TerminalConnectStage::Failed,
+                            message,
+                            host_key: Some(dto),
+                        }
+                        .emit(&app);
+                    }
+                }
+                HostKeyChangeSource::Monitor(host_name) => {
+                    let message = change.message().to_string();
+                    let (dto, invalidated) = app
+                        .state::<GuiState>()
+                        .register_host_key_change(change, ChangeSourceKind::Monitor);
+                    for inv in invalidated {
+                        let _ = inv.emit(&app);
+                    }
+                    let _ = events::HostStatusChanged {
+                        host_name,
+                        status: ConnectionStatusDto::Failed { message },
+                        host_key: Some(dto),
+                    }
+                    .emit(&app);
+                }
+            },
             CoreEvent::HostLatency(host_name, latency) => {
                 let _ = events::HostLatencyUpdated {
                     host_name,
@@ -95,11 +131,13 @@ pub async fn forward_core_events(app: AppHandle, mut rx: mpsc::Receiver<CoreEven
                     inner_id,
                     stage,
                     message.clone(),
+                    None,
                 ) {
                     let _ = events::TerminalConnectProgress {
                         session_id,
                         stage: stage.into(),
                         message,
+                        host_key: None,
                     }
                     .emit(&app);
                 }

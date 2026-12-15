@@ -5,10 +5,12 @@
 //! values over an `mpsc` channel. Frontends wrap these into their own event
 //! type alongside input events.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::snippets::Snippet;
 use crate::ssh::client::{ConnectionStatus, Host};
+use crate::ssh::host_key_change::HostKeyChange;
 use crate::ssh::key_setup::KeySetupStep;
 use crate::ssh::sftp::FileEntry;
 use crate::ssh::tunnel::TunnelStatus;
@@ -18,6 +20,13 @@ use crate::ssh::tunnel::TunnelStatus;
 pub type HostId = String;
 pub type SessionId = u64;
 pub type TransferId = u64;
+
+/// Origin of a structured host key change event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKeyChangeSource {
+    Terminal(SessionId),
+    Monitor(HostId),
+}
 
 /// The user-visible phases of an interactive terminal connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +97,14 @@ pub enum CoreEvent {
     FileTransferProgress(TransferId, u64, u64),
     /// An error message surfaced to the user.
     Error(String),
+    /// Structured host key mismatch from a terminal or background monitor.
+    HostKeyChanged {
+        source: HostKeyChangeSource,
+        change: Arc<HostKeyChange>,
+    },
+    /// Human-readable terminal host-key refusal notice for pure-text frontends (TUI).
+    /// GUI ignores this because it handles [`CoreEvent::HostKeyChanged`] directly.
+    PtyHostKeyNotice(String),
     /// Host list loaded from disk / SSH config in a background task.
     HostsLoaded(Vec<Host>),
     /// Snippet list loaded from disk in a background task.

@@ -10,13 +10,15 @@ use std::time::Duration;
 
 use myssh_core::event::{CoreEvent, SessionId, TerminalConnectStage, TransferId};
 use myssh_core::ssh::client::Host;
+use myssh_core::ssh::host_key_change::{ChangeSourceKind, HostKeyChange, HostKeyChangeStore};
 use myssh_core::ssh::pool::PollManager;
 use myssh_core::ssh::pty::PtyManager;
 use myssh_core::ssh::sftp::{SftpCommand, SftpManager};
 use myssh_core::ssh::tunnel::TunnelManager;
 use tokio::sync::mpsc;
 
-use crate::dto::{HostDto, TunnelStatusDto};
+use crate::dto::{HostDto, HostKeyChangeDto, TunnelStatusDto};
+use crate::events;
 use crate::terminal_output::{OutputControl, TerminalOutput, TerminalWsServer, RAW_OUTPUT_SLOTS};
 
 /// Metric poll cadence. Mirrors the TUI's fixed interval; a configurable refresh
@@ -71,6 +73,13 @@ impl SessionRegistry {
     }
 }
 
+#[derive(Clone)]
+struct TerminalProgressState {
+    stage: TerminalConnectStage,
+    message: String,
+    host_key: Option<HostKeyChangeDto>,
+}
+
 pub struct GuiState {
     /// Cached host list, mapped to `HostDto` on demand for `list_hosts`.
     hosts: RwLock<Vec<Host>>,
@@ -98,8 +107,10 @@ pub struct GuiState {
     /// Public id <-> inner handle mapping for all sessions.
     sessions: Mutex<SessionRegistry>,
     /// Latest connection phase for each live PTY, retained long enough to attach
-    /// a failed-connect reason to a terminal-exited event.
-    terminal_progress: Mutex<HashMap<SessionId, (TerminalConnectStage, String)>>,
+    /// a failed-connect reason and host-key details to a terminal-exited event.
+    terminal_progress: Mutex<HashMap<SessionId, TerminalProgressState>>,
+    /// Pending host-key change candidates and one-time confirmation store.
+    host_key_changes: Arc<HostKeyChangeStore>,
     /// Every host's port-forwarding tunnel. Unlike the pollers it is never rebuilt on
     /// reload — that would drop live tunnels on each save — only reconciled.
     tunnels: Mutex<TunnelManager>,
@@ -127,6 +138,7 @@ impl GuiState {
             key_setup: Mutex::new(None),
             sessions: Mutex::new(SessionRegistry::default()),
             terminal_progress: Mutex::new(HashMap::new()),
+            host_key_changes: Arc::new(HostKeyChangeStore::new()),
             tunnels: Mutex::new(TunnelManager::new(engine_tx.clone())),
             tunnels_autostarted: AtomicBool::new(false),
             tunnel_statuses: Mutex::new(HashMap::new()),
@@ -134,9 +146,86 @@ impl GuiState {
         }
     }
 
-    /// Replace the host cache with a freshly loaded list.
-    pub fn set_hosts(&self, hosts: Vec<Host>) {
+    /// Replace the host cache with a freshly loaded list and invalidate any
+    /// pending host-key candidates whose route no longer matches.
+    pub fn set_hosts(&self, hosts: Vec<Host>) -> Vec<events::HostKeyChangeInvalidated> {
+        let invalidated = self
+            .host_key_changes
+            .invalidate_for_hosts(&hosts)
+            .iter()
+            .map(events::HostKeyChangeInvalidated::from)
+            .collect();
         *self.hosts.write().expect("hosts lock poisoned") = hosts;
+        invalidated
+    }
+
+    /// Access the shared host-key change store for blocking confirmation tasks.
+    pub fn host_key_change_store(&self) -> Arc<HostKeyChangeStore> {
+        Arc::clone(&self.host_key_changes)
+    }
+
+    /// Register a host-key change observed by SFTP or a background monitor.
+    pub fn register_host_key_change(
+        &self,
+        change: Arc<HostKeyChange>,
+        source_kind: ChangeSourceKind,
+    ) -> (HostKeyChangeDto, Vec<events::HostKeyChangeInvalidated>) {
+        let outcome = self.host_key_changes.register(change, source_kind);
+        let invalidated = outcome
+            .invalidated
+            .iter()
+            .map(events::HostKeyChangeInvalidated::from)
+            .collect();
+        (HostKeyChangeDto::from(outcome.view), invalidated)
+    }
+
+    /// Register a terminal host-key change only if the PTY is still mapped to
+    /// an open frontend session, and record it in `terminal_progress`.
+    pub fn register_terminal_host_key_change(
+        &self,
+        inner: SessionId,
+        change: Arc<HostKeyChange>,
+    ) -> Option<(
+        SessionId,
+        String,
+        HostKeyChangeDto,
+        Vec<events::HostKeyChangeInvalidated>,
+    )> {
+        let public = self
+            .sessions
+            .lock()
+            .expect("sessions lock poisoned")
+            .public_by_pty
+            .get(&inner)
+            .copied()?;
+        let message = change.message().to_string();
+        let (dto, invalidated) =
+            self.register_host_key_change(change, ChangeSourceKind::Interactive);
+        self.terminal_progress
+            .lock()
+            .expect("terminal_progress lock poisoned")
+            .insert(
+                inner,
+                TerminalProgressState {
+                    stage: TerminalConnectStage::Failed,
+                    message: message.clone(),
+                    host_key: Some(dto.clone()),
+                },
+            );
+        Some((public, message, dto, invalidated))
+    }
+
+    /// Wake a single host's SSH monitor poller to re-check immediately.
+    pub fn refresh_host_metrics(&self, name: &str) -> Result<(), String> {
+        let guard = self.poll.lock().expect("poll lock poisoned");
+        let Some(poll) = guard.as_ref() else {
+            return Err(format!("metrics poller is not running for '{name}'"));
+        };
+        if poll.refresh_one(name) {
+            Ok(())
+        } else {
+            Err(format!("no SSH metrics poller found for '{name}'"))
+        }
     }
 
     /// Clone the shared engine sender for a command that drives the core directly and
@@ -364,6 +453,7 @@ impl GuiState {
         inner: SessionId,
         stage: TerminalConnectStage,
         message: String,
+        host_key: Option<HostKeyChangeDto>,
     ) -> Option<SessionId> {
         let public = self
             .sessions
@@ -376,7 +466,14 @@ impl GuiState {
             self.terminal_progress
                 .lock()
                 .expect("terminal_progress lock poisoned")
-                .insert(inner, (stage, message.clone()));
+                .insert(
+                    inner,
+                    TerminalProgressState {
+                        stage,
+                        message: message.clone(),
+                        host_key,
+                    },
+                );
             return public;
         }
         tracing::debug!(
@@ -481,15 +578,17 @@ impl GuiState {
     /// `PtyManager` slot, so — like the TUI's `PtyExited` handler — we `close` it
     /// here (a no-op control send to a dead task) to avoid leaking the session Vec
     /// entry on every remote exit or failed connect.
-    pub fn terminal_exited(&self, inner: SessionId) -> Option<(SessionId, Option<String>)> {
-        let connect_error = self
+    pub fn terminal_exited(
+        &self,
+        inner: SessionId,
+    ) -> Option<(SessionId, Option<String>, Option<HostKeyChangeDto>)> {
+        let (connect_error, host_key) = self
             .terminal_progress
             .lock()
             .expect("terminal_progress lock poisoned")
             .remove(&inner)
-            .and_then(|(stage, message)| {
-                (stage == TerminalConnectStage::Failed).then_some(message)
-            });
+            .filter(|state| state.stage == TerminalConnectStage::Failed)
+            .map_or((None, None), |state| (Some(state.message), state.host_key));
         let public = self
             .sessions
             .lock()
@@ -500,7 +599,7 @@ impl GuiState {
             .lock()
             .expect("terminal output lock poisoned")
             .remove(&inner);
-        public.map(|public| (public, connect_error))
+        public.map(|public| (public, connect_error, host_key))
     }
 
     /// Store a freshly connected SFTP manager under a new public session id (§3.4).
@@ -715,7 +814,7 @@ mod tests {
         // Live session: `parser_for` is Some only while the manager holds the slot.
         assert!(state.pty.lock().unwrap().parser_for(inner).is_some());
 
-        assert_eq!(state.terminal_exited(inner), Some((public, None)));
+        assert_eq!(state.terminal_exited(inner), Some((public, None, None)));
         // Pruned — no leaked PtyManager.sessions entry.
         assert!(state.pty.lock().unwrap().parser_for(inner).is_none());
     }

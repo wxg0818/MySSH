@@ -9,20 +9,38 @@
   import { lastError } from '$lib/stores/notifications';
   import { displayHostname, maskText, streamerMode } from '$lib/stores/streamer';
   import { sessions, sessionLabel, sessionStatusDot } from '$lib/stores/sessions';
+  import { activeEntity } from '$lib/stores/activeEntity';
   import { hosts } from '$lib/stores/hosts';
   import { latencies, latencyStatus, formatLatency } from '$lib/stores/latency';
   import { findGroupContainingSession, listLeaves, paneLayouts } from '$lib/stores/paneLayout';
+  import { transferHistory, summarizeHistory } from '$lib/stores/transferHistory';
   import { StatusDot } from '$lib/theme';
   import { LATENCY_TEXT, SESSION_STATUS_TEXT, paneSummary } from './statusBarText';
+  import { shellCopy } from './shellCopy';
+  import TransferHistoryPopover from './TransferHistoryPopover.svelte';
 
   let { focusedSessionId = null }: { focusedSessionId?: number | null } = $props();
+
+  let popoverOpen = $state(false);
+  let triggerEl = $state<HTMLButtonElement>();
 
   const terminal = $derived(
     focusedSessionId == null
       ? undefined
       : $sessions.find((s) => s.id === focusedSessionId && s.kind === 'terminal')
   );
-  const host = $derived(terminal ? $hosts.find((h) => h.name === terminal.hostName) : undefined);
+  const standaloneSftp = $derived(
+    !terminal && $activeEntity.kind === 'session'
+      ? $sessions.find((s) => s.id === $activeEntity.id && s.kind === 'sftp')
+      : undefined
+  );
+  const sftpSession = $derived(
+    terminal?.pairedTo != null
+      ? $sessions.find((s) => s.id === terminal.pairedTo && s.kind === 'sftp')
+      : standaloneSftp
+  );
+  const scopeSession = $derived(terminal ?? standaloneSftp);
+  const host = $derived(scopeSession ? $hosts.find((h) => h.name === scopeSession.hostName) : undefined);
   const address = $derived(host ? displayHostname(host.hostname, $streamerMode) : '');
   const latency = $derived(terminal ? $latencies.get(terminal.hostName) : undefined);
   const pane = $derived.by(() => {
@@ -33,10 +51,20 @@
     const leaves = listLeaves(layout.root);
     return { index: leaves.findIndex((leaf) => leaf.sessionId === terminal.id) + 1, total: leaves.length };
   });
-  const sftpReady = $derived(
-    terminal?.pairedTo != null && $sessions.some((s) => s.id === terminal.pairedTo && s.status === 'connected')
-  );
+  const sftpReady = $derived(sftpSession?.status === 'connected');
   const right = $derived(terminal && terminal.status === 'connected' ? paneSummary(pane, sftpReady) : '');
+
+  const transferItems = $derived(sftpSession ? ($transferHistory.get(sftpSession.id) ?? []) : []);
+  const transferSummary = $derived(summarizeHistory(transferItems));
+  const scopeLabel = $derived(
+    scopeSession
+      ? `${sessionLabel(scopeSession)}${address ? ` · ${address}` : ''}`
+      : ''
+  );
+
+  $effect(() => {
+    if (!sftpSession) popoverOpen = false;
+  });
 </script>
 
 <footer
@@ -61,7 +89,53 @@
   {:else if !terminal}
     <span class="min-w-0 truncate">就绪</span>
   {/if}
-  {#if right}
-    <span class="ml-auto shrink-0 tabular-nums">{right}</span>
+  {#if right || sftpSession}
+    <div class="ml-auto flex shrink-0 items-center gap-3">
+      {#if right}
+        <span class="tabular-nums">{right}</span>
+      {/if}
+      {#if sftpSession}
+        <button
+          bind:this={triggerEl}
+          type="button"
+          aria-expanded={popoverOpen}
+          aria-label={$shellCopy.transfers.title}
+          class="inline-flex h-[22px] items-center gap-1.5 rounded-md border px-2 font-medium transition {popoverOpen
+            ? 'border-primary-border bg-primary-soft text-primary'
+            : 'border-transparent text-muted hover:bg-surface-inset hover:text-fg'}"
+          onclick={() => (popoverOpen = !popoverOpen)}
+        >
+          {#if transferSummary.active}
+            <span class="h-1.5 w-1.5 rounded-full bg-primary motion-safe:animate-pulse" role="img" aria-label={$shellCopy.transfers.progress}></span>
+          {/if}
+          <svg
+            class="h-3.5 w-3.5 shrink-0"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.1"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m7 15 5 5 5-5" />
+            <path d="m7 9 5-5 5 5" />
+          </svg>
+          <span>{$shellCopy.transfers.trigger}</span>
+        </button>
+      {/if}
+    </div>
   {/if}
 </footer>
+
+{#if sftpSession && scopeSession}
+  <TransferHistoryPopover
+    open={popoverOpen}
+    sftpSessionId={sftpSession.id}
+    {scopeLabel}
+    statusDot={sessionStatusDot[scopeSession.status]}
+    connected={sftpReady}
+    {triggerEl}
+    onClose={() => (popoverOpen = false)}
+  />
+{/if}

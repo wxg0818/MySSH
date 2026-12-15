@@ -268,12 +268,13 @@ fn terminal_exit_event(
     had_output: bool,
     disconnected: bool,
 ) -> Option<TerminalExited> {
-    let (session_id, connect_error) = app.state::<GuiState>().terminal_exited(inner)?;
+    let (session_id, connect_error, host_key) = app.state::<GuiState>().terminal_exited(inner)?;
     Some(TerminalExited {
         session_id,
         had_output,
         connect_error: connect_error
             .or_else(|| disconnected.then(|| "The local terminal connection was lost.".into())),
+        host_key,
     })
 }
 

@@ -7,6 +7,7 @@ import { events } from '$lib/bindings';
 import {
   applyError,
   applyFilePreview,
+  applyHostKeyChangeInvalidated,
   applyHostLatencyUpdated,
   applyHostStatusChanged,
   applyHostsLoaded,
@@ -36,6 +37,11 @@ export async function startEventBridge(): Promise<() => void> {
   try {
     offs.push(await events.hostsLoaded.listen((e) => applyHostsLoaded(e.payload)));
     offs.push(await events.hostStatusChanged.listen((e) => applyHostStatusChanged(e.payload)));
+    offs.push(
+      await events.hostKeyChangeInvalidated.listen((e) =>
+        applyHostKeyChangeInvalidated(e.payload)
+      )
+    );
     offs.push(await events.hostLatencyUpdated.listen((e) => applyHostLatencyUpdated(e.payload)));
     offs.push(await events.metricsUpdated.listen((e) => applyMetricsUpdated(e.payload)));
     offs.push(await events.servicesDetected.listen((e) => applyServicesDetected(e.payload)));
@@ -47,7 +53,8 @@ export async function startEventBridge(): Promise<() => void> {
         applyTerminalExited(
           e.payload.sessionId,
           e.payload.hadOutput,
-          e.payload.connectError
+          e.payload.connectError,
+          e.payload.hostKey
         )
       )
     );

@@ -6,6 +6,8 @@ import type {
   ConnectionStatusDto,
   FilePreview,
   HostDto,
+  HostKeyChangeDto,
+  HostKeyChangeInvalidated,
   KeyPassphraseRequired,
   KeySetupComplete,
   KeySetupFailed,
@@ -23,7 +25,14 @@ import type {
   TunnelStatusChanged,
   TerminalConnectProgress
 } from '$lib/bindings';
+import { activeEntity } from '$lib/stores/activeEntity';
 import { hosts } from '$lib/stores/hosts';
+import {
+  invalidateHostKeyChange,
+  monitorHostKeyChanges,
+  observeHostKeyChange,
+  pruneHostKeyChangesForHosts
+} from '$lib/stores/hostKeyChanges';
 import { statuses } from '$lib/stores/statuses';
 import { metrics, mergeMetrics } from '$lib/stores/metrics';
 import { latencies } from '$lib/stores/latency';
@@ -57,13 +66,35 @@ export function applyHostsLoaded(payload: HostDto[]): void {
   latencies.update(prune);
   services.update(prune);
   tunnels.update(prune);
+  pruneHostKeyChangesForHosts(names);
 }
 
 export function applyHostStatusChanged(payload: {
   hostName: string;
   status: ConnectionStatusDto;
+  hostKey?: HostKeyChangeDto | null;
 }): void {
   statuses.update((m) => new Map(m).set(payload.hostName, payload.status));
+  if (payload.status.kind === 'failed' && payload.hostKey) {
+    const hostKey = payload.hostKey;
+    monitorHostKeyChanges.update((m) => new Map(m).set(payload.hostName, hostKey));
+    observeHostKeyChange(
+      hostKey,
+      { kind: 'monitor', hostName: payload.hostName },
+      { autoOpen: false }
+    );
+  } else if (payload.status.kind !== 'connecting') {
+    monitorHostKeyChanges.update((m) => {
+      if (!m.has(payload.hostName)) return m;
+      const next = new Map(m);
+      next.delete(payload.hostName);
+      return next;
+    });
+  }
+}
+
+export function applyHostKeyChangeInvalidated(payload: HostKeyChangeInvalidated): void {
+  invalidateHostKeyChange(payload.changeId, payload.reason);
 }
 
 export function applyHostLatencyUpdated(payload: { hostName: string; latencyMs: number | null }): void {
@@ -108,35 +139,109 @@ export function applySnippetResult(payload: SnippetResult): void {
 // An instant-fail connect can emit terminal-exited before terminalOpen resolves, so
 // the tab has no termId yet: park the id and let the tab reconcile once it records
 // its backend id (`terminalDidExit`), rather than stranding a dead tab open.
-const exitedBeforeMapped = new Map<number, boolean>();
-const exitErrorsBeforeMapped = new Map<number, string>();
-const progressBeforeMapped = new Map<number, TerminalConnectProgress[]>();
+export interface PendingTerminalExit {
+  hadOutput: boolean;
+  connectError?: string | null;
+  hostKey?: HostKeyChangeDto | null;
+}
+
+export type TerminalConnectProgressInput = Omit<TerminalConnectProgress, 'hostKey'> & {
+  hostKey?: HostKeyChangeDto | null;
+};
+
+const exitedBeforeMapped = new Map<number, PendingTerminalExit>();
+const progressBeforeMapped = new Map<number, TerminalConnectProgressInput[]>();
+
+function isTerminalAutoOpenTarget(sessionId: number): boolean {
+  const active = get(activeEntity);
+  return active.kind === 'session' && active.id === sessionId;
+}
+
+function recordTerminalProgressOnSession(
+  sessionId: number,
+  hostName: string,
+  stage: TerminalConnectProgress['stage'],
+  message: string,
+  hostKey?: HostKeyChangeDto | null
+): void {
+  sessions.setConnectProgress(sessionId, stage, message, hostKey);
+  if (stage === 'failed' && hostKey) {
+    observeHostKeyChange(
+      hostKey,
+      { kind: 'terminal', sessionId, hostName },
+      { autoOpen: isTerminalAutoOpenTarget(sessionId) }
+    );
+  }
+}
+
+/** Shared exit merge logic used by both live `applyTerminalExited` and the
+ *  fast-fail early-exit path in `TerminalView.svelte` (doc §8.2.4). */
+export function applyTerminalExitToSession(
+  sessionId: number,
+  exit: PendingTerminalExit
+): void {
+  const target = get(sessions).find((s) => s.id === sessionId);
+  if (!target) return;
+
+  const effectiveHostKey = exit.hostKey ?? target.hostKey ?? null;
+  if (effectiveHostKey) {
+    const message =
+      exit.connectError ?? target.connectError ?? 'Host key verification failed';
+    recordTerminalProgressOnSession(
+      target.id,
+      target.hostName,
+      'failed',
+      message,
+      effectiveHostKey
+    );
+    return;
+  }
+
+  if (exit.hadOutput) {
+    sessions.setStatus(target.id, 'closed');
+  } else if (exit.connectError) {
+    sessions.setConnectProgress(target.id, 'failed', exit.connectError);
+  } else if (target.connectStage === 'failed') {
+    sessions.setStatus(target.id, 'failed');
+  } else {
+    closeSession(target.id);
+  }
+}
 
 export function applyTerminalExited(
   sessionId: number,
   hadOutput: boolean,
-  connectError?: string | null
+  connectError?: string | null,
+  hostKey?: HostKeyChangeDto | null
 ): void {
   const target = get(sessions).find((s) => s.termId === sessionId);
   if (!target) {
-    exitedBeforeMapped.set(sessionId, hadOutput);
-    if (connectError) exitErrorsBeforeMapped.set(sessionId, connectError);
+    exitedBeforeMapped.set(sessionId, { hadOutput, connectError, hostKey });
+    return;
   }
-  else if (hadOutput) sessions.setStatus(target.id, 'closed');
-  else if (connectError) sessions.setConnectProgress(target.id, 'failed', connectError);
-  else if (target.connectStage === 'failed') sessions.setStatus(target.id, 'failed');
-  else closeSession(target.id);
+  applyTerminalExitToSession(target.id, { hadOutput, connectError, hostKey });
 }
 
-export function applyTerminalConnectProgress(payload: TerminalConnectProgress): void {
+export function applyTerminalConnectProgress(payload: TerminalConnectProgressInput): void {
   const target = get(sessions).find((s) => s.termId === payload.sessionId);
   if (!target) {
     const pending = progressBeforeMapped.get(payload.sessionId) ?? [];
-    if (pending.length < 64) pending.push(payload);
+    if (pending.length < 64) {
+      pending.push(payload);
+    } else if (payload.stage === 'failed') {
+      // Preserve the final failure event when the early-progress buffer is full.
+      pending[pending.length - 1] = payload;
+    }
     progressBeforeMapped.set(payload.sessionId, pending);
     return;
   }
-  sessions.setConnectProgress(target.id, payload.stage, payload.message);
+  recordTerminalProgressOnSession(
+    target.id,
+    target.hostName,
+    payload.stage,
+    payload.message,
+    payload.hostKey
+  );
 }
 
 /** Applies progress that arrived while `terminal_open` was still resolving. */
@@ -144,25 +249,40 @@ export function terminalConnectProgressDidMap(termId: number, sessionId: number)
   const pending = progressBeforeMapped.get(termId);
   progressBeforeMapped.delete(termId);
   if (!pending) return;
+  const target = get(sessions).find((s) => s.id === sessionId);
+  const hostName = target?.hostName ?? '';
   for (const payload of pending) {
-    sessions.setConnectProgress(sessionId, payload.stage, payload.message);
+    recordTerminalProgressOnSession(
+      sessionId,
+      hostName,
+      payload.stage,
+      payload.message,
+      payload.hostKey
+    );
   }
 }
 
-/** Whether backend session `termId` exited before its tab recorded it (the fast-fail
- *  race): its `hadOutput`, or `undefined` if it did not. Consumes the pending entry;
- *  called right after a tab sets termId. */
-export function terminalDidExit(termId: number): boolean | undefined {
-  const hadOutput = exitedBeforeMapped.get(termId);
+/** Consumes a full early-exit record that arrived before `terminal_open` returned. */
+export function consumeTerminalExit(termId: number): PendingTerminalExit | undefined {
+  const exit = exitedBeforeMapped.get(termId);
   exitedBeforeMapped.delete(termId);
-  return hadOutput;
+  return exit;
+}
+
+/** Whether backend session `termId` exited before its tab recorded it (the fast-fail
+ *  race): its `hadOutput`, or `undefined` if it did not. */
+export function terminalDidExit(termId: number): boolean | undefined {
+  const exit = exitedBeforeMapped.get(termId);
+  if (!exit) return undefined;
+  if (!exit.connectError && !exit.hostKey) exitedBeforeMapped.delete(termId);
+  return exit.hadOutput;
 }
 
 /** Consumes a failed-connect reason that arrived before `terminal_open` returned. */
 export function terminalExitError(termId: number): string | undefined {
-  const error = exitErrorsBeforeMapped.get(termId);
-  exitErrorsBeforeMapped.delete(termId);
-  return error;
+  const exit = exitedBeforeMapped.get(termId);
+  exitedBeforeMapped.delete(termId);
+  return exit?.connectError ?? undefined;
 }
 
 // SFTP events (tech-gui.md §3.4/§4.3). Each carries the backend session id the sftp
@@ -177,6 +297,9 @@ export function applySftpDirListed(payload: SftpDirListed): void {
 }
 
 export function applySftpOpDone(payload: SftpOpDone): void {
+  // The core sends a transfer's ticks before its op-done; a tick still waiting for its
+  // frame must land first, or it would be bound to the op queued behind.
+  flushTransferProgress(payload.sessionId);
   sftp.opDone(payload.sessionId, payload.ok, payload.error ?? undefined);
 }
 
@@ -190,8 +313,41 @@ export function applyFilePreview(payload: FilePreview): void {
   sftp.setPreview(payload.sessionId, { side: 'remote', path: payload.path, content: payload.content });
 }
 
+// Transfer ticks are folded in at most once a frame, the latest per session: a store
+// update re-renders the SFTP view, and more than one a frame is never seen anyway.
+const pendingProgress = new Map<number, TransferProgressDto>();
+let progressFrame: (() => void) | undefined;
+
+function nextFrame(run: () => void): () => void {
+  if (typeof requestAnimationFrame === 'function') {
+    const frame = requestAnimationFrame(run);
+    return () => cancelAnimationFrame(frame);
+  }
+  const timer = setTimeout(run, 16);
+  return () => clearTimeout(timer);
+}
+
 export function applyTransferProgress(payload: TransferProgressDto): void {
-  sftp.progress(payload.sessionId, payload);
+  pendingProgress.set(payload.sessionId, payload);
+  progressFrame ??= nextFrame(() => {
+    progressFrame = undefined;
+    flushTransferProgress();
+  });
+}
+
+/** Applies the ticks still waiting for a frame: one session's, or every session's. */
+export function flushTransferProgress(sessionId?: number): void {
+  const ids = sessionId === undefined ? [...pendingProgress.keys()] : [sessionId];
+  for (const id of ids) {
+    const tick = pendingProgress.get(id);
+    if (!tick) continue;
+    pendingProgress.delete(id);
+    sftp.progress(id, tick);
+  }
+  if (pendingProgress.size === 0 && progressFrame) {
+    progressFrame();
+    progressFrame = undefined;
+  }
 }
 
 // Auto key-setup events (tech-gui.md §4.2/§4.3). Progress advances only the active

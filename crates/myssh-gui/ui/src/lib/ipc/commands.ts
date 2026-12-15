@@ -3,10 +3,14 @@
 
 import { commands } from '$lib/bindings';
 import type {
+  ConfirmHostKeyInput,
   FileEntryDto,
   HostDto,
   HostGroupDto,
   HostInputDto,
+  HostKeyChangeDto,
+  HostKeyUpdateDto,
+  HostKeyUpdateErrorCodeDto,
   SnippetDto,
   SnippetTemplateDto,
   TerminalOpenDto,
@@ -14,6 +18,30 @@ import type {
   UpdateConfigDto,
   UpdateInfoDto
 } from '$lib/bindings';
+
+export class SftpOpenError extends Error {
+  readonly hostKey: HostKeyChangeDto | null;
+  constructor(message: string, hostKey: HostKeyChangeDto | null) {
+    super(message);
+    this.name = 'SftpOpenError';
+    this.hostKey = hostKey;
+  }
+}
+
+export class HostKeyUpdateError extends Error {
+  readonly code: HostKeyUpdateErrorCodeDto | 'transport';
+  readonly backupPath: string | null;
+  constructor(
+    code: HostKeyUpdateErrorCodeDto | 'transport',
+    message: string,
+    backupPath: string | null = null
+  ) {
+    super(message);
+    this.name = 'HostKeyUpdateError';
+    this.code = code;
+    this.backupPath = backupPath;
+  }
+}
 
 export async function listHosts(): Promise<HostDto[]> {
   const res = await commands.listHosts();
@@ -161,7 +189,9 @@ export async function terminalClose(sessionId: number): Promise<void> {
  *  wrappers use, and the tab's `sftp-*` events carry (tech-gui.md §3.4/§4.2). */
 export async function sftpOpen(hostName: string): Promise<number> {
   const res = await commands.sftpOpen(hostName);
-  if (res.status === 'error') throw new Error(res.error.message);
+  if (res.status === 'error') {
+    throw new SftpOpenError(res.error.message, res.error.hostKey ?? null);
+  }
   return res.data;
 }
 
@@ -314,6 +344,35 @@ export async function setTrayBehavior(
 export async function refreshMetrics(): Promise<void> {
   const res = await commands.refreshMetrics();
   if (res.status === 'error') throw new Error(res.error.message);
+}
+
+/** Wake a single host's SSH metrics poller after a host key change. */
+export async function refreshHostMetrics(name: string): Promise<void> {
+  const res = await commands.refreshHostMetrics(name);
+  if (res.status === 'error') throw new Error(res.error.message);
+}
+
+/** Confirm and atomically persist a verified changed host key. */
+export async function trustChangedHostKey(
+  input: ConfirmHostKeyInput
+): Promise<HostKeyUpdateDto> {
+  let res;
+  try {
+    res = await commands.trustChangedHostKey(input);
+  } catch (err) {
+    throw new HostKeyUpdateError(
+      'transport',
+      err instanceof Error ? err.message : 'No save result received; please re-check'
+    );
+  }
+  if (res.status === 'error') {
+    throw new HostKeyUpdateError(
+      res.error.code,
+      res.error.message,
+      res.error.backupPath ?? null
+    );
+  }
+  return res.data;
 }
 
 /** Check GitHub for a newer release; `null` means up to date (tech-gui.md §4.2). */

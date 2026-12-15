@@ -18,6 +18,7 @@ mod terminal_output;
 mod tray;
 
 use commands::auth::{answer_password, unlock_identity};
+use commands::host_keys::{refresh_host_metrics, trust_changed_host_key};
 use commands::hosts::{
     clone_host, delete_host, delete_host_group, host_password, list_host_groups, list_hosts,
     refresh_metrics, reload_hosts, save_host, save_host_group, set_host_meta, test_host_connection,
@@ -148,6 +149,8 @@ fn specta_builder() -> Builder<tauri::Wry> {
             tunnel_start,
             tunnel_stop,
             refresh_metrics,
+            refresh_host_metrics,
+            trust_changed_host_key,
             unlock_identity,
             answer_password,
             set_tray_behavior,
@@ -159,6 +162,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
         .events(collect_events![
             events::HostsLoaded,
             events::HostStatusChanged,
+            events::HostKeyChangeInvalidated,
             events::HostLatencyUpdated,
             events::MetricsUpdated,
             events::ServicesDetected,

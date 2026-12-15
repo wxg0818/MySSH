@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
 import type { HostDto } from '$lib/bindings';
 import { hosts } from '$lib/stores/hosts';
@@ -12,6 +12,7 @@ import { sessions } from '$lib/stores/sessions';
 import { lastError } from '$lib/stores/notifications';
 import { keySetup, dismissKeySetup, beginKeySetup } from '$lib/stores/keySetup';
 import { passphrasePrompt, passphraseQueue } from '$lib/stores/passphrase';
+import { sftp } from '$lib/stores/sftp';
 import {
   applyError,
   applyHostLatencyUpdated,
@@ -25,9 +26,11 @@ import {
   applyMetricsUpdated,
   applyServicesDetected,
   applyServicesFailed,
+  applySftpOpDone,
   applySnippetResult,
   applyTerminalConnectProgress,
   applyTerminalExited,
+  applyTransferProgress,
   applyTunnelStatusChanged,
   terminalConnectProgressDidMap,
   terminalDidExit
@@ -332,5 +335,43 @@ describe('ipc event router', () => {
     applyTunnelStatusChanged({ hostName: 'old', status: { kind: 'failed', message: 'x' } });
     applyHostsLoaded([]);
     expect(get(tunnels).has('old')).toBe(false);
+  });
+});
+
+describe('transfer progress routing', () => {
+  it('folds a burst of ticks into one store update a frame, the latest one', () => {
+    vi.useFakeTimers();
+    try {
+      sftp.open(71, 'web-1');
+      sftp.pushOp(71, { kind: 'download', name: 'big.bin', refresh: 'local' });
+      for (let done = 1; done <= 50; done += 1) {
+        applyTransferProgress({ sessionId: 71, transferId: 1, done, total: 100 });
+      }
+      expect(get(sftp).get(71)?.transfer).toBeUndefined();
+      vi.advanceTimersByTime(20);
+      expect(get(sftp).get(71)?.transfer).toMatchObject({ done: 50, total: 100 });
+    } finally {
+      sftp.remove(71);
+      vi.useRealTimers();
+    }
+  });
+
+  it('lands a tick still waiting for its frame before the op-done that follows it', () => {
+    vi.useFakeTimers();
+    try {
+      sftp.open(72, 'web-1');
+      sftp.pushOp(72, { kind: 'upload', name: 'a', refresh: 'remote' });
+      sftp.pushOp(72, { kind: 'upload', name: 'b', refresh: 'remote' });
+      applyTransferProgress({ sessionId: 72, transferId: 1, done: 7, total: 7 });
+      applySftpOpDone({ sessionId: 72, ok: true, error: null });
+      // A's tick was bound to A, then A was popped: B has not ticked yet.
+      vi.advanceTimersByTime(20);
+      const s = get(sftp).get(72);
+      expect(s?.pending.map((op) => op.name)).toEqual(['b']);
+      expect(s?.transfer).toBeUndefined();
+    } finally {
+      sftp.remove(72);
+      vi.useRealTimers();
+    }
   });
 });
