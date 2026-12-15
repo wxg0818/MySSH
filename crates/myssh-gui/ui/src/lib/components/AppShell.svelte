@@ -17,6 +17,7 @@
   import KeySetupProgress from '$lib/screens/KeySetupProgress.svelte';
   import PassphrasePrompt from '$lib/screens/PassphrasePrompt.svelte';
   import PasswordPrompt from '$lib/screens/PasswordPrompt.svelte';
+  import HostKeyChangedDialog from '$lib/screens/HostKeyChangedDialog.svelte';
   import SnippetResults from '$lib/screens/SnippetResults.svelte';
   import UpdateBanner from './UpdateBanner.svelte';
   import { support } from '$lib/stores/support';
@@ -128,6 +129,7 @@
   <KeySetupProgress />
   <PassphrasePrompt />
   <PasswordPrompt />
+  <HostKeyChangedDialog />
   <SnippetResults />
   <UpdateBanner />
 </div>

@@ -14,12 +14,14 @@ pub struct AppConfig {
     pub sftp: SftpConfig,
 }
 
-/// SFTP download settings. Server limits can further reduce the request size.
+/// SFTP transfer settings. Server limits can further reduce the request size.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SftpConfig {
     pub download_chunk_kib: u32,
     pub download_concurrency: usize,
+    pub upload_chunk_kib: u32,
+    pub upload_concurrency: usize,
 }
 
 impl Default for SftpConfig {
@@ -27,6 +29,8 @@ impl Default for SftpConfig {
         Self {
             download_chunk_kib: 128,
             download_concurrency: 16,
+            upload_chunk_kib: 128,
+            upload_concurrency: 16,
         }
     }
 }
@@ -38,6 +42,14 @@ impl SftpConfig {
 
     pub(crate) fn download_requests(self) -> usize {
         self.download_concurrency.clamp(1, 32)
+    }
+
+    pub(crate) fn upload_chunk_bytes(self) -> u32 {
+        self.upload_chunk_kib.clamp(32, 256) * 1024
+    }
+
+    pub(crate) fn upload_requests(self) -> usize {
+        self.upload_concurrency.clamp(1, 32)
     }
 }
 

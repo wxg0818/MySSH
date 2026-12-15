@@ -1,4 +1,5 @@
 import { writable } from 'svelte/store';
+import type { HostKeyChangeDto } from '$lib/bindings';
 import type { Status } from '$lib/theme';
 
 // The open terminal/SFTP tabs (tech-gui.md §2, §3.5). Spawners append a row here;
@@ -50,6 +51,10 @@ export interface Session {
   connectLogs: string[];
   /** The terminal connection error, when the remote side never became ready. */
   connectError?: string;
+  /** Structured host key change when the session failed host-key verification. */
+  hostKey?: HostKeyChangeDto;
+  /** Monotonic counter incremented to retry an SFTP session in place without replacing its tab id. */
+  sftpRetryVersion?: number;
   /** Whether the real, interactive terminal underneath the connect overlay has
    *  actually been exposed to the user (TerminalView.svelte's own
    *  `terminalExposed`, mirrored here so other components — e.g. +page.svelte's
@@ -162,18 +167,81 @@ function createSessions() {
         list.map((s) => (s.id === id && s.pendingInput !== input ? { ...s, pendingInput: input } : s))
       );
     },
-    setConnectProgress(id: number, stage: TerminalConnectStage, message: string): void {
+    /** Spawn a session and insert it at `insertIndex` (preserving tab order on in-place reconnect). */
+    spawnAt(kind: SessionKind, hostName: string, insertIndex: number, ordinal?: number): Session {
+      let session!: Session;
+      update((list) => {
+        session = {
+          id: nextId++,
+          kind,
+          hostName,
+          status: 'connecting',
+          connectLogs: [],
+          ordinal: ordinal ?? nextOrdinal(list, kind, hostName)
+        };
+        const idx = Math.max(0, Math.min(insertIndex, list.length));
+        return [...list.slice(0, idx), session, ...list.slice(idx)];
+      });
+      return session;
+    },
+    /** Set or clear structured host key change details on a session. */
+    setHostKey(id: number, hostKey: HostKeyChangeDto | undefined): void {
+      update((list) =>
+        list.map((s) => (s.id === id ? { ...s, hostKey } : s))
+      );
+    },
+    /** Increment an SFTP session's retry counter in place, clearing prior host-key failure. */
+    bumpSftpRetry(id: number): void {
+      update((list) =>
+        list.map((s) =>
+          s.id === id && s.kind === 'sftp'
+            ? {
+                ...s,
+                status: 'connecting',
+                hostKey: undefined,
+                sftpRetryVersion: (s.sftpRetryVersion ?? 0) + 1
+              }
+            : s
+        )
+      );
+    },
+    setConnectProgress(
+      id: number,
+      stage: TerminalConnectStage,
+      message: string,
+      hostKey?: HostKeyChangeDto | null
+    ): void {
       update((list) =>
         list.map((s) => {
           if (s.id !== id || s.kind !== 'terminal') return s;
+          // Once failed with a structured host-key change, do not let a late
+          // `connecting` / `authenticating` progress event overwrite it.
+          if (
+            s.status === 'failed' &&
+            s.hostKey &&
+            stage !== 'failed' &&
+            stage !== 'ready' &&
+            stage !== 'cancelled'
+          ) {
+            return s;
+          }
           const logs = s.connectLogs.includes(message)
             ? s.connectLogs
             : [...s.connectLogs.slice(-63), message];
+          const nextHostKey =
+            stage === 'failed'
+              ? hostKey !== undefined
+                ? (hostKey ?? undefined)
+                : s.hostKey
+              : stage === 'ready' || stage === 'cancelled'
+                ? undefined
+                : s.hostKey;
           return {
             ...s,
             connectStage: stage,
             connectLogs: logs,
             connectError: stage === 'failed' ? message : s.connectError,
+            hostKey: nextHostKey,
             status:
               stage === 'failed'
                 ? 'failed'

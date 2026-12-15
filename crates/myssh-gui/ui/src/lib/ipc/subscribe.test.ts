@@ -18,6 +18,7 @@ vi.mock('$lib/bindings', () => {
     events: {
       hostsLoaded: channel('hostsLoaded'),
       hostStatusChanged: channel('hostStatusChanged'),
+      hostKeyChangeInvalidated: channel('hostKeyChangeInvalidated'),
       hostLatencyUpdated: channel('hostLatencyUpdated'),
       metricsUpdated: channel('metricsUpdated'),
       servicesDetected: channel('servicesDetected'),

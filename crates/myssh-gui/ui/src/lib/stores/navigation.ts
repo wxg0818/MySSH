@@ -1,7 +1,9 @@
 import { get } from 'svelte/store';
-import { activeEntity } from './activeEntity';
+import type { HostKeyUpdateDto } from '$lib/bindings';
+import { activeEntity, type ActiveEntity } from './activeEntity';
 import { firstOfEachName, hosts } from './hosts';
 import { hiddenHosts } from './hiddenHosts';
+import { removeHostKeySource, type HostKeyDialogSource } from './hostKeyChanges';
 import { hostStatusDot } from './palette';
 import {
   canSplitLeaf,
@@ -235,8 +237,12 @@ function teardownSession(id: number): void {
   if (active.kind === 'session' && (active.id === id || active.id === target?.pairedTo)) {
     activeEntity.selectDashboard();
   }
+  if (target) {
+    removeHostKeySource({ kind: target.kind, sessionId: id });
+  }
   sessions.close(id);
   if (target?.kind === 'terminal' && target.pairedTo != null) {
+    removeHostKeySource({ kind: 'sftp', sessionId: target.pairedTo });
     sessions.close(target.pairedTo);
   }
 }
@@ -410,4 +416,264 @@ export function closeOtherTabs(id: number): void {
 /** Closes every open tab. */
 export function closeAllTabs(): void {
   for (const tab of tabSessions()) closeSession(tab.id);
+}
+
+// ---------------------------------------------------------------------------
+// Targeted host-key-change session recovery (doc §10)
+// ---------------------------------------------------------------------------
+
+export interface HostKeySnapshotSession {
+  sessionId: number;
+  kind: SessionKind;
+  hostName: string;
+  pairedTo?: number;
+}
+
+export interface HostKeyReconnectSnapshot {
+  changeId: string;
+  sessions: HostKeySnapshotSession[];
+  activeBefore: ActiveEntity;
+}
+
+export type HostKeyReconnectAction =
+  | {
+      kind: 'terminalWithPair';
+      sessionId: number;
+      hostName: string;
+      pairedSftpId?: number;
+    }
+  | {
+      kind: 'terminalPreservePair';
+      sessionId: number;
+      hostName: string;
+      pairedSftpId: number;
+    }
+  | {
+      kind: 'sftpInPlace';
+      sessionId: number;
+      hostName: string;
+    };
+
+const recoveredChangeIds = new Set<string>();
+
+/** Captures the failing interactive sessions and focus at the moment the user
+ *  clicks "Update key and reconnect" (doc §10.1). */
+export function captureHostKeyReconnectSnapshot(
+  changeId: string,
+  sources: readonly HostKeyDialogSource[]
+): HostKeyReconnectSnapshot {
+  const all = get(sessions);
+  const byId = new Map(all.map((s) => [s.id, s]));
+  const seen = new Set<number>();
+  const snapped: HostKeySnapshotSession[] = [];
+
+  for (const src of sources) {
+    if (src.kind === 'monitor') continue;
+    if (seen.has(src.sessionId)) continue;
+    const live = byId.get(src.sessionId);
+    if (!live || live.status !== 'failed' || live.hostKey?.changeId !== changeId) continue;
+    seen.add(src.sessionId);
+    snapped.push({
+      sessionId: live.id,
+      kind: live.kind,
+      hostName: live.hostName,
+      pairedTo: live.pairedTo
+    });
+  }
+
+  return {
+    changeId,
+    sessions: snapped,
+    activeBefore: get(activeEntity)
+  };
+}
+
+/** Pure planner (doc §10.1): selects which live failed sessions to recover and
+ *  whether each terminal preserves a healthy paired SFTP or recreates both. */
+export function planHostKeyReconnects(
+  snapshot: HostKeyReconnectSnapshot,
+  retryTargets: readonly string[],
+  liveSessions: readonly Session[]
+): HostKeyReconnectAction[] {
+  const allowedHosts = new Set(retryTargets);
+  const liveById = new Map(liveSessions.map((s) => [s.id, s]));
+  const actions: HostKeyReconnectAction[] = [];
+  const coveredSftpIds = new Set<number>();
+  const seenSessionIds = new Set<number>();
+
+  // 1. Terminals first.
+  for (const entry of snapshot.sessions) {
+    if (entry.kind !== 'terminal' || seenSessionIds.has(entry.sessionId)) continue;
+    const live = liveById.get(entry.sessionId);
+    if (
+      !live ||
+      live.kind !== 'terminal' ||
+      live.status !== 'failed' ||
+      live.hostKey?.changeId !== snapshot.changeId ||
+      !allowedHosts.has(live.hostName)
+    ) {
+      continue;
+    }
+    seenSessionIds.add(live.id);
+
+    const paired = live.pairedTo != null ? liveById.get(live.pairedTo) : undefined;
+    if (paired && paired.kind === 'sftp') {
+      const pairedFailedSameChange =
+        paired.status === 'failed' && paired.hostKey?.changeId === snapshot.changeId;
+      if (pairedFailedSameChange) {
+        coveredSftpIds.add(paired.id);
+        actions.push({
+          kind: 'terminalWithPair',
+          sessionId: live.id,
+          hostName: live.hostName,
+          pairedSftpId: paired.id
+        });
+      } else {
+        // Paired SFTP is connected, connecting, transferring, or failed for
+        // another reason — preserve it and re-link to the replacement terminal!
+        actions.push({
+          kind: 'terminalPreservePair',
+          sessionId: live.id,
+          hostName: live.hostName,
+          pairedSftpId: paired.id
+        });
+      }
+    } else {
+      actions.push({
+        kind: 'terminalWithPair',
+        sessionId: live.id,
+        hostName: live.hostName
+      });
+    }
+  }
+
+  // 2. Remaining failed SFTP sessions (standalone, or paired to a healthy terminal).
+  for (const entry of snapshot.sessions) {
+    if (entry.kind !== 'sftp' || seenSessionIds.has(entry.sessionId)) continue;
+    if (coveredSftpIds.has(entry.sessionId)) continue;
+    const live = liveById.get(entry.sessionId);
+    if (
+      !live ||
+      live.kind !== 'sftp' ||
+      live.status !== 'failed' ||
+      live.hostKey?.changeId !== snapshot.changeId ||
+      !allowedHosts.has(live.hostName)
+    ) {
+      continue;
+    }
+    seenSessionIds.add(live.id);
+    actions.push({
+      kind: 'sftpInPlace',
+      sessionId: live.id,
+      hostName: live.hostName
+    });
+  }
+
+  return actions;
+}
+
+/** Replaces a failed terminal in place (preserving split layout or tab list
+ *  position, ordinal, and optionally its healthy paired SFTP) without stealing
+ *  focus from another tab unless `oldId` was the active session. */
+function replaceTerminalForHostKey(
+  oldId: number,
+  hostName: string,
+  preservePairedSftpId: number | undefined,
+  activeBefore: ActiveEntity
+): Session | undefined {
+  const all = get(sessions);
+  const oldIndex = all.findIndex((s) => s.id === oldId);
+  if (oldIndex < 0) return undefined;
+  const old = all[oldIndex];
+  const ordinal = old.ordinal;
+  const found = findGroupContainingSession(get(paneLayouts), oldId);
+  const currentActive = get(activeEntity);
+  const userMovedFocus =
+    currentActive.kind !== activeBefore.kind ||
+    (currentActive.kind === 'session' &&
+      activeBefore.kind === 'session' &&
+      currentActive.id !== activeBefore.id);
+
+  // Spawn replacement terminal at original list index (or split slot), keeping ordinal.
+  const fresh = sessions.spawnAt('terminal', hostName, oldIndex, ordinal);
+  if (preservePairedSftpId != null) {
+    sessions.link(fresh.id, preservePairedSftpId);
+  } else {
+    const freshSftp = sessions.spawn('sftp', hostName);
+    sessions.link(fresh.id, freshSftp.id);
+  }
+
+  if (found) {
+    const { groupId, leafId } = found;
+    paneLayouts.replaceLeafSession(groupId, leafId, fresh.id);
+    if (groupId === String(oldId)) paneLayouts.rekey(groupId, String(fresh.id));
+  }
+
+  // Close old terminal (and old paired SFTP ONLY if we didn't preserve it).
+  removeHostKeySource({ kind: 'terminal', sessionId: oldId });
+  sessions.close(oldId);
+  if (preservePairedSftpId == null && old.pairedTo != null) {
+    removeHostKeySource({ kind: 'sftp', sessionId: old.pairedTo });
+    sessions.close(old.pairedTo);
+  }
+
+  // Focus rule (doc §10.1): if the active session itself was replaced, move
+  // focus to its replacement; otherwise respect whatever the user focused.
+  const activeWasReplaced =
+    currentActive.kind === 'session' &&
+    (currentActive.id === oldId ||
+      (preservePairedSftpId == null && currentActive.id === old.pairedTo));
+  if (activeWasReplaced && !userMovedFocus) {
+    activeEntity.activateSession(fresh.id);
+  } else if (activeWasReplaced) {
+    activeEntity.activateSession(fresh.id);
+  }
+
+  return fresh;
+}
+
+/** Executes the planned host-key recovery actions once per `changeId` (doc §10.1). */
+export function executeHostKeyReconnects(
+  snapshot: HostKeyReconnectSnapshot,
+  result: HostKeyUpdateDto
+): HostKeyReconnectAction[] {
+  if (recoveredChangeIds.has(snapshot.changeId)) return [];
+  recoveredChangeIds.add(snapshot.changeId);
+  if (recoveredChangeIds.size > 256) {
+    const first = recoveredChangeIds.values().next().value;
+    if (first !== undefined) recoveredChangeIds.delete(first);
+  }
+
+  const actions = planHostKeyReconnects(snapshot, result.retryTargets, get(sessions));
+  for (const action of actions) {
+    // Re-check existence before each action so a stale component cannot collide.
+    const live = get(sessions).find((s) => s.id === action.sessionId);
+    if (!live || live.status !== 'failed' || live.hostKey?.changeId !== snapshot.changeId) {
+      continue;
+    }
+    if (action.kind === 'terminalPreservePair') {
+      replaceTerminalForHostKey(
+        action.sessionId,
+        action.hostName,
+        action.pairedSftpId,
+        snapshot.activeBefore
+      );
+    } else if (action.kind === 'terminalWithPair') {
+      replaceTerminalForHostKey(
+        action.sessionId,
+        action.hostName,
+        undefined,
+        snapshot.activeBefore
+      );
+    } else if (action.kind === 'sftpInPlace') {
+      removeHostKeySource({ kind: 'sftp', sessionId: action.sessionId });
+      sessions.bumpSftpRetry(action.sessionId);
+    }
+  }
+  return actions;
+}
+
+/** Resets recovery deduplication state (for unit tests). */
+export function resetHostKeyReconnectTracking(): void {
+  recoveredChangeIds.clear();
 }

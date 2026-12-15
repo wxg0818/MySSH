@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::dto::{
-    ConnectionStatusDto, FileEntryDto, HostDto, KeySetupStepDto, MetricsDto, ServiceDto,
-    TransferProgressDto, TunnelStatusDto, UpdateInfoDto,
+    ConnectionStatusDto, FileEntryDto, HostDto, HostKeyChangeDto, HostKeyInvalidatedReasonDto,
+    KeySetupStepDto, MetricsDto, ServiceDto, TransferProgressDto, TunnelStatusDto, UpdateInfoDto,
 };
 
 /// Full host list broadcast. Emitted by `reload_hosts` after refreshing the
@@ -21,6 +21,15 @@ pub struct HostsLoaded(pub Vec<HostDto>);
 pub struct HostStatusChanged {
     pub host_name: String,
     pub status: ConnectionStatusDto,
+    pub host_key: Option<HostKeyChangeDto>,
+}
+
+/// A previously issued host key change candidate became invalid.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct HostKeyChangeInvalidated {
+    pub change_id: String,
+    pub reason: HostKeyInvalidatedReasonDto,
 }
 
 /// A host's round-trip latency, sent every poll cycle (tech-gui.md §4.3).
@@ -88,6 +97,7 @@ pub struct TerminalExited {
     pub session_id: u64,
     pub had_output: bool,
     pub connect_error: Option<String>,
+    pub host_key: Option<HostKeyChangeDto>,
 }
 
 /// A terminal connection advanced through its user-visible phases.
@@ -97,6 +107,7 @@ pub struct TerminalConnectProgress {
     pub session_id: u64,
     pub stage: TerminalConnectStage,
     pub message: String,
+    pub host_key: Option<HostKeyChangeDto>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, specta::Type)]

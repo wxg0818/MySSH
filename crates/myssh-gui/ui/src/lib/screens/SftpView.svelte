@@ -20,20 +20,20 @@
   import { isEditableFile } from './fileTypeIcon';
   import type { FileEntryDto } from '$lib/bindings';
   import { sessions, type Session } from '$lib/stores/sessions';
+  import { observeHostKeyChange, openHostKeyDialog } from '$lib/stores/hostKeyChanges';
   import {
     sftp,
     markedEntries,
     dragPayload,
     clashCount,
     repeatedName,
-    formatBytes,
     rootOf,
     baseName,
     isPlainName,
-    transferState,
     CANCELLED,
     type PaneSide
   } from '$lib/stores/sftp';
+  import { transferHistory, type TransferRecord } from '$lib/stores/transferHistory';
   import { lastError } from '$lib/stores/notifications';
   import { maskText } from '$lib/stores/streamer';
   import { dropPoint, isMac, isWindows } from '$lib/platform';
@@ -42,6 +42,7 @@
   import { contentFullscreen } from '$lib/stores/ui';
   import {
     sftpOpen,
+    SftpOpenError,
     sftpList,
     sftpClose,
     sftpUpload,
@@ -120,6 +121,8 @@
       preparing: 'Preparing',
       uploading: 'Uploading',
       downloading: 'Downloading',
+      uploaded: 'Uploaded',
+      downloaded: 'Downloaded',
       cancelTransfer: 'Cancel transfer',
       cancel: 'Cancel',
       create: 'Create',
@@ -181,6 +184,8 @@
       preparing: '准备中',
       uploading: '上传中',
       downloading: '下载中',
+      uploaded: '上传完成',
+      downloaded: '下载完成',
       cancelTransfer: '取消传输',
       cancel: '取消',
       create: '创建',
@@ -220,8 +225,11 @@
 
   let backendId = $state<number | undefined>(undefined);
   let openError = $state<string | undefined>(undefined);
+  let openGen = 0;
+  let lastRetryVersion = $state(0);
   let destroyed = false;
   let mirrored: string | undefined;
+  let choosingUpload = false;
   let choosingDownload = false;
   let downloadSelectionGeneration = 0;
 
@@ -293,7 +301,6 @@
     await refreshLocal(root);
     selectedDrive = drive;
   }
-  const transfer = $derived(view ? transferState(view) : undefined);
 
   // Folders transfer whole, so toolbar and context-menu transfers take them like files.
   const remoteMarked = $derived(view ? markedEntries(view.remote) : []);
@@ -349,47 +356,74 @@
     void sftpList(id, path).catch((err) => sftp.paneError(id, 'remote', errMsg(err)));
   }
 
+  async function openSftp(): Promise<void> {
+    const gen = ++openGen;
+    openError = undefined;
+    sessions.setHostKey(session.id, undefined);
+    sessions.setStatus(session.id, 'connecting');
+
+    let home = '/';
+    try {
+      home = await homeDir();
+    } catch {
+      home = '/';
+    }
+
+    let id: number;
+    try {
+      id = await sftpOpen(session.hostName);
+    } catch (err) {
+      if (destroyed || gen !== openGen) return;
+      if (err instanceof SftpOpenError && err.hostKey) {
+        openError = err.message;
+        sessions.setHostKey(session.id, err.hostKey);
+        sessions.setStatus(session.id, 'failed');
+        observeHostKeyChange(
+          err.hostKey,
+          { kind: 'sftp', sessionId: session.id, hostName: session.hostName },
+          { autoOpen: active && !compact }
+        );
+        return;
+      }
+      const message = errMsg(err);
+      openError = message;
+      const unsupported = message.includes('SFTP_UNSUPPORTED');
+      sessions.setStatus(session.id, unsupported ? 'unsupported' : 'failed');
+      return;
+    }
+
+    if (destroyed || gen !== openGen) {
+      void sftpClose(id).catch(() => {});
+      return;
+    }
+    if (backendId != null) transferHistory.unbindBackend(backendId);
+    backendId = id;
+    transferHistory.bindBackend(id, session.id);
+    sftp.open(id, session.hostName);
+    sftp.setStatus(id, 'connected');
+    void loadRoots();
+    void refreshLocal(home);
+    refreshRemote('/');
+  }
+
   onMount(() => {
-    void (async () => {
-      let home = '/';
-      try {
-        home = await homeDir();
-      } catch {
-        home = '/';
-      }
-      let id: number;
-      try {
-        id = await sftpOpen(session.hostName);
-      } catch (err) {
-        const message = errMsg(err);
-        openError = message;
-        const unsupported = message.includes('SFTP_UNSUPPORTED');
-        sessions.setStatus(session.id, unsupported ? 'unsupported' : 'failed');
-        if (backendId == null) {
-          sftp.open(session.id, session.hostName);
-          sftp.setStatus(session.id, unsupported ? 'unsupported' : 'failed');
-        }
-        return;
-      }
-      if (destroyed) {
-        void sftpClose(id).catch(() => {});
-        return;
-      }
-      backendId = id;
-      sftp.open(id, session.hostName);
-      // `sftp_open` only resolves after the SSH login and SFTP subsystem
-      // handshake succeed. Mark it connected here as well as from the event
-      // bridge, because the connected event can arrive before this component
-      // registers its local store entry.
-      sftp.setStatus(id, 'connected');
-      void loadRoots();
-      void refreshLocal(home);
-      refreshRemote('/');
-    })();
+    lastRetryVersion = session.sftpRetryVersion ?? 0;
+    transferHistory.registerRetryHandler(session.id, retryTransferRecord);
+    transferHistory.registerCancelHandler(session.id, cancelTransfers);
+    void openSftp();
+  });
+
+  $effect(() => {
+    const ver = session.sftpRetryVersion ?? 0;
+    if (ver > lastRetryVersion) {
+      lastRetryVersion = ver;
+      void openSftp();
+    }
   });
 
   onDestroy(() => {
     destroyed = true;
+    transferHistory.removeSession(session.id);
     if (backendId != null) {
       void sftpClose(backendId).catch(() => {});
       sftp.remove(backendId);
@@ -608,8 +642,15 @@
     unlessClashing('remote', files.map((file) => file.name), dir, () =>
       enqueue(
         files.map((file) => () => {
+          const remotePath = joinRemote(dir, file.name);
           sftp.pushOp(id, { kind: 'upload', name: file.name, refresh: 'remote' });
-          void sftpUpload(id, file.path, joinRemote(dir, file.name)).catch(onDispatchError(id));
+          transferHistory.startRecord(session.id, {
+            kind: 'upload',
+            name: file.name,
+            localPath: file.path,
+            remotePath
+          });
+          void sftpUpload(id, file.path, remotePath).catch(onDispatchError(id));
         }),
         true
       )
@@ -634,13 +675,60 @@
       () =>
         enqueue(
           plain.map((file) => () => {
+            const localPath = joinLocal(dir, file.name);
             sftp.pushOp(id, { kind: 'download', name: file.name, refresh: 'local' });
-            void sftpDownload(id, joinLocal(dir, file.name), file.path).catch(onDispatchError(id));
+            transferHistory.startRecord(session.id, {
+              kind: 'download',
+              name: file.name,
+              localPath,
+              remotePath: file.path
+            });
+            void sftpDownload(id, localPath, file.path).catch(onDispatchError(id));
           }),
           true
         ),
       destinationEntries
     );
+  }
+
+  function retryTransferRecord(record: TransferRecord): void {
+    const id = backendId;
+    if (id == null || !view || view.status !== 'connected') return;
+    if (record.kind === 'upload') {
+      enqueue(
+        [
+          () => {
+            sftp.pushOp(id, { kind: 'upload', name: record.name, refresh: 'remote' });
+            transferHistory.startRecord(session.id, {
+              kind: 'upload',
+              name: record.name,
+              localPath: record.localPath,
+              remotePath: record.remotePath,
+              reuseId: record.id
+            });
+            void sftpUpload(id, record.localPath, record.remotePath).catch(onDispatchError(id));
+          }
+        ],
+        true
+      );
+    } else {
+      enqueue(
+        [
+          () => {
+            sftp.pushOp(id, { kind: 'download', name: record.name, refresh: 'local' });
+            transferHistory.startRecord(session.id, {
+              kind: 'download',
+              name: record.name,
+              localPath: record.localPath,
+              remotePath: record.remotePath,
+              reuseId: record.id
+            });
+            void sftpDownload(id, record.localPath, record.remotePath).catch(onDispatchError(id));
+          }
+        ],
+        true
+      );
+    }
   }
 
   // A context-menu download can target any local directory, including one not shown
@@ -850,7 +938,8 @@
   async function chooseUpload(directory: boolean): Promise<void> {
     const id = backendId;
     const dir = view?.remote.path;
-    if (!active || id == null || dir == null) return;
+    if (!active || destroyed || id == null || dir == null || choosingUpload) return;
+    choosingUpload = true;
     try {
       const selected = await openFileDialog({
         title: directory ? 'Upload folders' : 'Upload files',
@@ -863,6 +952,37 @@
       if (paths.length > 0) uploadDropped(paths, dir);
     } catch (err) {
       if (active && !destroyed) lastError.set(errMsg(err));
+    } finally {
+      choosingUpload = false;
+    }
+  }
+
+  function onTopHeaderMouseDown(e: MouseEvent): void {
+    if (!compact || !active || !liftToTop) return;
+    if (e.button !== 0 || e.detail > 1 || e.target !== e.currentTarget) return;
+    void startWindowDragging();
+  }
+
+  function onTopHeaderDoubleClick(e: MouseEvent): void {
+    if (!compact || !active || !liftToTop || e.target !== e.currentTarget) return;
+    void toggleWindowMaximize();
+  }
+
+  async function startWindowDragging(): Promise<void> {
+    try {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      await getCurrentWindow().startDragging();
+    } catch {
+      // Not under Tauri (tests, vite preview): no native window to drag.
+    }
+  }
+
+  async function toggleWindowMaximize(): Promise<void> {
+    try {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      await getCurrentWindow().toggleMaximize();
+    } catch {
+      // Not under Tauri (tests, vite preview): no native window to maximize.
     }
   }
 
@@ -997,10 +1117,6 @@
 
   function closePreview(): void {
     if (backendId != null) sftp.clearPreview(backendId);
-  }
-
-  function transferPercent(done: number, total: number): number {
-    return total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
   }
 
   const toolBtn =
@@ -1177,9 +1293,29 @@
     <div class="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
       <Icon name="sftp" size={28} />
       <p class="font-medium">{copy.sftpUnavailable(session.hostName)}</p>
-      <p class="font-mono text-xs text-faint">
+      <p class="max-w-lg break-words font-mono text-xs text-faint">
         {$maskText(openError)}
       </p>
+      <div class="mt-1 flex items-center gap-2">
+        {#if session.hostKey}
+          <Button
+            variant="primary"
+            type="button"
+            onclick={() =>
+              openHostKeyDialog(session.hostKey!, {
+                kind: 'sftp',
+                sessionId: session.id,
+                hostName: session.hostName
+              })
+            }
+          >
+            核验主机密钥
+          </Button>
+        {/if}
+        <Button variant="ghost" type="button" onclick={() => void openSftp()}>
+          {session.hostKey ? '重新检测' : '重试'}
+        </Button>
+      </div>
     </div>
   {:else if !view || view.status === 'connecting' || (compact && !revealed)}
     <div class="flex flex-1 items-center justify-center p-10 text-center">
@@ -1205,7 +1341,12 @@
            further than its own `truncate` CSS already does, because the button's
            opaque surface visually covers part of it). Unneeded outside zen mode, where
            SessionBar's own height already clears this corner. -->
-      <div class="shrink-0 border-b border-default px-3 pb-2 {$contentFullscreen ? 'pt-9' : 'pt-2'}">
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="shrink-0 border-b border-default px-3 pb-2 {$contentFullscreen ? 'pt-9' : 'pt-2'}"
+        onmousedown={onTopHeaderMouseDown}
+        ondblclick={onTopHeaderDoubleClick}
+      >
         <HostResources hostName={session.hostName} />
       </div>
     {/if}
@@ -1290,50 +1431,7 @@
       </SftpPane>
     </div>
 
-    {#if transfer}
-      <div class="shrink-0 border-t border-default px-4 py-2.5" aria-label="transfer progress">
-        <div class="flex items-center justify-between gap-3 text-xs text-muted">
-          <span class="min-w-0 truncate">
-            {transfer.preparing
-              ? copy.preparing
-              : transfer.kind === 'upload'
-                ? copy.uploading
-                : copy.downloading}
-            <span class="font-mono text-fg">{transfer.name}</span>{transfer.preparing ? '…' : ''}
-          </span>
-          <span class="flex shrink-0 items-center gap-3">
-            {#if !transfer.preparing}
-              <span class="tabular-nums">
-                {formatBytes(transfer.done)}{transfer.total > 0
-                  ? ` / ${formatBytes(transfer.total)}`
-                  : ''}
-              </span>
-            {/if}
-            <button
-              type="button"
-              class={toolBtn}
-              title={copy.cancelTransfer}
-              aria-label={copy.cancelTransfer}
-              onclick={cancelTransfers}
-            >
-              <Icon name="close" size={13} />
-              {copy.cancel}
-            </button>
-          </span>
-        </div>
-        <div class="mt-1.5 h-1.5 overflow-hidden rounded-full bg-surface-inset">
-          {#if transfer.preparing}
-            <!-- No size yet, so no fraction to show: a pulse says it is working. -->
-            <div class="h-full w-1/3 rounded-full bg-primary motion-safe:animate-pulse"></div>
-          {:else}
-            <div
-              class="h-full rounded-full bg-primary transition-[width]"
-              style="width: {transferPercent(transfer.done, transfer.total)}%"
-            ></div>
-          {/if}
-        </div>
-      </div>
-    {:else if view.error}
+    {#if view.error}
       <!-- A cancel the user asked for is news, not a failure. -->
       <div
         class="shrink-0 border-t border-default px-4 py-2 text-xs

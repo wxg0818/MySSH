@@ -143,7 +143,10 @@ pub async fn reload_hosts(app: AppHandle, state: State<'_, GuiState>) -> Result<
         .map_err(|e| CommandError {
             message: e.to_string(),
         })?;
-    state.set_hosts(hosts);
+    let invalidated = state.set_hosts(hosts);
+    for inv in invalidated {
+        let _ = inv.emit(&app);
+    }
     state.restart_pollers();
     state.sync_tunnels();
     state.autostart_tunnels();

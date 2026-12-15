@@ -2,6 +2,7 @@
 //! thin: validate input, call the core, return a DTO or an error.
 
 pub mod auth;
+pub mod host_keys;
 pub mod hosts;
 pub mod keysetup;
 pub mod sftp;

@@ -45,6 +45,31 @@ const en = {
     helps: 'Two small things help it grow',
     star: 'Star it on GitHub',
     releases: 'View MySSH releases'
+  },
+  transfers: {
+    trigger: 'Transfers',
+    title: 'Transfer history',
+    progress: 'Transfer progress',
+    clearCompleted: 'Clear completed',
+    close: 'Close',
+    total: 'Total',
+    success: 'Succeeded',
+    failed: 'Failed',
+    colFile: 'File',
+    colTime: 'Time',
+    colSize: 'Size',
+    colDuration: 'Duration',
+    colStatus: 'Status',
+    upload: 'Upload',
+    download: 'Download',
+    preparing: 'Preparing…',
+    transferring: (pct: number) => `Transferring ${pct}%`,
+    statusSuccess: 'Succeeded',
+    statusFailed: 'Failed',
+    statusCancelled: 'Cancelled',
+    retry: 'Retry',
+    cancel: 'Cancel',
+    empty: 'No transfer records match this filter'
   }
 };
 
@@ -89,6 +114,31 @@ const zh: ShellCopy = {
     helps: '两件小事能帮它成长',
     star: '在 GitHub 上点个 Star',
     releases: '查看 MySSH 发布版本'
+  },
+  transfers: {
+    trigger: '传输',
+    title: '传输历史',
+    progress: '传输进度',
+    clearCompleted: '清空已完成',
+    close: '关闭',
+    total: '传输总数',
+    success: '成功',
+    failed: '失败',
+    colFile: '传输文件名',
+    colTime: '传输时间',
+    colSize: '文件大小',
+    colDuration: '耗时',
+    colStatus: '传输状态',
+    upload: '上传',
+    download: '下载',
+    preparing: '准备中…',
+    transferring: (pct: number) => `传输中 ${pct}%`,
+    statusSuccess: '成功',
+    statusFailed: '失败',
+    statusCancelled: '已取消',
+    retry: '重试',
+    cancel: '取消',
+    empty: '当前筛选条件下暂无传输记录'
   }
 };
 

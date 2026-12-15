@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
+import { transferHistory, filterHistory, summarizeHistory } from './transferHistory';
 import type { FileEntryDto } from '$lib/bindings';
 import {
   sftp,
@@ -11,6 +12,8 @@ import {
   mergeRefresh,
   applyProgress,
   applyOpDone,
+  clearFinished,
+  FINISHED_LINGER_MS,
   transferState,
   formatBytes,
   formatDate,
@@ -183,21 +186,73 @@ describe('sftp reducers', () => {
     expect(applyProgress(s, { sessionId: 1, transferId: 9, done: 1, total: 2 }).transfer).toBeUndefined();
   });
 
-  it('applyOpDone pops the front op (FIFO), records its refresh, and clears a transfer', () => {
+  it('applyOpDone pops the front op (FIFO), records its refresh, and keeps a finished transfer full', () => {
     const s: SftpSession = {
       ...newSession('web-1'),
       pending: [
         { kind: 'upload', name: 'a', refresh: 'remote' },
         { kind: 'mkdir', refresh: 'remote' }
       ],
-      transfer: { kind: 'upload', name: 'a', done: 100, total: 100 }
+      transfer: { kind: 'upload', name: 'a', done: 40, total: 100 }
     };
     const next = applyOpDone(s, true);
     expect(next.pending.map((p) => p.kind)).toEqual(['mkdir']);
     expect(next.refresh).toBe('remote');
-    // The finished op was the transfer, so its bar is cleared.
-    expect(next.transfer).toBeUndefined();
+    // It succeeded, so the strip shows it complete — even when the last tick lagged —
+    // until the store clears it.
+    expect(next.transfer).toEqual({ kind: 'upload', name: 'a', done: 100, total: 100, finished: true });
     expect(next.error).toBeUndefined();
+  });
+
+  it('applyOpDone clears a failed or cancelled transfer at once', () => {
+    const s: SftpSession = {
+      ...newSession('web-1'),
+      pending: [{ kind: 'download', name: 'a', refresh: 'local' }],
+      transfer: { kind: 'download', name: 'a', done: 40, total: 100 }
+    };
+    expect(applyOpDone(s, false, 'permission denied').transfer).toBeUndefined();
+    expect(applyOpDone(s, false, CANCELLED).transfer).toBeUndefined();
+  });
+
+  it('a finished transfer gives way to the next one dispatched, and only it is cleared', () => {
+    let s: SftpSession = {
+      ...newSession('web-1'),
+      pending: [{ kind: 'upload', name: 'a', refresh: 'remote' }],
+      transfer: { kind: 'upload', name: 'a', done: 10, total: 10 }
+    };
+    s = applyOpDone(s, true);
+    const finished = s.transfer;
+    if (!finished) throw new Error('a finished transfer is kept');
+    expect(transferState(s)).toMatchObject({ name: 'a', finished: true, preparing: false });
+
+    // A new transfer queued during the linger shows as preparing straight away.
+    s = { ...s, pending: [{ kind: 'download', name: 'b', refresh: 'local' }] };
+    expect(transferState(s)).toMatchObject({ name: 'b', preparing: true });
+    // Its op-done must not borrow the earlier transfer's size.
+    const b = applyOpDone(s, true);
+    expect(b.transfer).toEqual({ kind: 'download', name: 'b', done: 0, total: 0, finished: true });
+
+    // The linger's end clears only the transfer it was set for.
+    expect(clearFinished(s, finished).transfer).toBeUndefined();
+    expect(clearFinished(b, finished)).toBe(b);
+  });
+
+  it('the store clears a finished transfer once its linger is over', () => {
+    vi.useFakeTimers();
+    try {
+      sftp.open(91, 'web-1');
+      sftp.pushOp(91, { kind: 'upload', name: 'a', refresh: 'remote' });
+      sftp.progress(91, { sessionId: 91, transferId: 1, done: 5, total: 10 });
+      sftp.opDone(91, true);
+      expect(get(sftp).get(91)?.transfer).toMatchObject({ done: 10, finished: true });
+      vi.advanceTimersByTime(FINISHED_LINGER_MS - 1);
+      expect(get(sftp).get(91)?.transfer?.finished).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(get(sftp).get(91)?.transfer).toBeUndefined();
+    } finally {
+      sftp.remove(91);
+      vi.useRealTimers();
+    }
   });
 
   it('applyOpDone surfaces the error message on failure', () => {
@@ -227,16 +282,38 @@ describe('sftp reducers', () => {
     expect(s.pending).toEqual([]);
   });
 
-  it('applyOpDone keeps a prior op error when the rest of the batch is cancelled', () => {
-    const upload = (name: string) => ({ kind: 'upload' as const, name, refresh: 'remote' as const });
-    let s: SftpSession = { ...newSession('web-1'), pending: [upload('a.txt'), upload('b.txt')] };
-    s = applyOpDone(s, false, "open 'a.txt': Permission denied");
-    s = applyOpDone(s, false, CANCELLED);
-    expect(s.error).toBe("open 'a.txt': Permission denied");
-
-    // A cancel on its own still says so.
-    s = applyOpDone({ ...newSession('web-1'), pending: [upload('c.txt')] }, false, CANCELLED);
-    expect(s.error).toBe(CANCELLED);
+  it('keeps each failure in transfer history when a later upload is cancelled or retried', () => {
+    const backend = 781;
+    const session = 123;
+    sftp.open(backend, 'web-1');
+    transferHistory.bindBackend(backend, session);
+    function upload(name: string, reuseId?: string) {
+      sftp.pushOp(backend, { kind: 'upload', name, refresh: 'remote' });
+      return transferHistory.startRecord(session, {
+        kind: 'upload', name, localPath: `/local/${name}`, remotePath: `/srv/${name}`, reuseId
+      });
+    }
+    const records = () => get(transferHistory).get(session) ?? [];
+    try {
+      const denied = "open 'a.txt': Permission denied";
+      upload('a.txt');
+      sftp.opDone(backend, false, denied);
+      const retryId = upload('b.txt');
+      sftp.opDone(backend, false, CANCELLED);
+      expect(get(sftp).get(backend)?.error).toBeUndefined();
+      expect(filterHistory(records(), 'failed')).toMatchObject([
+        { name: 'b.txt', status: 'cancelled', error: CANCELLED },
+        { name: 'a.txt', status: 'failed', error: denied }
+      ]);
+      upload('b.txt', retryId);
+      sftp.opDone(backend, true);
+      expect(summarizeHistory(records())).toEqual({ total: 2, success: 1, failed: 1, active: false });
+      transferHistory.clearCompleted(session);
+      expect(records()).toMatchObject([{ name: 'a.txt', status: 'failed', error: denied }]);
+    } finally {
+      sftp.remove(backend);
+      transferHistory.removeSession(session);
+    }
   });
 
   it('correlates a two-file batch by FIFO order across progress + op-done', () => {
@@ -286,7 +363,15 @@ describe('sftp reducers', () => {
       total: 0,
       preparing: false
     });
-    expect(transferState(applyOpDone(s, true))).toBeUndefined();
+    // Done: shown complete for a moment, nothing left to cancel.
+    expect(transferState(applyOpDone(s, true))).toEqual({
+      kind: 'download',
+      name: 'logs',
+      done: 0,
+      total: 0,
+      finished: true,
+      preparing: false
+    });
   });
 
   it('formatBytes is human readable', () => {

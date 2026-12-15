@@ -3029,22 +3029,26 @@ dependencies = [
 
 [[package]]
 name = "myssh-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "dirs 5.0.1",
  "flate2",
  "futures-util",
+ "getrandom 0.4.2",
  "glob",
+ "hmac",
  "reqwest 0.12.28",
  "russh",
  "russh-sftp",
  "self-replace",
  "semver",
  "serde",
+ "sha1",
  "sha2 0.10.9",
  "tar",
  "tempfile",
@@ -3058,7 +3062,7 @@ dependencies = [
 
 [[package]]
 name = "myssh-gui"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -3091,7 +3095,7 @@ dependencies = [
 
 [[package]]
 name = "myssh-tui"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",

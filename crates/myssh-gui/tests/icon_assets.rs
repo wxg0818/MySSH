@@ -81,6 +81,36 @@ fn the_dock_icon_sizes_are_the_shipped_pngs() {
 }
 
 #[test]
+fn the_dock_icon_plate_is_a_centered_square() {
+    let icns = icns_entries(&read("icons/icon.icns"));
+    let (_, png) = icns
+        .iter()
+        .find(|(kind, _)| kind == "ic10")
+        .expect("icon.icns has no 1024 px entry");
+    let icon = tauri::image::Image::from_bytes(png).expect("decode icon.icns ic10");
+    let width = icon.width() as usize;
+    let (mut left, mut top, mut right, mut bottom) = (width, icon.height() as usize, 0, 0);
+
+    // Measure the plate at 50% opacity to include the antialiased boundary.
+    for (index, pixel) in icon.rgba().as_chunks::<4>().0.iter().enumerate() {
+        if pixel[3] >= 128 {
+            let x = index % width;
+            let y = index / width;
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+    }
+
+    assert_eq!(
+        (left, top, right, bottom),
+        (100, 100, 924, 924),
+        "the centered 824 px plate keeps MySSH's artwork at full size on macOS 26"
+    );
+}
+
+#[test]
 fn the_in_app_logo_is_the_icon_source() {
     assert!(
         read("ui/static/myssh-icon.png") == read("icons/myssh-source.png"),
