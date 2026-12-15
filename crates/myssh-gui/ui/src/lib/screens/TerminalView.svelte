@@ -17,10 +17,11 @@
   import { canCyclePanes, closeSession, reconnectSession } from '$lib/stores/navigation';
   import type { Snippet } from 'svelte';
   import {
-    terminalConnectProgressDidMap,
-    terminalDidExit,
-    terminalExitError
+    applyTerminalExitToSession,
+    consumeTerminalExit,
+    terminalConnectProgressDidMap
   } from '$lib/ipc/router';
+  import { openHostKeyDialog } from '$lib/stores/hostKeyChanges';
   import { lastError } from '$lib/stores/notifications';
   import { dialogs } from '$lib/stores/dialogs';
   import { palette } from '$lib/stores/palette';
@@ -733,20 +734,13 @@
         };
       }
       // The remote may have already exited before this id was recorded (fast-fail
-      // connect race): terminal-exited couldn't match the tab, so settle it now.
-      const exited = terminalDidExit(id);
-      if (exited === false) {
-        const exitError = terminalExitError(id);
-        if (exitError) {
-          sessions.setConnectProgress(session.id, 'failed', exitError);
-        } else if (get(sessions).find((s) => s.id === session.id)?.connectStage === 'failed') {
-          sessions.setStatus(session.id, 'failed');
-        } else {
-          closeSession(session.id);
-        }
+      // connect race): terminal-exited couldn't match the tab, so settle it now
+      // via the shared merge helper (doc §8.2.4).
+      const earlyExit = consumeTerminalExit(id);
+      if (earlyExit) {
+        applyTerminalExitToSession(session.id, earlyExit);
         return;
       }
-      if (exited) sessions.setStatus(session.id, 'closed');
 
       // Copy takes Ctrl+Shift+C whether or not anything is selected, so the chord never
       // reaches the shell. Returning false only keeps xterm out of it; the default is
@@ -1103,12 +1097,29 @@
               </div>
             </div>
             <div class="mt-4 flex justify-end gap-2">
+              {#if session.hostKey}
+                <button
+                  type="button"
+                  class="rounded-lg bg-connect-surface px-4 py-2 text-sm font-medium text-connect transition hover:bg-connect-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                  onclick={() =>
+                    openHostKeyDialog(session.hostKey!, {
+                      kind: 'terminal',
+                      sessionId: session.id,
+                      hostName: session.hostName
+                    })
+                  }
+                >
+                  核验主机密钥
+                </button>
+              {/if}
               <button
                 type="button"
-                class="rounded-lg bg-connect-surface px-4 py-2 text-sm font-medium text-connect transition hover:bg-connect-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                class="rounded-lg {session.hostKey
+                  ? 'border border-default text-fg hover:bg-surface-inset'
+                  : 'bg-connect-surface font-medium text-connect hover:bg-connect-hover'} px-4 py-2 text-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
                 onclick={retryConnection}
               >
-                重试连接
+                {session.hostKey ? '重新检测' : '重试连接'}
               </button>
               <button
                 type="button"

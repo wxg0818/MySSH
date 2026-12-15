@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use futures_util::{stream, StreamExt};
+use futures_util::stream::{self, FuturesUnordered};
+use futures_util::StreamExt;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits;
 use russh_sftp::client::{RawSftpSession, SftpSession};
@@ -32,6 +33,12 @@ use crate::ssh::session::{Passwords, SshSession};
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Keep requests conservative when the server cannot advertise its limits.
 const COMPATIBLE_READ_BYTES: u32 = 64 * 1024;
+const COMPATIBLE_WRITE_BYTES: u32 = 64 * 1024;
+/// The shortest gap between two progress ticks. A block is at most 64 KiB, so a fast
+/// link would otherwise send hundreds of ticks a second, which the frontends can only
+/// queue up: the GUI's bar fell behind the byte count and the transfer ended before it
+/// caught up.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// Upper bound for loading and saving a file in the inline text editor (1 MiB).
 pub const MAX_EDIT_FILE_BYTES: usize = 1024 * 1024;
 const POSIX_RENAME: &str = "posix-rename@openssh.com";
@@ -229,7 +236,7 @@ impl SftpManager {
             let listings = tokio::spawn(async move {
                 sftp_list_loop(&browse_session, list_rx, &browse_events).await;
             });
-            let options = DownloadOptions {
+            let options = TransferOptions {
                 ssh: ssh.as_ref(),
                 settings,
             };
@@ -331,7 +338,7 @@ async fn sftp_task_loop(
     mut cmd_rx: mpsc::Receiver<Queued>,
     event_tx: &mpsc::Sender<CoreEvent>,
     cancels: &Cancels,
-    download_options: DownloadOptions<'_>,
+    transfer_options: TransferOptions<'_>,
 ) {
     while let Some((sent, cmd)) = cmd_rx.recv().await {
         let cancel = Cancel { cancels, sent };
@@ -350,7 +357,7 @@ async fn sftp_task_loop(
                     transfer_id,
                     event_tx,
                     &cancel,
-                    download_options,
+                    transfer_options,
                 )
                 .await
                 .map_err(|e| format!("{e:#}"));
@@ -362,9 +369,17 @@ async fn sftp_task_loop(
                 remote,
                 transfer_id,
             } => {
-                let result = do_upload(&local, sftp, &remote, transfer_id, event_tx, &cancel)
-                    .await
-                    .map_err(|e| format!("{e:#}"));
+                let result = do_upload(
+                    &local,
+                    sftp,
+                    &remote,
+                    transfer_id,
+                    event_tx,
+                    &cancel,
+                    transfer_options,
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
                 let _ = event_tx.send(CoreEvent::SftpOpDone { result }).await;
             }
 
@@ -407,7 +422,7 @@ async fn sftp_task_loop(
                 content,
                 reply,
             } => {
-                let result = do_write_text(sftp, download_options.ssh, &path, &content)
+                let result = do_write_text(sftp, transfer_options.ssh, &path, &content)
                     .await
                     .map_err(|e| format!("{e:#}"));
                 let _ = reply.send(result);
@@ -668,19 +683,21 @@ impl TreePlan {
 }
 
 #[derive(Clone, Copy, Default)]
-struct DownloadOptions<'a> {
+struct TransferOptions<'a> {
     ssh: Option<&'a SshSession>,
     settings: SftpConfig,
 }
 
 /// A transfer-only channel on the existing SSH connection. The high-level client
-/// handles directory browsing, while this channel can issue offset reads in parallel.
-struct DownloadChannel {
+/// handles directory browsing, while this channel can issue offset reads/writes in parallel.
+struct TransferChannel {
     client: RawSftpSession,
     read_bytes: u32,
+    write_bytes: u32,
+    max_packet_len: Option<u64>,
 }
 
-impl DownloadChannel {
+impl TransferChannel {
     async fn open(ssh: &SshSession, settings: SftpConfig) -> anyhow::Result<Self> {
         let stream = ssh.open_sftp_channel().await?;
         Self::new(stream, settings).await
@@ -692,8 +709,11 @@ impl DownloadChannel {
     ) -> anyhow::Result<Self> {
         let mut client = RawSftpSession::new(stream);
         let version = client.init().await?;
-        let requested = settings.download_chunk_bytes();
-        let mut read_bytes = requested.min(COMPATIBLE_READ_BYTES);
+        let requested_read = settings.download_chunk_bytes();
+        let requested_write = settings.upload_chunk_bytes();
+        let mut read_bytes = requested_read.min(COMPATIBLE_READ_BYTES);
+        let mut write_bytes = requested_write.min(COMPATIBLE_WRITE_BYTES);
+        let mut max_packet_len = None;
         if version
             .extensions
             .get(russh_sftp::extensions::LIMITS)
@@ -701,20 +721,48 @@ impl DownloadChannel {
         {
             let limits = client.limits().await?;
             if limits.max_read_len > 0 {
-                read_bytes = u64::from(requested).min(limits.max_read_len) as u32;
+                read_bytes = u64::from(requested_read).min(limits.max_read_len) as u32;
+            }
+            if limits.max_write_len > 0 {
+                write_bytes = u64::from(requested_write).min(limits.max_write_len) as u32;
             }
             // Leave room for the length, type, request ID and data length fields.
             if limits.max_packet_len > 0 {
+                max_packet_len = Some(limits.max_packet_len);
                 let data_bytes = limits.max_packet_len.saturating_sub(13);
                 anyhow::ensure!(
                     data_bytes > 0,
                     "SFTP packet limit cannot hold a data response"
                 );
                 read_bytes = u64::from(read_bytes).min(data_bytes) as u32;
+                let write_data_bytes = limits.max_packet_len.saturating_sub(32);
+                if write_data_bytes > 0 {
+                    write_bytes = u64::from(write_bytes).min(write_data_bytes) as u32;
+                }
             }
             client.set_limits(Arc::new(Limits::from(limits)));
         }
-        Ok(Self { client, read_bytes })
+        Ok(Self {
+            client,
+            read_bytes,
+            write_bytes,
+            max_packet_len,
+        })
+    }
+
+    fn write_chunk_size(&self, handle: &str) -> anyhow::Result<usize> {
+        let mut size = u64::from(self.write_bytes);
+        if let Some(max_packet_len) = self.max_packet_len {
+            // SSH_FXP_WRITE framing: len(4) + type(1) + id(4) + handle_len(4) + handle + offset(8) + data_len(4).
+            let overhead = 25u64.saturating_add(handle.len() as u64);
+            let data_bytes = max_packet_len.saturating_sub(overhead);
+            anyhow::ensure!(
+                data_bytes > 0,
+                "SFTP packet limit cannot hold a write request"
+            );
+            size = size.min(data_bytes);
+        }
+        Ok(size as usize)
     }
 
     async fn read_block(&self, handle: &str, offset: u64, len: u32) -> anyhow::Result<Vec<u8>> {
@@ -745,10 +793,19 @@ impl DownloadChannel {
 }
 
 /// Byte progress across every file of one transfer.
+///
+/// Ticks are throttled to one per [`PROGRESS_INTERVAL`]. Always sent: the first tick
+/// (0, which tells the frontends planning is over), the first one with bytes in it,
+/// the one that reaches the total, and — through [`Progress::flush`] — the last count
+/// when a transfer ends anywhere else (a file that shrank or grew, a skipped file).
 struct Progress<'a> {
     transfer_id: TransferId,
     done: u64,
     total: u64,
+    /// The `done` the frontends last heard.
+    reported: u64,
+    /// When that tick went out.
+    reported_at: time::Instant,
     event_tx: &'a mpsc::Sender<CoreEvent>,
 }
 
@@ -759,18 +816,45 @@ impl<'a> Progress<'a> {
         total: u64,
         event_tx: &'a mpsc::Sender<CoreEvent>,
     ) -> Self {
-        let mut progress = Self {
+        let progress = Self {
             transfer_id,
             done: 0,
             total,
+            reported: 0,
+            reported_at: time::Instant::now(),
             event_tx,
         };
-        progress.advance(0).await;
+        progress.send().await;
         progress
     }
 
+    /// Counts `n` more bytes, telling the frontends when a tick is due.
     async fn advance(&mut self, n: usize) {
         self.done += n as u64;
+        let first_bytes = self.reported == 0 && self.done > 0;
+        let reached_total = self.done >= self.total && self.reported < self.total;
+        if first_bytes
+            || reached_total
+            || (self.reported_at.elapsed() >= PROGRESS_INTERVAL && self.done != self.reported)
+        {
+            self.report().await;
+        }
+    }
+
+    /// Sends the count when the frontends have not heard it yet.
+    async fn flush(&mut self) {
+        if self.done != self.reported {
+            self.report().await;
+        }
+    }
+
+    async fn report(&mut self) {
+        self.send().await;
+        self.reported = self.done;
+        self.reported_at = time::Instant::now();
+    }
+
+    async fn send(&self) {
         let _ = self
             .event_tx
             .send(CoreEvent::FileTransferProgress(
@@ -947,7 +1031,7 @@ async fn do_download(
     transfer_id: TransferId,
     event_tx: &mpsc::Sender<CoreEvent>,
     cancel: &Cancel<'_>,
-    options: DownloadOptions<'_>,
+    options: TransferOptions<'_>,
 ) -> anyhow::Result<()> {
     check_paths(local, remote)?;
     check_download_name(remote, local)?;
@@ -975,7 +1059,9 @@ async fn do_download(
                 mode,
             };
             let mut progress = Progress::start(transfer_id, file.size, event_tx).await;
-            return download_file(sftp, &file, &mut progress, cancel, options, &channel).await;
+            let result = download_file(sftp, &file, &mut progress, cancel, options, &channel).await;
+            progress.flush().await;
+            return result;
         }
     }
 
@@ -999,6 +1085,7 @@ async fn do_download(
             Ok(()) => {}
         }
     }
+    progress.flush().await;
     skipped.into_result()
 }
 
@@ -1007,17 +1094,17 @@ async fn download_file(
     file: &Planned,
     progress: &mut Progress<'_>,
     cancel: &Cancel<'_>,
-    options: DownloadOptions<'_>,
-    channel: &OnceCell<Option<DownloadChannel>>,
+    options: TransferOptions<'_>,
+    channel: &OnceCell<Option<TransferChannel>>,
 ) -> anyhow::Result<()> {
     cancel.check()?;
     if file.size > u64::from(COMPATIBLE_READ_BYTES) {
         let ready = channel.get_or_init(|| async {
             let ssh = options.ssh?;
-            match time::timeout(OPEN_TIMEOUT, DownloadChannel::open(ssh, options.settings)).await {
+            match time::timeout(OPEN_TIMEOUT, TransferChannel::open(ssh, options.settings)).await {
                 Ok(Ok(channel)) => Some(channel),
                 Err(_) => {
-                    tracing::debug!("Download channel timed out; using the shared SFTP channel");
+                    tracing::debug!("Transfer channel timed out; using the shared SFTP channel");
                     None
                 }
                 Ok(Err(err)) => {
@@ -1044,7 +1131,7 @@ async fn download_file(
 }
 
 async fn download_in_parallel(
-    channel: &DownloadChannel,
+    channel: &TransferChannel,
     file: &Planned,
     progress: &mut Progress<'_>,
     cancel: &Cancel<'_>,
@@ -1082,7 +1169,7 @@ async fn download_in_parallel(
 }
 
 async fn copy_remote_blocks(
-    channel: &DownloadChannel,
+    channel: &TransferChannel,
     handle: &str,
     size: u64,
     requests: usize,
@@ -1230,6 +1317,7 @@ async fn do_upload(
     transfer_id: TransferId,
     event_tx: &mpsc::Sender<CoreEvent>,
     cancel: &Cancel<'_>,
+    options: TransferOptions<'_>,
 ) -> anyhow::Result<()> {
     check_paths(local, remote)?;
     cancel.check()?;
@@ -1239,9 +1327,25 @@ async fn do_upload(
         .await
         .context("open local file for upload")?;
     let mode = local_mode(&meta);
+    // One extra channel at most for the whole transfer, including a folder tree.
+    let channel = OnceCell::new();
     if meta.is_file() {
-        let mut progress = Progress::start(transfer_id, meta.len(), event_tx).await;
-        return upload_file(local, sftp, remote, mode, &mut progress, cancel).await;
+        let size = meta.len();
+        let mut progress = Progress::start(transfer_id, size, event_tx).await;
+        let result = upload_file(
+            local,
+            sftp,
+            remote,
+            size,
+            mode,
+            &mut progress,
+            cancel,
+            options,
+            &channel,
+        )
+        .await;
+        progress.flush().await;
+        return result;
     }
     if !meta.is_dir() {
         anyhow::bail!("'{local}' is not a regular file or folder");
@@ -1257,12 +1361,25 @@ async fn do_upload(
         }
     }
     for file in &plan.files {
-        match upload_file(&file.src, sftp, &file.dst, file.mode, &mut progress, cancel).await {
+        match upload_file(
+            &file.src,
+            sftp,
+            &file.dst,
+            file.size,
+            file.mode,
+            &mut progress,
+            cancel,
+            options,
+            &channel,
+        )
+        .await
+        {
             Err(e) if e.is::<Cancelled>() => return Err(e),
             Err(e) => skipped.add(&file.src, format_args!("{e:#}")),
             Ok(()) => {}
         }
     }
+    progress.flush().await;
     skipped.into_result()
 }
 
@@ -1295,15 +1412,158 @@ async fn create_remote_dir(
     Ok(())
 }
 
-async fn upload_file(
+async fn read_full_chunk(file: &mut tokio::fs::File, max_len: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; max_len];
+    let mut filled = 0;
+    while filled < max_len {
+        let n = file.read(&mut buf[filled..]).await?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_in_parallel(
+    channel: &TransferChannel,
     local: &str,
-    sftp: &russh_sftp::client::SftpSession,
     remote: &str,
     mode: Option<u32>,
     progress: &mut Progress<'_>,
     cancel: &Cancel<'_>,
+    settings: SftpConfig,
+) -> anyhow::Result<()> {
+    let mut local_file = tokio::fs::File::open(local)
+        .await
+        .context("open local file for upload")?;
+    let attrs = FileAttributes {
+        permissions: mode.map(|mode| mode | 0o200),
+        ..FileAttributes::empty()
+    };
+    let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
+    let handle = tokio::select! {
+        result = channel.client.open(remote, flags, attrs) =>
+            result.context("create remote file for upload")?.handle,
+        () = cancel.cancelled() => return Err(Cancelled.into()),
+    };
+    let chunk_size = channel.write_chunk_size(&handle)?;
+    let max_inflight = settings.upload_requests();
+
+    let copied = async {
+        let mut inflight = FuturesUnordered::new();
+        let mut offset = 0u64;
+        let mut eof = false;
+
+        loop {
+            while !eof && inflight.len() < max_inflight {
+                cancel.check()?;
+                let data = read_full_chunk(&mut local_file, chunk_size)
+                    .await
+                    .context("read local file")?;
+                if data.is_empty() {
+                    eof = true;
+                    break;
+                }
+                let len = data.len();
+                let write_offset = offset;
+                offset = offset.saturating_add(len as u64);
+                let handle_ref = handle.as_str();
+                inflight.push(async move {
+                    channel
+                        .client
+                        .write(handle_ref, write_offset, data)
+                        .await
+                        .context("write remote file")?;
+                    anyhow::Ok(len)
+                });
+            }
+
+            if inflight.is_empty() {
+                return Ok(());
+            }
+
+            let done = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(Cancelled.into()),
+                done = inflight.next() => done,
+            };
+            if let Some(res) = done {
+                let written = res?;
+                progress.advance(written).await;
+            }
+        }
+    }
+    .await;
+
+    if copied.is_ok() {
+        tokio::select! {
+            result = channel.client.close(handle) => {
+                result.context("close remote file after upload")?;
+            }
+            () = cancel.cancelled() => return Err(Cancelled.into()),
+        }
+        return Ok(());
+    }
+
+    // Bounded: a server that stalled the copy may not answer these either.
+    let _ = time::timeout(Duration::from_secs(5), async {
+        let _ = channel.client.close(handle).await;
+        let _ = channel.client.remove(remote).await;
+    })
+    .await;
+    copied
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_file(
+    local: &str,
+    sftp: &russh_sftp::client::SftpSession,
+    remote: &str,
+    size: u64,
+    mode: Option<u32>,
+    progress: &mut Progress<'_>,
+    cancel: &Cancel<'_>,
+    options: TransferOptions<'_>,
+    channel: &OnceCell<Option<TransferChannel>>,
 ) -> anyhow::Result<()> {
     cancel.check()?;
+    if size > u64::from(COMPATIBLE_WRITE_BYTES) {
+        let ready = channel.get_or_init(|| async {
+            let ssh = options.ssh?;
+            match time::timeout(OPEN_TIMEOUT, TransferChannel::open(ssh, options.settings)).await {
+                Ok(Ok(channel)) => Some(channel),
+                Err(_) => {
+                    tracing::debug!("Transfer channel timed out; using the shared SFTP channel");
+                    None
+                }
+                Ok(Err(err)) => {
+                    // Some SSH servers allow only one subsystem channel per connection.
+                    tracing::debug!(%err, "Using the shared SFTP channel for upload");
+                    None
+                }
+            }
+        });
+        let channel = tokio::select! {
+            result = ready => result,
+            () = cancel.cancelled() => return Err(Cancelled.into()),
+        };
+        if let Some(channel) = channel {
+            return upload_in_parallel(
+                channel,
+                local,
+                remote,
+                mode,
+                progress,
+                cancel,
+                options.settings,
+            )
+            .await;
+        }
+    }
+
     let mut local_file = tokio::fs::File::open(local)
         .await
         .context("open local file for upload")?;
@@ -1319,7 +1579,7 @@ async fn upload_file(
         .await
         .context("create remote file for upload")?;
 
-    let mut buf = vec![0u8; 65_536];
+    let mut buf = vec![0u8; COMPATIBLE_WRITE_BYTES as usize];
     let copied = async {
         loop {
             cancel.check()?;
@@ -2100,6 +2360,7 @@ mod tests {
         let settings = SftpConfig {
             download_chunk_kib: 128,
             download_concurrency: 2,
+            ..SftpConfig::default()
         };
         let chunk = 96 * 1024;
         let size = chunk * 2 + 17;
@@ -2117,7 +2378,7 @@ mod tests {
         let cancels = Cancels::default();
 
         let download = async {
-            let channel = DownloadChannel::new(client, settings)
+            let channel = TransferChannel::new(client, settings)
                 .await
                 .expect("channel");
             assert_eq!(channel.read_bytes, chunk as u32);
@@ -2476,6 +2737,49 @@ mod tests {
         assert!(!local.exists(), "no cut-off file passes for the whole one");
     }
 
+    /// The ticks sent so far, as (done, total).
+    fn ticks(rx: &mut mpsc::Receiver<CoreEvent>) -> Vec<(u64, u64)> {
+        let mut ticks = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let CoreEvent::FileTransferProgress(_, done, total) = event {
+                ticks.push((done, total));
+            }
+        }
+        ticks
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_ticks_are_throttled_but_keep_the_start_and_the_end() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut progress = Progress::start(1, 1_000, &tx).await;
+        for _ in 0..50 {
+            progress.advance(10).await;
+        }
+        // The start, then the first bytes; the rest of the burst waits its turn.
+        assert_eq!(ticks(&mut rx), [(0, 1_000), (10, 1_000)]);
+
+        time::advance(PROGRESS_INTERVAL).await;
+        progress.advance(10).await;
+        assert_eq!(ticks(&mut rx), [(510, 1_000)]);
+
+        // Reaching the total goes out at once, however soon after the last tick.
+        progress.advance(490).await;
+        assert_eq!(ticks(&mut rx), [(1_000, 1_000)]);
+        progress.flush().await;
+        assert!(ticks(&mut rx).is_empty(), "nothing new to tell");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transfer_that_ends_short_of_its_total_still_reports_its_last_count() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut progress = Progress::start(1, 1_000, &tx).await;
+        progress.advance(10).await;
+        progress.advance(300).await;
+        assert_eq!(ticks(&mut rx), [(0, 1_000), (10, 1_000)]);
+        progress.flush().await;
+        assert_eq!(ticks(&mut rx), [(310, 1_000)]);
+    }
+
     #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
@@ -2629,6 +2933,7 @@ mod tests {
             1,
             &tx,
             &no_cancel(&cancels),
+            TransferOptions::default(),
         )
         .await
         .expect_err("the link is reported");
@@ -2666,7 +2971,7 @@ mod tests {
             2,
             &tx,
             &no_cancel(&cancels),
-            DownloadOptions::default(),
+            TransferOptions::default(),
         )
         .await
         .expect("downloaded");
@@ -2693,7 +2998,7 @@ mod tests {
             3,
             &tx,
             &no_cancel(&cancels),
-            DownloadOptions::default(),
+            TransferOptions::default(),
         )
         .await;
         set_mode(path("up/private"), 0o700);
@@ -2734,6 +3039,7 @@ mod tests {
             1,
             &tx,
             &cancel,
+            TransferOptions::default(),
         );
         let watch = async {
             while let Some(CoreEvent::FileTransferProgress(_, done, _)) = rx.recv().await {
@@ -2766,9 +3072,17 @@ mod tests {
         let cancels = Cancels::default();
         let cancel = no_cancel(&cancels);
         let (tx, _rx) = mpsc::channel(64);
-        do_upload(&str_of("src"), &sftp, &str_of("up"), 1, &tx, &cancel)
-            .await
-            .expect("uploaded");
+        do_upload(
+            &str_of("src"),
+            &sftp,
+            &str_of("up"),
+            1,
+            &tx,
+            &cancel,
+            TransferOptions::default(),
+        )
+        .await
+        .expect("uploaded");
         assert_eq!(std::fs::read(path("up/a/b/f.txt")).expect("read"), b"hello");
     }
 
@@ -2801,7 +3115,7 @@ mod tests {
                 round,
                 &tx,
                 &cancel,
-                DownloadOptions::default(),
+                TransferOptions::default(),
             )
             .await
             .expect("folder downloaded");
@@ -2812,13 +3126,21 @@ mod tests {
                 round,
                 &tx,
                 &cancel,
-                DownloadOptions::default(),
+                TransferOptions::default(),
             )
             .await
             .expect("file downloaded");
-            do_upload(&str_of("key"), &sftp, &str_of("up"), round, &tx, &cancel)
-                .await
-                .expect("file uploaded");
+            do_upload(
+                &str_of("key"),
+                &sftp,
+                &str_of("up"),
+                round,
+                &tx,
+                &cancel,
+                TransferOptions::default(),
+            )
+            .await
+            .expect("file uploaded");
         }
         // As sftp's get leaves it: the owner may write, nobody else gains anything.
         assert_eq!(mode_of(&path("dl")), 0o600);

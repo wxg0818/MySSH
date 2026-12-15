@@ -67,6 +67,8 @@ Full PTY sessions in tabs, split side by side or top to bottom. Each pane has a 
 
 <img src="assets/terminal.webp" alt="MySSH split terminal panes with highlighted log output" width="900">
 
+If a server or jump host changes its host key, MySSH stops the connection and shows the saved and new fingerprints. Verify the new fingerprint through a trusted server console or administrator. If it matches, choose **Update key and reconnect** to recover the affected sessions. MySSH backs up `known_hosts` before replacing a key.
+
 ### Output highlighting
 Logs that are plain text on the server get colour on your screen: log levels, timestamps, UUIDs, IP addresses, URLs, Java stack frames, exceptions and words such as `failed` or `ok`. Each built-in group can be switched off. Add your own rules in Settings — a regular expression, a colour, bold or underline, the matched text or the whole line — and try them on a log of your own before saving. Copying gives back the text exactly as the server sent it, and full-screen programs such as vim, top and less are left alone. Rules export and import as JSON, so they move between machines.
 
@@ -79,15 +81,19 @@ Remote saving uses atomic replacement and requires an SFTP server that supports 
 
 <img src="assets/demo.gif" alt="MySSH demo opening a terminal from the dashboard, then editing a remote file in the docked SFTP browser" width="900">
 
-You can browse remote directories while a file downloads. Large files use concurrent SFTP reads. To tune a new SFTP session, add these values to `config.toml` in your MySSH config directory:
+Choose **Transfers** in the status bar to view the last 200 transfers for the current session, cancel a transfer or retry a failed or cancelled one. Closing the session clears its history.
+
+You can browse remote directories while a file downloads. Large files use concurrent SFTP reads and writes. Configure new sessions in `config.toml` in your MySSH config directory.
 
 ```toml
 [sftp]
 download_chunk_kib = 128
 download_concurrency = 16
+upload_chunk_kib = 128
+upload_concurrency = 16
 ```
 
-The chunk size is clamped to 32–256 KiB and further reduced to the server's reported limits. Servers that do not report a read limit use requests of at most 64 KiB. Concurrency is clamped to 1–32 simultaneous reads per file.
+The chunk size is clamped to 32–256 KiB and further reduced to the server's reported limits. If the server does not report a read or write limit, requests in that direction use at most 64 KiB. Each file supports 1–32 concurrent requests.
 
 ### Snippets and templates
 Save the commands you paste every week. Snippets take parameters, so `sudo systemctl restart {{service}}` asks you for the name. Run one on many hosts at once — pick them one by one, by dashboard group, or by tag, so hosts you tag later are included — and read each host's output in the results panel.

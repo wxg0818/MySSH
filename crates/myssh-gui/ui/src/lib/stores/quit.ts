@@ -99,8 +99,11 @@ export function countLiveWork(
       (s) => s.kind === 'terminal' && (s.status === 'connecting' || s.status === 'connected')
     ).length,
     // A queued upload or download is as good as running: the core works through them in turn.
+    // A finished one still on the strip for a moment is not.
     transfers: [...sftpSessions.values()].filter(
-      (s) => s.transfer || s.pending.some((op) => op.kind === 'upload' || op.kind === 'download')
+      (s) =>
+        (s.transfer && !s.transfer.finished) ||
+        s.pending.some((op) => op.kind === 'upload' || op.kind === 'download')
     ).length,
     tunnels: [...tunnelStatuses.values()].filter((t) => LIVE_TUNNEL.includes(t.kind)).length,
     snippetRuns: run?.entries.some((e) => e.pending) ? 1 : 0

@@ -14,6 +14,10 @@ use myssh_core::event::{
     DetectedService, MetricValue, Metrics, ProcessInfo, ServiceKind, ServiceMetric,
 };
 use myssh_core::ssh::client::{ConnectionStatus, Host, HostSource, MonitorMode};
+use myssh_core::ssh::host_key_change::{
+    ConfirmError, ConfirmResult, HostKeyAction, HostKeyReason, InvalidatedChange,
+    InvalidatedReason, RegisteredChangeView, SavedHostKey, UpdateErrorCode, UpdateOutcome,
+};
 use myssh_core::ssh::key_setup::KeySetupStep;
 use myssh_core::ssh::sftp::FileEntry;
 use myssh_core::ssh::tunnel::{LocalForward, TunnelStatus};
@@ -790,6 +794,265 @@ impl From<KeySetupStep> for KeySetupStepDto {
     }
 }
 
+/// One saved host key entry displayed in the host key verification dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedHostKeyDto {
+    pub key_type: String,
+    pub fingerprint: String,
+}
+
+impl From<&SavedHostKey> for SavedHostKeyDto {
+    fn from(key: &SavedHostKey) -> Self {
+        Self {
+            key_type: key.key_type().to_string(),
+            fingerprint: key.fingerprint().to_string(),
+        }
+    }
+}
+
+/// Action available for a host key mismatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum HostKeyActionDto {
+    Replace,
+    PinPrimary,
+    ReviewOnly,
+}
+
+impl From<HostKeyAction> for HostKeyActionDto {
+    fn from(action: HostKeyAction) -> Self {
+        match action {
+            HostKeyAction::Replace => Self::Replace,
+            HostKeyAction::PinPrimary => Self::PinPrimary,
+            HostKeyAction::ReviewOnly => Self::ReviewOnly,
+        }
+    }
+}
+
+/// Reason a host key mismatch cannot be automatically replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum HostKeyReasonDto {
+    DifferentType,
+    MultipleKeys,
+    Protected,
+    LegacyMultiple,
+    Conflict,
+    Capacity,
+    RouteChanged,
+    Expired,
+    Stale,
+}
+
+impl From<HostKeyReason> for HostKeyReasonDto {
+    fn from(reason: HostKeyReason) -> Self {
+        match reason {
+            HostKeyReason::DifferentType => Self::DifferentType,
+            HostKeyReason::MultipleKeys => Self::MultipleKeys,
+            HostKeyReason::Protected => Self::Protected,
+            HostKeyReason::LegacyMultiple => Self::LegacyMultiple,
+            HostKeyReason::Conflict => Self::Conflict,
+            HostKeyReason::Capacity => Self::Capacity,
+            HostKeyReason::RouteChanged => Self::RouteChanged,
+            HostKeyReason::Expired => Self::Expired,
+            HostKeyReason::Stale => Self::Stale,
+        }
+    }
+}
+
+/// Structured host key change payload sent to the frontend for verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HostKeyChangeDto {
+    pub change_id: Option<String>,
+    pub target_name: String,
+    pub host: String,
+    pub port: u16,
+    pub is_jump: bool,
+    pub hop_index: u32,
+    pub key_type: String,
+    pub new_fingerprint: String,
+    pub saved_keys: Vec<SavedHostKeyDto>,
+    pub old_fingerprint: Option<String>,
+    pub file: String,
+    pub write_file: Option<String>,
+    pub legacy: bool,
+    pub verify_command: Option<String>,
+    pub action: HostKeyActionDto,
+    pub reason: Option<HostKeyReasonDto>,
+    pub remaining_ms: u64,
+}
+
+impl From<RegisteredChangeView> for HostKeyChangeDto {
+    fn from(view: RegisteredChangeView) -> Self {
+        Self {
+            change_id: view.change_id,
+            target_name: view.target_name,
+            host: view.host,
+            port: view.port,
+            is_jump: view.is_jump,
+            hop_index: view.hop_index as u32,
+            key_type: view.key_type,
+            new_fingerprint: view.new_fingerprint,
+            saved_keys: view.saved_keys.iter().map(SavedHostKeyDto::from).collect(),
+            old_fingerprint: view.old_fingerprint,
+            file: view.file.to_string_lossy().to_string(),
+            write_file: view.write_file.map(|p| p.to_string_lossy().to_string()),
+            legacy: view.legacy,
+            verify_command: view.verify_command,
+            action: view.action.into(),
+            reason: view.reason.map(Into::into),
+            remaining_ms: view.remaining_ms,
+        }
+    }
+}
+
+/// Inbound confirmation request submitted by the verification dialog.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmHostKeyInput {
+    pub change_id: String,
+    pub target_name: String,
+    pub old_fingerprint: String,
+    pub new_fingerprint: String,
+    pub manual_confirmed: bool,
+    pub verification_text: String,
+}
+
+/// Outcome of a committed host key update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum HostKeyUpdateOutcomeDto {
+    Applied,
+    AlreadyApplied,
+}
+
+impl From<UpdateOutcome> for HostKeyUpdateOutcomeDto {
+    fn from(outcome: UpdateOutcome) -> Self {
+        match outcome {
+            UpdateOutcome::Applied => Self::Applied,
+            UpdateOutcome::AlreadyApplied => Self::AlreadyApplied,
+        }
+    }
+}
+
+/// Result returned by `trust_changed_host_key` on success.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HostKeyUpdateDto {
+    pub change_id: String,
+    pub outcome: HostKeyUpdateOutcomeDto,
+    pub backup_path: Option<String>,
+    pub retry_targets: Vec<String>,
+}
+
+impl From<ConfirmResult> for HostKeyUpdateDto {
+    fn from(result: ConfirmResult) -> Self {
+        Self {
+            change_id: result.change_id,
+            outcome: result.outcome.into(),
+            backup_path: result.backup_path.map(|p| p.to_string_lossy().to_string()),
+            retry_targets: result.retry_targets,
+        }
+    }
+}
+
+/// Machine-readable error code returned by `trust_changed_host_key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum HostKeyUpdateErrorCodeDto {
+    Expired,
+    Stale,
+    Conflict,
+    RouteChanged,
+    Protected,
+    InvalidConfirmation,
+    FingerprintMismatch,
+    Busy,
+    ReadFailed,
+    BackupFailed,
+    WriteFailed,
+    CommitUncertain,
+}
+
+impl From<UpdateErrorCode> for HostKeyUpdateErrorCodeDto {
+    fn from(code: UpdateErrorCode) -> Self {
+        match code {
+            UpdateErrorCode::Expired => Self::Expired,
+            UpdateErrorCode::Stale => Self::Stale,
+            UpdateErrorCode::Conflict => Self::Conflict,
+            UpdateErrorCode::RouteChanged => Self::RouteChanged,
+            UpdateErrorCode::Protected => Self::Protected,
+            UpdateErrorCode::InvalidConfirmation => Self::InvalidConfirmation,
+            UpdateErrorCode::FingerprintMismatch => Self::FingerprintMismatch,
+            UpdateErrorCode::Busy => Self::Busy,
+            UpdateErrorCode::ReadFailed => Self::ReadFailed,
+            UpdateErrorCode::BackupFailed => Self::BackupFailed,
+            UpdateErrorCode::WriteFailed => Self::WriteFailed,
+            UpdateErrorCode::CommitUncertain => Self::CommitUncertain,
+        }
+    }
+}
+
+/// Structured error returned by `trust_changed_host_key`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HostKeyUpdateErrorDto {
+    pub code: HostKeyUpdateErrorCodeDto,
+    pub message: String,
+    pub backup_path: Option<String>,
+}
+
+impl From<ConfirmError> for HostKeyUpdateErrorDto {
+    fn from(err: ConfirmError) -> Self {
+        Self {
+            code: err.code.into(),
+            message: err.message,
+            backup_path: err.backup_path.map(|p| p.to_string_lossy().to_string()),
+        }
+    }
+}
+
+/// Structured error returned by `sftp_open`, carrying host key change details
+/// when the connection was refused for a changed host key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpOpenErrorDto {
+    pub message: String,
+    pub host_key: Option<HostKeyChangeDto>,
+}
+
+/// Why a previously issued host key `changeId` was invalidated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum HostKeyInvalidatedReasonDto {
+    Conflict,
+    Stale,
+    RouteChanged,
+    Expired,
+}
+
+impl From<InvalidatedReason> for HostKeyInvalidatedReasonDto {
+    fn from(reason: InvalidatedReason) -> Self {
+        match reason {
+            InvalidatedReason::Conflict => Self::Conflict,
+            InvalidatedReason::Stale => Self::Stale,
+            InvalidatedReason::RouteChanged => Self::RouteChanged,
+            InvalidatedReason::Expired => Self::Expired,
+        }
+    }
+}
+
+impl From<&InvalidatedChange> for crate::events::HostKeyChangeInvalidated {
+    fn from(inv: &InvalidatedChange) -> Self {
+        Self {
+            change_id: inv.change_id.clone(),
+            reason: inv.reason.into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1378,5 +1641,46 @@ mod tests {
             wire(TunnelStatus::Failed(String::from("port 80 in use"))),
             serde_json::json!({"kind": "failed", "message": "port 80 in use"})
         );
+    }
+
+    #[test]
+    fn host_key_change_dtos_serialize_camel_case_with_explicit_nulls() {
+        let dto = HostKeyChangeDto {
+            change_id: None,
+            target_name: "vm-a".into(),
+            host: "192.0.2.10".into(),
+            port: 22,
+            is_jump: true,
+            hop_index: 0,
+            key_type: "RSA".into(),
+            new_fingerprint: "SHA256:new".into(),
+            saved_keys: vec![SavedHostKeyDto {
+                key_type: "ED25519".into(),
+                fingerprint: "SHA256:old".into(),
+            }],
+            old_fingerprint: None,
+            file: "/home/me/.ssh/known_hosts".into(),
+            write_file: None,
+            legacy: false,
+            verify_command: Some("ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub".into()),
+            action: HostKeyActionDto::ReviewOnly,
+            reason: Some(HostKeyReasonDto::DifferentType),
+            remaining_ms: 0,
+        };
+        let v = serde_json::to_value(&dto).expect("serialize");
+        assert_eq!(v["changeId"], serde_json::Value::Null);
+        assert_eq!(v["oldFingerprint"], serde_json::Value::Null);
+        assert_eq!(v["writeFile"], serde_json::Value::Null);
+        assert_eq!(v["action"], "reviewOnly");
+        assert_eq!(v["reason"], "differentType");
+        assert_eq!(v["isJump"], true);
+        assert_eq!(v["hopIndex"], 0);
+
+        let err = SftpOpenErrorDto {
+            message: "failed".into(),
+            host_key: None,
+        };
+        let ev = serde_json::to_value(&err).expect("serialize sftp err");
+        assert_eq!(ev["hostKey"], serde_json::Value::Null);
     }
 }

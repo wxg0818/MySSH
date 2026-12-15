@@ -359,9 +359,29 @@
    *  background (never a descendant — a tab, its close button, or an action-zone
    *  button), so double-clicking an actual tab keeps activating/closing it
    *  exactly as before and never also toggles the window. */
+  function onBarBackgroundMouseDown(e: MouseEvent): void {
+    if (e.button !== 0 || e.detail > 1) return;
+    if (e.target !== e.currentTarget && e.target !== navEl) return;
+    // Keep horizontal scrollbar thumb dragging working when the tab track overflows.
+    if (e.target === navEl && navEl && navEl.scrollWidth > navEl.clientWidth) {
+      const rect = navEl.getBoundingClientRect();
+      if (e.clientY >= rect.top + navEl.clientHeight) return;
+    }
+    void startWindowDragging();
+  }
+
   function onBarBackgroundDoubleClick(e: MouseEvent): void {
     if (e.target !== e.currentTarget && e.target !== navEl) return;
     void toggleWindowMaximize();
+  }
+
+  async function startWindowDragging(): Promise<void> {
+    try {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      await getCurrentWindow().startDragging();
+    } catch {
+      // Not under Tauri (tests, vite preview): no native window to drag.
+    }
   }
 
   async function toggleWindowMaximize(): Promise<void> {
@@ -413,12 +433,15 @@
        sitting behind it (AppShell.svelte, z-20), which is exactly why
        dragging inside the tab track moved the whole OS window instead of
        scrolling the tabs. -->
+  <!-- Only the empty title bar starts native window dragging. -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     bind:clientWidth={barWidth}
     class="relative z-30 flex h-[var(--sessionbar-h)] min-h-6 shrink-0 items-stretch bg-bg
       {$contentFullscreen ? 'justify-end' : ''}
       {$sessions.length > 0 && !$contentFullscreen ? 'border-b border-default' : ''}"
     style:width={sidePanelOpen ? `calc(100% - ${sidePanelWidth}%)` : undefined}
+    onmousedown={onBarBackgroundMouseDown}
     ondblclick={onBarBackgroundDoubleClick}
     role="region"
     aria-label="会话栏"

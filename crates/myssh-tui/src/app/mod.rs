@@ -647,7 +647,22 @@ impl App {
     /// task. Split out of `main_loop` so the input/domain event split stays
     /// mechanical.
     async fn handle_core_event(&mut self, event: CoreEvent) -> anyhow::Result<()> {
+        let event = match event {
+            CoreEvent::HostKeyChanged {
+                source: myssh_core::event::HostKeyChangeSource::Monitor(name),
+                change,
+            } => CoreEvent::HostStatusChanged(
+                name,
+                ConnectionStatus::Failed(change.message().to_string()),
+            ),
+            CoreEvent::HostKeyChanged {
+                source: myssh_core::event::HostKeyChangeSource::Terminal(_),
+                ..
+            } => return Ok(()),
+            other => other,
+        };
         match event {
+            CoreEvent::HostKeyChanged { .. } => {}
             CoreEvent::HostsLoaded(hosts) => {
                 let n = hosts.len();
                 {
@@ -1025,7 +1040,7 @@ impl App {
                 }
             }
 
-            CoreEvent::Error(msg) => {
+            CoreEvent::Error(msg) | CoreEvent::PtyHostKeyNotice(msg) => {
                 self.view.status_message = Some(msg);
             }
 

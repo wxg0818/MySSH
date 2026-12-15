@@ -5,11 +5,20 @@
 //! (no dot, russh-keys' own choice there); keys pinned in that file are still
 //! honoured, but it is never written again.
 
+pub(crate) mod edit;
+pub(crate) mod records;
+
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use russh::keys::known_hosts::{known_host_keys_path, learn_known_hosts_path};
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKey};
+
+use crate::ssh::host_key_change::{HostKeyAction, HostKeyChange};
+use crate::ssh::known_hosts::edit::LearnOutcome;
+use crate::ssh::known_hosts::records::{
+    evaluate_file, is_safe_edit_target, parse_endpoint, parse_for_endpoint, read_known_hosts_file,
+    FileEval, FileTargetSnapshot, KnownHostsFileKind, KnownHostsSnapshot, RecordMarker,
+};
 
 /// What `known_hosts` says about the key a server offered.
 pub(crate) enum Verdict {
@@ -19,14 +28,23 @@ pub(crate) enum Verdict {
     Unknown,
     /// Keys are saved for the host and the offered one is not among them.
     Changed {
+        #[cfg_attr(not(test), allow(dead_code))]
         file: PathBuf,
         /// The types saved, when none is the offered key's.
+        #[cfg_attr(not(test), allow(dead_code))]
         pinned: Vec<Algorithm>,
         /// The file is the legacy Windows host key list.
+        #[cfg_attr(not(test), allow(dead_code))]
         legacy: bool,
+        /// Structured details captured from the same read.
+        detail: Box<HostKeyChange>,
     },
+    /// The offered key is explicitly marked `@revoked` for this host.
+    Revoked { file: PathBuf },
+    /// Only `@cert-authority` records exist for this host.
+    CertAuthorityOnly { file: PathBuf },
     /// The file could not be read or parsed, or there is no home to find it in.
-    Unreadable(PathBuf, russh::keys::Error),
+    Unreadable(PathBuf, String),
 }
 
 /// `~/.ssh/known_hosts`, the file new keys are saved to.
@@ -56,72 +74,136 @@ fn files() -> Vec<PathBuf> {
 
 /// Checks `key`, offered by `host:port`, against the saved keys.
 pub(crate) fn check(host: &str, port: u16, key: &PublicKey) -> Verdict {
-    check_in(&files(), host, port, key)
+    let legacy = legacy_path();
+    check_in_with_legacy(&files(), legacy.as_deref(), host, port, key)
 }
 
 /// The first file holding a key for the host decides. Any matching line is
 /// enough, as in ssh(1): a stale line next to the right one refuses nothing. A
 /// key of a type nobody saved is refused too, as ssh(1) does: else a server
 /// that shows only another type, as a man in the middle can, would pass for a
-/// new host. A file that cannot be opened counts as empty, as in ssh(1).
+/// new host. Only a genuinely missing file counts as empty.
+#[cfg(test)]
 fn check_in(files: &[PathBuf], host: &str, port: u16, key: &PublicKey) -> Verdict {
+    let legacy = legacy_path();
+    check_in_with_legacy(files, legacy.as_deref(), host, port, key)
+}
+
+pub(crate) fn check_in_with_legacy(
+    files: &[PathBuf],
+    legacy_file: Option<&Path>,
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+) -> Verdict {
     // No home: nothing to check against, and nowhere a key could be pinned.
     if files.is_empty() {
         return Verdict::Unreadable(
             PathBuf::from("~/.ssh/known_hosts"),
-            russh::keys::Error::NoHomeDir,
+            "no home directory".into(),
         );
     }
-    for file in files {
-        let saved = match saved_keys(file, host, port) {
-            Ok(saved) => saved,
-            Err(e) => return Verdict::Unreadable(file.clone(), e),
+
+    let (endpoint, raw_host) = match parse_endpoint(host, port) {
+        Ok(pair) => pair,
+        Err(e) => return Verdict::Unreadable(files[0].clone(), e.to_string()),
+    };
+
+    let primary_path = &files[0];
+    let mut primary_snapshot: Option<FileTargetSnapshot> = None;
+
+    for (idx, file) in files.iter().enumerate() {
+        let is_legacy = legacy_file == Some(file.as_path()) || (idx > 0 && legacy_file.is_none());
+        let source_kind = if is_legacy {
+            KnownHostsFileKind::Legacy
+        } else {
+            KnownHostsFileKind::Primary
         };
-        if saved.iter().any(|k| k.key_data() == key.key_data()) {
-            return Verdict::Known;
+
+        let bytes_opt = match read_known_hosts_file(file) {
+            Ok(b) => b,
+            Err(e) => return Verdict::Unreadable(file.clone(), e.to_string()),
+        };
+        let existed = bytes_opt.is_some();
+        let bytes = bytes_opt.unwrap_or_default();
+
+        let parsed = match parse_for_endpoint(&bytes, &endpoint, &raw_host) {
+            Ok(p) => p,
+            Err(e) => return Verdict::Unreadable(file.clone(), e.to_string()),
+        };
+
+        let file_snap = parsed.snapshot(&bytes, existed);
+        if idx == 0 {
+            primary_snapshot = Some(file_snap.clone());
         }
-        if !saved.is_empty() {
-            let mut pinned = Vec::new();
-            if !saved.iter().any(|k| same_type(k, key)) {
-                for algorithm in saved.iter().map(PublicKey::algorithm) {
-                    if !pinned.contains(&algorithm) {
-                        pinned.push(algorithm);
-                    }
-                }
+
+        // For Primary, target is `file` itself; for Legacy (PinPrimary), write target is `primary_path`.
+        let write_target = if is_legacy { primary_path } else { file };
+        let writable_safe = is_safe_edit_target(write_target);
+
+        match evaluate_file(&parsed, key, source_kind, writable_safe) {
+            FileEval::NoRecords => continue,
+            FileEval::Known => return Verdict::Known,
+            FileEval::Revoked => return Verdict::Revoked { file: file.clone() },
+            FileEval::CertAuthorityOnly => {
+                return Verdict::CertAuthorityOnly { file: file.clone() }
             }
-            return Verdict::Changed {
-                file: file.clone(),
-                pinned,
-                legacy: legacy_path().as_ref() == Some(file),
-            };
+            FileEval::Changed {
+                saved_keys,
+                pinned_other_types,
+                old_key,
+                action,
+                reason,
+            } => {
+                let message =
+                    changed_message(host, port, key, file, &pinned_other_types, is_legacy);
+                let (new_key_type, _) = key_type(&key.algorithm());
+                let snapshot = KnownHostsSnapshot {
+                    primary: primary_snapshot.unwrap_or(FileTargetSnapshot {
+                        existed: false,
+                        records: Vec::new(),
+                    }),
+                    legacy: if is_legacy { Some(file_snap) } else { None },
+                };
+                let write_file = match action {
+                    HostKeyAction::Replace => Some(file.clone()),
+                    HostKeyAction::PinPrimary => Some(primary_path.clone()),
+                    HostKeyAction::ReviewOnly => None,
+                };
+                let detail = HostKeyChange::new(
+                    endpoint,
+                    raw_host,
+                    key.clone(),
+                    new_key_type,
+                    saved_keys,
+                    old_key.map(|k| *k),
+                    file.clone(),
+                    write_file,
+                    if is_legacy { Some(file.clone()) } else { None },
+                    is_legacy,
+                    action,
+                    reason,
+                    snapshot,
+                    message,
+                );
+                return Verdict::Changed {
+                    file: file.clone(),
+                    pinned: pinned_other_types,
+                    legacy: is_legacy,
+                    detail: Box::new(detail),
+                };
+            }
         }
     }
+
     Verdict::Unknown
 }
 
-/// The keys `file` holds for `host:port`. ssh(1) writes names in lower case and
-/// matches them regardless of case, so a mixed-case name is looked up both ways.
-fn saved_keys(file: &Path, host: &str, port: u16) -> Result<Vec<PublicKey>, russh::keys::Error> {
-    let lower = host.to_ascii_lowercase();
-    let mut names = vec![host];
-    if lower != host {
-        names.push(&lower);
-    }
-    let mut keys = Vec::new();
-    for name in names {
-        keys.extend(
-            known_host_keys_path(name, port, file)?
-                .into_iter()
-                .map(|(_, key)| key),
-        );
-    }
-    Ok(keys)
-}
-
-/// Saves a key first seen on this connection (trust on first use).
-pub(crate) fn learn(host: &str, port: u16, key: &PublicKey) -> Result<(), russh::keys::Error> {
-    let path = path().ok_or(russh::keys::Error::NoHomeDir)?;
-    learn_known_hosts_path(host, port, key, path)
+/// Saves a key first seen on this connection (trust on first use), coordinated
+/// under `known_hosts.myssh.lock` with a re-check before writing (Section 6.2).
+pub(crate) fn learn_coordinated(host: &str, port: u16, key: &PublicKey) -> LearnOutcome {
+    let legacy = legacy_path();
+    edit::learn_under_lock(&files(), legacy.as_deref(), host, port, key)
 }
 
 /// The host key algorithms asked for when nothing is pinned: russh 0.46's list,
@@ -157,11 +239,24 @@ pub(crate) fn preferred(host: &str, port: u16) -> Cow<'static, [Algorithm]> {
 }
 
 fn preferred_in(files: &[PathBuf], host: &str, port: u16) -> Cow<'static, [Algorithm]> {
-    let Some(saved) = files
-        .iter()
-        .filter_map(|file| saved_keys(file, host, port).ok())
-        .find(|saved| !saved.is_empty())
-    else {
+    let Ok((endpoint, raw_host)) = parse_endpoint(host, port) else {
+        return Cow::Borrowed(KEY_ORDER);
+    };
+    let Some(saved) = files.iter().find_map(|file| {
+        let bytes = read_known_hosts_file(file).ok()??;
+        let parsed = parse_for_endpoint(&bytes, &endpoint, &raw_host).ok()?;
+        let keys: Vec<PublicKey> = parsed
+            .matched
+            .into_iter()
+            .filter(|m| m.marker == RecordMarker::None)
+            .map(|m| m.key)
+            .collect();
+        if keys.is_empty() {
+            None
+        } else {
+            Some(keys)
+        }
+    }) else {
         return Cow::Borrowed(KEY_ORDER);
     };
     let (mut order, rest): (Vec<Algorithm>, Vec<Algorithm>) = KEY_ORDER
@@ -175,8 +270,11 @@ fn preferred_in(files: &[PathBuf], host: &str, port: u16) -> Cow<'static, [Algor
 }
 
 /// Types compare by key: an RSA key is one type whatever hash it signs with.
-fn same_type(a: &PublicKey, b: &PublicKey) -> bool {
-    a.algorithm() == b.algorithm()
+pub(crate) fn same_type(a: &PublicKey, b: &PublicKey) -> bool {
+    match (a.algorithm(), b.algorithm()) {
+        (Algorithm::Rsa { .. }, Algorithm::Rsa { .. }) => true,
+        (left, right) => left == right,
+    }
 }
 
 fn signs_with(key: &PublicKey, algo: &Algorithm) -> bool {
@@ -197,7 +295,7 @@ fn who(host: &str, port: u16) -> String {
 
 /// The key type as `ssh-keygen -l` names it, with the curve, since a server can
 /// change curves, and the name OpenSSH gives the server's file for it.
-fn key_type(algorithm: &Algorithm) -> (String, Option<&'static str>) {
+pub(crate) fn key_type(algorithm: &Algorithm) -> (String, Option<&'static str>) {
     match algorithm {
         Algorithm::Ed25519 => ("ED25519".into(), Some("ed25519")),
         Algorithm::Ecdsa { curve } => {
@@ -215,11 +313,6 @@ fn key_type(algorithm: &Algorithm) -> (String, Option<&'static str>) {
 
 /// Shown when a saved key no longer matches. The first ':' closes the headline,
 /// so a frontend that cuts there (the TUI status bar) keeps just that.
-///
-/// Names the offered key's type: a server has one key per type, and checking
-/// another type's key on the server shows a mismatch that is not there. A
-/// refusal from the legacy file identifies the older Windows list, or a user whose
-/// PuTTY and `ssh` connect has no reason to believe it.
 pub(crate) fn changed_message(
     host: &str,
     port: u16,
@@ -262,14 +355,28 @@ pub(crate) fn changed_message(
     )
 }
 
+/// Shown when a host key is explicitly revoked via `@revoked`.
+pub(crate) fn revoked_message(host: &str, port: u16, key: &PublicKey, file: &Path) -> String {
+    format!(
+        "Host key of {} is revoked: {} is marked @revoked in {}",
+        who(host, port),
+        key.fingerprint(HashAlg::Sha256),
+        file.display()
+    )
+}
+
+/// Shown when only `@cert-authority` entries exist for the host.
+pub(crate) fn cert_authority_message(host: &str, port: u16, file: &Path) -> String {
+    format!(
+        "Host key of {} could not be verified: only @cert-authority entries exist in {}",
+        who(host, port),
+        file.display()
+    )
+}
+
 /// Shown when a `known_hosts` file cannot be used: the connection is refused
 /// rather than let an unchecked key in.
-pub(crate) fn unreadable_message(
-    host: &str,
-    port: u16,
-    file: &Path,
-    error: &russh::keys::Error,
-) -> String {
+pub(crate) fn unreadable_message(host: &str, port: u16, file: &Path, error: &str) -> String {
     format!(
         "Host key of {} could not be checked: {} is unreadable ({error})",
         who(host, port),
@@ -280,6 +387,7 @@ pub(crate) fn unreadable_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::host_key_change::HostKeyReason;
     use russh::keys::ssh_key::private::RsaKeypair;
     use russh::keys::PrivateKey;
     use std::io::Write;
@@ -290,6 +398,12 @@ mod tests {
             .expect("ed25519 key")
             .public_key()
             .clone()
+    }
+
+    fn rsa() -> PublicKey {
+        let mut rng = russh::keys::key::safe_rng();
+        let pair = RsaKeypair::random(&mut rng, 2048).expect("rsa key");
+        PrivateKey::from(pair).public_key().clone()
     }
 
     fn write(file: &Path, lines: &[String]) {
@@ -320,11 +434,20 @@ mod tests {
                 file: path,
                 pinned,
                 legacy,
+                detail,
             } => {
                 assert_eq!(path, file);
-                // Same type: nothing to name.
                 assert!(pinned.is_empty());
                 assert!(!legacy);
+                assert_eq!(detail.action(), HostKeyAction::Replace);
+                assert_eq!(
+                    detail.old_fingerprint(),
+                    Some(server.fingerprint(HashAlg::Sha256).to_string().as_str())
+                );
+                assert_eq!(
+                    detail.new_fingerprint(),
+                    other.fingerprint(HashAlg::Sha256).to_string()
+                );
             }
             _ => panic!("expected a changed key"),
         }
@@ -344,6 +467,22 @@ mod tests {
     }
 
     #[test]
+    fn multiple_different_same_type_keys_are_review_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("known_hosts");
+        let (a, d, b) = (ed25519(), ed25519(), ed25519());
+        write(&file, &[line("vm", &a), line("vm", &d)]);
+        match check_in(&[file], "vm", 22, &b) {
+            Verdict::Changed { detail, .. } => {
+                assert_eq!(detail.action(), HostKeyAction::ReviewOnly);
+                assert_eq!(detail.reason(), Some(HostKeyReason::MultipleKeys));
+                assert_eq!(detail.saved_keys().len(), 2);
+            }
+            _ => panic!("expected Changed"),
+        }
+    }
+
+    #[test]
     fn the_first_file_with_a_key_for_the_host_decides() {
         let dir = tempfile::tempdir().unwrap();
         let (primary, legacy) = (dir.path().join("a"), dir.path().join("b"));
@@ -352,21 +491,49 @@ mod tests {
 
         // The legacy pin still refuses a key nobody saved elsewhere...
         write(&legacy, &[line("vm", &stale)]);
-        match check_in(&files, "vm", 22, &server) {
-            Verdict::Changed { file, .. } => assert_eq!(file, legacy),
+        match check_in_with_legacy(&files, Some(&legacy), "vm", 22, &server) {
+            Verdict::Changed {
+                file,
+                legacy: is_leg,
+                detail,
+                ..
+            } => {
+                assert_eq!(file, legacy);
+                assert!(is_leg);
+                assert_eq!(detail.action(), HostKeyAction::PinPrimary);
+                assert_eq!(detail.write_file(), Some(primary.as_path()));
+            }
             _ => panic!("expected the legacy pin to refuse"),
+        }
+        // Legacy with multiple key types -> LegacyMultiple (review only).
+        write(&legacy, &[line("vm", &stale), line("vm", &rsa())]);
+        match check_in_with_legacy(&files, Some(&legacy), "vm", 22, &server) {
+            Verdict::Changed { detail, .. } => {
+                assert_eq!(detail.action(), HostKeyAction::ReviewOnly);
+                assert_eq!(detail.reason(), Some(HostKeyReason::LegacyMultiple));
+            }
+            _ => panic!("expected LegacyMultiple"),
         }
         // ...until the key is saved in the primary file, which is read first.
         write(&primary, &[line("vm", &server)]);
         assert!(matches!(
-            check_in(&files, "vm", 22, &server),
+            check_in_with_legacy(&files, Some(&legacy), "vm", 22, &server),
             Verdict::Known
         ));
         // A stale primary pin is never overruled by the legacy file.
         write(&primary, &[line("vm", &stale)]);
         write(&legacy, &[line("vm", &server)]);
-        match check_in(&files, "vm", 22, &server) {
-            Verdict::Changed { file, .. } => assert_eq!(file, primary),
+        match check_in_with_legacy(&files, Some(&legacy), "vm", 22, &server) {
+            Verdict::Changed {
+                file,
+                legacy: is_leg,
+                detail,
+                ..
+            } => {
+                assert_eq!(file, primary);
+                assert!(!is_leg);
+                assert_eq!(detail.action(), HostKeyAction::Replace);
+            }
             _ => panic!("expected the primary pin to refuse"),
         }
     }
@@ -376,7 +543,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("known_hosts");
         write(&file, &[line("vm", &ed25519())]);
-        // What a man in the middle shows when it has no Ed25519 key to offer.
         let p384 = russh::keys::parse_public_key_base64(
             "AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBPsWebQPfTKmztyvWSqgE1HXWtAJwl6Y\
              YUx43JswHMefMvUBiOAnCS20o697vnbFr6WtNWGsTt48NyDfBtwezmZ4wyhOqDnd7kJL8MUsWd3S7E4xe5RBd\
@@ -385,14 +551,18 @@ mod tests {
         .expect("p384 key");
         match check_in(std::slice::from_ref(&file), "vm", 22, &p384) {
             Verdict::Changed {
-                file: path, pinned, ..
+                file: path,
+                pinned,
+                detail,
+                ..
             } => {
                 assert_eq!(path, file);
                 assert_eq!(pinned, [Algorithm::Ed25519]);
+                assert_eq!(detail.action(), HostKeyAction::ReviewOnly);
+                assert_eq!(detail.reason(), Some(HostKeyReason::DifferentType));
             }
             _ => panic!("a key of another type passed for a new host"),
         }
-        // A host with nothing saved still trusts its first key.
         assert!(matches!(
             check_in(&[file], "other", 22, &p384),
             Verdict::Unknown
@@ -405,6 +575,27 @@ mod tests {
             check_in(&[], "vm", 22, &ed25519()),
             Verdict::Unreadable(..)
         ));
+    }
+
+    #[test]
+    fn directory_and_broken_symlink_are_unreadable_not_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let as_dir = dir.path().join("known_hosts_dir");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert!(matches!(
+            check_in(&[as_dir], "vm", 22, &ed25519()),
+            Verdict::Unreadable(..)
+        ));
+
+        #[cfg(unix)]
+        {
+            let broken = dir.path().join("broken_known_hosts");
+            std::os::unix::fs::symlink(dir.path().join("missing_target"), &broken).unwrap();
+            assert!(matches!(
+                check_in(&[broken], "vm", 22, &ed25519()),
+                Verdict::Unreadable(..)
+            ));
+        }
     }
 
     #[test]
@@ -432,7 +623,6 @@ mod tests {
         let files = [file.clone()];
         assert_eq!(preferred_in(&files, "vm", 22), KEY_ORDER);
 
-        // ssh(1) before 8.5 pinned ECDSA, which then has to come before Ed25519.
         let ecdsa = russh::keys::parse_public_key_base64(
             "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAdX7uLfmKNNWdDCmvSEIf+RcVQX7pM+\
              X+JsRGPG88ZBnYMJCOypWfiNliHIPyo8fNivzpE4a6ZynYc8KHiEz+4=",
@@ -479,9 +669,7 @@ mod tests {
 
     #[test]
     fn an_rsa_pin_asks_for_sha2_then_sha1() {
-        let mut rng = russh::keys::key::safe_rng();
-        let pair = RsaKeypair::random(&mut rng, 2048).expect("rsa key");
-        let pinned = PrivateKey::from(pair).public_key().clone();
+        let pinned = rsa();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("known_hosts");
         write(&file, &[line("vm", &pinned)]);
@@ -503,11 +691,6 @@ mod tests {
 
     #[test]
     fn an_rsa_pin_holds_whatever_hash_was_negotiated() {
-        let rsa = || {
-            let mut rng = russh::keys::key::safe_rng();
-            let pair = RsaKeypair::random(&mut rng, 2048).expect("rsa key");
-            PrivateKey::from(pair).public_key().clone()
-        };
         let pinned = rsa();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("known_hosts");
@@ -517,11 +700,16 @@ mod tests {
             check_in(&files, "vm", 22, &pinned),
             Verdict::Known
         ));
-        // Another RSA key is a changed one, not a new type to trust.
         match check_in(&files, "vm", 22, &rsa()) {
             Verdict::Changed {
-                file: path, pinned, ..
-            } => assert_eq!((path, pinned), (file, vec![])),
+                file: path,
+                pinned: p,
+                detail,
+                ..
+            } => {
+                assert_eq!((path, p), (file, vec![]));
+                assert_eq!(detail.action(), HostKeyAction::Replace);
+            }
             _ => panic!("an RSA key under another hash name slipped past the pin"),
         }
     }
@@ -531,7 +719,6 @@ mod tests {
         let file = Path::new("/home/me/.ssh/known_hosts");
         let key = ed25519();
         let message = changed_message("10.0.0.5", 2222, &key, file, &[], false);
-        // The TUI status bar keeps what comes before the first ':'.
         assert_eq!(
             message.split(':').next(),
             Some("Host key of 10.0.0.5 port 2222 has changed")
@@ -563,8 +750,8 @@ mod tests {
         );
         assert!(message
             .contains("does not match the ECDSA P-256 key saved in /home/me/.ssh/known_hosts."));
-        let rsa = Algorithm::Rsa { hash: None };
-        let message = changed_message("vm", 22, &ed25519(), file, &[p256, rsa], false);
+        let rsa_algo = Algorithm::Rsa { hash: None };
+        let message = changed_message("vm", 22, &ed25519(), file, &[p256, rsa_algo], false);
         assert!(message.contains("does not match the ECDSA P-256 or RSA key saved in"));
     }
 
@@ -584,7 +771,6 @@ mod tests {
         );
     }
 
-    /// The old file, where russh-keys pinned keys on Windows, is still read.
     #[cfg(windows)]
     #[test]
     fn the_legacy_file_is_still_read() {
@@ -597,7 +783,6 @@ mod tests {
         write(&legacy, &[line("vm", &key)]);
         assert_eq!(path(), Some(home.path().join(".ssh").join("known_hosts")));
         assert!(matches!(check("vm", 22, &key), Verdict::Known));
-        // A refusal from it says it is the old file.
         assert!(matches!(
             check("vm", 22, &ed25519()),
             Verdict::Changed { legacy: true, .. }

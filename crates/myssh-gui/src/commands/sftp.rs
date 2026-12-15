@@ -5,10 +5,12 @@
 //! emits `LocalDirListed` (§4.3).
 
 use tauri::{AppHandle, State};
+use tauri_specta::Event;
 use tokio::sync::{mpsc, oneshot};
 
 use myssh_core::config::app_config::load_app_config;
 use myssh_core::event::CoreEvent;
+use myssh_core::ssh::host_key_change::{self, ChangeSourceKind};
 use myssh_core::ssh::identity;
 use myssh_core::ssh::password::Prompter;
 use myssh_core::ssh::sftp::{
@@ -19,7 +21,7 @@ use myssh_core::ssh::sftp::{
 };
 
 use crate::bridge;
-use crate::dto::FileEntryDto;
+use crate::dto::{FileEntryDto, SftpOpenErrorDto};
 use crate::error::CommandError;
 use crate::state::GuiState;
 
@@ -32,14 +34,18 @@ const SFTP_EVENT_BUFFER: usize = 256;
 /// forwarder; the `sftp-connected` ack then arrives stamped with that id (§3.4).
 #[tauri::command]
 #[specta::specta]
+#[allow(clippy::result_large_err)]
 pub async fn sftp_open(
     app: AppHandle,
     state: State<'_, GuiState>,
     host_name: String,
-) -> Result<u64, CommandError> {
-    let host = state.host_by_name(&host_name).ok_or_else(|| CommandError {
-        message: format!("unknown host '{host_name}'"),
-    })?;
+) -> Result<u64, SftpOpenErrorDto> {
+    let host = state
+        .host_by_name(&host_name)
+        .ok_or_else(|| SftpOpenErrorDto {
+            message: format!("unknown host '{host_name}'"),
+            host_key: None,
+        })?;
     // A dedicated channel per tab: its owner is the session id, so the forwarder can
     // attribute the core's session-less `sftp-*` events to this tab (§3.4).
     let (tx, rx) = mpsc::channel::<CoreEvent>(SFTP_EVENT_BUFFER);
@@ -53,12 +59,24 @@ pub async fn sftp_open(
     let manager = match SftpManager::connect_with_settings(&host, tx, prompter, settings).await {
         Ok(manager) => manager,
         Err(e) => {
+            if let Some(change) = host_key_change::from_error(&e) {
+                let (dto, invalidated) =
+                    state.register_host_key_change(change, ChangeSourceKind::Interactive);
+                for inv in invalidated {
+                    let _ = inv.emit(&app);
+                }
+                return Err(SftpOpenErrorDto {
+                    message: format!("{e:#}"),
+                    host_key: Some(dto),
+                });
+            }
             if let Some(path) = myssh_core::ssh::session::passphrase_required(&e) {
                 identity::ask_passphrase(&state.engine_sender(), &host_name, path).await;
             }
             // The whole chain: the core wraps the cause in "SFTP SSH connect".
-            return Err(CommandError {
+            return Err(SftpOpenErrorDto {
                 message: format!("{e:#}"),
+                host_key: None,
             });
         }
     };

@@ -19,8 +19,9 @@ use async_trait::async_trait;
 use russh::ChannelMsg;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::event::CoreEvent;
+use crate::event::{CoreEvent, HostKeyChangeSource};
 use crate::ssh::client::Host;
+use crate::ssh::host_key_change;
 use crate::ssh::identity;
 use crate::ssh::password::{AskPassword, NoAnswer, Prompt};
 use crate::ssh::session::{
@@ -406,6 +407,22 @@ async fn session_task(
     let (_handle, channel) = match result {
         Ok(pair) => pair,
         Err(e) => {
+            if let Some(change) = host_key_change::from_error(&e) {
+                let _ = tx
+                    .send(CoreEvent::HostKeyChanged {
+                        source: HostKeyChangeSource::Terminal(id),
+                        change,
+                    })
+                    .await;
+                drop(raw_output);
+                let _ = tx.send(CoreEvent::PtyExited(id)).await;
+                if !closed {
+                    let _ = tx
+                        .send(CoreEvent::PtyHostKeyNotice(format!("Terminal: {e}")))
+                        .await;
+                }
+                return;
+            }
             progress.report(crate::event::TerminalConnectStage::Failed, e.to_string());
             // The tab goes first: the TUI reports a closed tab in the status bar,
             // and the reason has to be the message that stays there.

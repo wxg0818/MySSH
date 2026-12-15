@@ -37,7 +37,9 @@ use tokio::time;
 
 use crate::event::{CoreEvent, SessionId, TerminalConnectStage};
 use crate::ssh::client::Host;
+use crate::ssh::host_key_change::{self, HostKeyChange, HostKeyChanged, RouteSnapshot};
 use crate::ssh::identity::{self, IdentityError};
+use crate::ssh::known_hosts::edit::LearnOutcome;
 use crate::ssh::known_hosts::{self, Verdict};
 use crate::ssh::password::{self, AskPassword, Method, NoAnswer, Prompt, Prompter};
 
@@ -65,6 +67,12 @@ impl ConnectProgress<'_> {
 // russh Handler implementation
 // ---------------------------------------------------------------------------
 
+/// Reason a host key was refused by [`KnownHostsHandler`].
+enum KeyRefusal {
+    Changed(Arc<HostKeyChange>),
+    Other(String),
+}
+
 /// Shared russh client handler used by every native SSH path (metrics, SFTP,
 /// terminal).
 ///
@@ -89,7 +97,7 @@ pub(crate) struct KnownHostsHandler {
     new_key: Arc<Mutex<Option<String>>>,
     /// Why the host key was turned down, for the user; russh itself only says
     /// "Unknown server key".
-    refusal: Arc<Mutex<Option<String>>>,
+    refusal: Arc<Mutex<Option<KeyRefusal>>>,
     /// Whether this connection lends the local agent (`ssh -A`). Only a
     /// terminal's target does; any other gets its agent channels closed.
     lends_agent: bool,
@@ -106,7 +114,7 @@ struct Link {
     no_method: Arc<AtomicBool>,
     rsa_sigs: Arc<Mutex<RsaSigs>>,
     new_key: Arc<Mutex<Option<String>>>,
-    refusal: Arc<Mutex<Option<String>>>,
+    refusal: Arc<Mutex<Option<KeyRefusal>>>,
     /// Changes (to closed) once the session is over.
     ended: watch::Receiver<()>,
 }
@@ -128,7 +136,10 @@ impl Link {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         match (e, refusal) {
-            (russh::Error::UnknownKey, Some(why)) => Refused(why).into(),
+            (russh::Error::UnknownKey, Some(KeyRefusal::Changed(change))) => {
+                HostKeyChanged::new(change).into()
+            }
+            (russh::Error::UnknownKey, Some(KeyRefusal::Other(why))) => Refused(why).into(),
             (russh::Error::NoCommonAlgo { kind, theirs, .. }, _) => {
                 anyhow!(no_common_algorithm(&kind, &theirs))
             }
@@ -248,53 +259,97 @@ impl client::Handler for KnownHostsHandler {
         );
         let refusal = match known_hosts::check(&self.host, self.port, server_public_key) {
             Verdict::Known => return Ok(true),
-            // Host not seen before — record the key (trust on first use) so a
-            // later key change is detected, then accept. Recording is
-            // best-effort: a connection must not fail just because
-            // known_hosts is unwritable.
+            // Host not seen before — coordinate under the sidecar lock and
+            // re-check before recording (Section 6.2).
             Verdict::Unknown => {
                 tracing::warn!(
                     host = %self.host,
                     port = self.port,
-                    "Accepting unknown host key for {} (Trust On First Use)", self.host
+                    "Accepting unknown host key for {} (Trust On First Use)",
+                    self.host
                 );
-                match known_hosts::learn(&self.host, self.port, server_public_key) {
-                    Ok(()) => tracing::info!(
-                        host = %self.host,
-                        port = self.port,
-                        "recorded new host key in known_hosts"
-                    ),
-                    Err(e) => tracing::warn!(
-                        host = %self.host,
-                        error = %e,
-                        "could not record host key in known_hosts"
-                    ),
+                match known_hosts::learn_coordinated(&self.host, self.port, server_public_key) {
+                    LearnOutcome::Recorded => {
+                        tracing::info!(
+                            host = %self.host,
+                            port = self.port,
+                            "recorded new host key in known_hosts"
+                        );
+                        *self
+                            .new_key
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fingerprint);
+                        return Ok(true);
+                    }
+                    LearnOutcome::WriteFailed(e) => {
+                        tracing::warn!(
+                            host = %self.host,
+                            error = %e,
+                            "could not record host key in known_hosts"
+                        );
+                        *self
+                            .new_key
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fingerprint);
+                        return Ok(true);
+                    }
+                    LearnOutcome::Changed(verdict) => match *verdict {
+                        Verdict::Changed { detail, .. } => {
+                            tracing::warn!(
+                                host = %self.host,
+                                port = self.port,
+                                "server key mismatch detected while coordinating TOFU learn; refusing"
+                            );
+                            KeyRefusal::Changed(Arc::new(*detail))
+                        }
+                        _ => KeyRefusal::Other(format!(
+                            "Host key of {} changed concurrently",
+                            self.host
+                        )),
+                    },
+                    LearnOutcome::Refused(msg) => {
+                        tracing::warn!(
+                            host = %self.host,
+                            error = %msg,
+                            "known_hosts check failed while learning; refusing connection"
+                        );
+                        KeyRefusal::Other(msg)
+                    }
                 }
-                *self
-                    .new_key
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fingerprint);
-                return Ok(true);
             }
             // A previously recorded key changed — refuse; possible MITM.
-            Verdict::Changed {
-                file,
-                pinned,
-                legacy,
-            } => {
+            Verdict::Changed { detail, .. } => {
                 tracing::warn!(
                     host = %self.host,
                     port = self.port,
                     "server key mismatch in known_hosts — possible MITM attack, refusing connection"
                 );
-                known_hosts::changed_message(
+                KeyRefusal::Changed(Arc::new(*detail))
+            }
+            // Revoked key — refuse without offering replacement.
+            Verdict::Revoked { file } => {
+                tracing::warn!(
+                    host = %self.host,
+                    port = self.port,
+                    "server key is @revoked in known_hosts; refusing connection"
+                );
+                KeyRefusal::Other(known_hosts::revoked_message(
                     &self.host,
                     self.port,
                     server_public_key,
                     &file,
-                    &pinned,
-                    legacy,
-                )
+                ))
+            }
+            // Only @cert-authority records — refuse without auto-learning.
+            Verdict::CertAuthorityOnly { file } => {
+                tracing::warn!(
+                    host = %self.host,
+                    port = self.port,
+                    "only @cert-authority entries exist in known_hosts; refusing connection"
+                );
+                KeyRefusal::Other(known_hosts::cert_authority_message(
+                    &self.host, self.port, &file,
+                ))
             }
             // Unreadable or corrupt known_hosts — fail closed rather than
             // accept an unverified key.
@@ -304,7 +359,9 @@ impl client::Handler for KnownHostsHandler {
                     error = %e,
                     "known_hosts check failed; refusing connection"
                 );
-                known_hosts::unreadable_message(&self.host, self.port, &file, &e)
+                KeyRefusal::Other(known_hosts::unreadable_message(
+                    &self.host, self.port, &file, &e,
+                ))
             }
         };
         *self
@@ -416,6 +473,7 @@ impl std::error::Error for Refused {}
 pub(crate) fn is_refused(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
         cause.is::<Refused>()
+            || cause.is::<HostKeyChanged>()
             || matches!(
                 cause.downcast_ref::<russh::Error>(),
                 Some(russh::Error::UnknownKey)
@@ -423,11 +481,29 @@ pub(crate) fn is_refused(e: &anyhow::Error) -> bool {
     })
 }
 
+/// Attaches the resolved [`RouteSnapshot`] to a [`HostKeyChanged`] error
+/// without flattening away its structured payload.
+fn attach_route(e: anyhow::Error, host: &Host, chain: &[Host], failed_hop: usize) -> anyhow::Error {
+    if let Some(change) = host_key_change::from_error(&e) {
+        let route = RouteSnapshot::from_hosts(host, chain, failed_hop);
+        let enriched = Arc::new(change.with_route(route, None));
+        return HostKeyChanged::new(enriched).into();
+    }
+    e
+}
+
 /// Prefixes a hop's error with where it failed. The message is flattened, as
-/// before, but a refusal or a locked key stays recognisable through the jump
-/// chain.
-fn at_hop(e: anyhow::Error, context: String) -> anyhow::Error {
+/// before, but a refusal, host-key change, or locked key stays recognisable
+/// through the jump chain.
+fn at_hop(e: anyhow::Error, context: String, route: Option<RouteSnapshot>) -> anyhow::Error {
     let message = format!("{context}: {e:#}");
+    if let Some(change) = host_key_change::from_error(&e) {
+        let enriched = match route {
+            Some(r) => Arc::new(change.with_route(r, Some(message.clone()))),
+            None => change,
+        };
+        return HostKeyChanged::with_message(message, enriched).into();
+    }
     if let Some(locked) = e
         .chain()
         .find_map(|c| c.downcast_ref::<PassphraseRequired>())
@@ -776,8 +852,29 @@ impl SshSession {
         self.exec(cmd).await
     }
 
+    /// Runs `cmd` with a custom timeout and returns its stdout and exit status.
+    /// Closes the channel on timeout so the remote sshd can signal the child process.
+    ///
+    /// # Errors
+    /// Returns an error on channel failure or if the command times out.
+    pub async fn run_command_with_timeout(
+        &self,
+        cmd: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<(String, Option<u32>)> {
+        self.exec_with_timeout(cmd, timeout).await
+    }
+
     /// Opens a channel, runs `cmd`, and returns its stdout and exit status.
     async fn exec(&self, cmd: &str) -> anyhow::Result<(String, Option<u32>)> {
+        self.exec_with_timeout(cmd, Duration::from_secs(30)).await
+    }
+
+    async fn exec_with_timeout(
+        &self,
+        cmd: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<(String, Option<u32>)> {
         let mut channel = self
             .handle
             .channel_open_session()
@@ -786,10 +883,23 @@ impl SshSession {
 
         channel.exec(true, cmd).await.context("exec SSH command")?;
 
-        time::timeout(Duration::from_secs(30), collect_output(&mut channel))
-            .await
-            .map_err(|_| anyhow!("command timed out (30 s): {}", cmd))?
-            .context("read command output")
+        match time::timeout(timeout, collect_output(&mut channel)).await {
+            Ok(result) => result.context("read command output"),
+            Err(_) => {
+                // Explicitly close the timed-out channel so the remote sshd can send
+                // SIGHUP/SIGTERM and reap non-standard CLI processes instead of leaking them.
+                let _ = time::timeout(Duration::from_secs(2), async {
+                    let _ = channel.eof().await;
+                    let _ = channel.close().await;
+                })
+                .await;
+                Err(anyhow!(
+                    "command timed out ({} s): {}",
+                    timeout.as_secs(),
+                    cmd
+                ))
+            }
+        }
     }
 
     /// Opens a new SSH channel, requests the SFTP subsystem, and returns the
@@ -898,7 +1008,14 @@ async fn connect_chain(
             None => connect_direct(hop, &key, &mut passwords, false, progress).await,
             Some(via) => connect_tunnelled(via, hop, &key, &mut passwords, false, progress).await,
         }
-        .map_err(|e| at_hop(e, format!("ProxyJump via '{}' failed", hop.name)))?;
+        .map_err(|e| {
+            let route = RouteSnapshot::from_hosts(host, &chain, i);
+            at_hop(
+                e,
+                format!("ProxyJump via '{}' failed", hop.name),
+                Some(route),
+            )
+        })?;
         jumps.push(handle);
     }
 
@@ -907,9 +1024,18 @@ async fn connect_chain(
         (Some(via), Some(last)) => {
             connect_tunnelled(via, host, &key, &mut passwords, lends_agent, progress)
                 .await
-                .map_err(|e| at_hop(e, format!("connecting via '{}' failed", last.name)))?
+                .map_err(|e| {
+                    let route = RouteSnapshot::from_hosts(host, &chain, chain.len());
+                    at_hop(
+                        e,
+                        format!("connecting via '{}' failed", last.name),
+                        Some(route),
+                    )
+                })?
         }
-        _ => connect_direct(host, &key, &mut passwords, lends_agent, progress).await?,
+        _ => connect_direct(host, &key, &mut passwords, lends_agent, progress)
+            .await
+            .map_err(|e| attach_route(e, host, &chain, 0))?,
     };
 
     Ok(SshConnection {
@@ -2658,7 +2784,7 @@ mod tests {
             String::from("/k/id"),
             "root@10.0.0.5:22",
         ));
-        let hop = at_hop(locked, String::from("ProxyJump via 'bastion' failed"));
+        let hop = at_hop(locked, String::from("ProxyJump via 'bastion' failed"), None);
         assert_eq!(passphrase_required(&hop), Some("/k/id"));
         assert_eq!(waiting_login(&hop), Some("root@10.0.0.5:22"));
         assert!(!is_refused(&hop));
@@ -2671,7 +2797,11 @@ mod tests {
     #[test]
     fn a_missing_password_stays_recognisable_through_a_jump_host() {
         let missing = anyhow::Error::from(NoPassword::new("root@10.0.0.5:22", "db"));
-        let hop = at_hop(missing, String::from("connecting via 'bastion' failed"));
+        let hop = at_hop(
+            missing,
+            String::from("connecting via 'bastion' failed"),
+            None,
+        );
         assert_eq!(no_password(&hop), Some("root@10.0.0.5:22"));
         assert_eq!(waiting_login(&hop), Some("root@10.0.0.5:22"));
         assert!(!is_refused(&hop));

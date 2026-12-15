@@ -1,5 +1,6 @@
 import { writable } from 'svelte/store';
 import type { FileEntryDto, TransferProgressDto } from '$lib/bindings';
+import { transferHistory } from './transferHistory';
 
 // Per-session SFTP state for the dual-pane browser (tech-gui.md §3.2, §3.5), keyed by
 // the backend public session id — the same id the `sftp-*` events carry, so the router
@@ -26,7 +27,13 @@ interface Transfer {
   name: string;
   done: number;
   total: number;
+  /** It succeeded: the strip shows it full for {@link FINISHED_LINGER_MS} before it goes,
+   *  so the end of a fast transfer can be seen. */
+  finished?: boolean;
 }
+
+/** How long a finished transfer stays on the strip, full, before the strip goes. */
+export const FINISHED_LINGER_MS = 600;
 
 /** A file preview (a remote `file-preview` event, or a local read) shown in a modal. */
 interface PreviewTarget {
@@ -228,36 +235,62 @@ export function applyProgress(session: SftpSession, p: TransferProgressDto): Sft
   };
 }
 
+function isTransfer(op: PendingOp | undefined): op is PendingOp & { kind: 'upload' | 'download' } {
+  return op?.kind === 'upload' || op?.kind === 'download';
+}
+
 /** What the transfer strip shows: the running transfer's last tick or, from its dispatch
  *  until the first tick (the core may spend a while walking a folder), that it is being
- *  prepared. */
+ *  prepared. A finished transfer stays until the next one is dispatched. */
 export function transferState(
   session: SftpSession
 ): (Transfer & { preparing: boolean }) | undefined {
-  if (session.transfer) return { ...session.transfer, preparing: false };
   const front = session.pending[0];
-  if (front?.kind !== 'upload' && front?.kind !== 'download') return undefined;
+  const shown = session.transfer;
+  if (shown && !(shown.finished && isTransfer(front))) return { ...shown, preparing: false };
+  if (!isTransfer(front)) return undefined;
   return { kind: front.kind, name: front.name ?? '', done: 0, total: 0, preparing: true };
 }
 
 /** Fold an `sftp-op-done` in: pop the front pending op (FIFO), record its refresh
- *  target, clear the transfer display if it was a transfer, and surface any error. */
+ *  target, and surface any error. A transfer that succeeded, with no transfer queued
+ *  behind it, is kept as `finished` — full — for the store to clear after
+ *  {@link FINISHED_LINGER_MS}; a failed or cancelled one is cleared at once. */
 export function applyOpDone(session: SftpSession, ok: boolean, error?: string): SftpSession {
   if (session.pending.length === 0) return session;
   const [front, ...rest] = session.pending;
-  const wasTransfer = front.kind === 'upload' || front.kind === 'download';
+  const wasTransfer = isTransfer(front);
   // A later op's success must NOT wipe an earlier op's failure in the same batch — that
   // silently masks e.g. a non-empty-folder delete beside a deleted sibling. Nor may the
-  // user's own cancel. The error persists until the next batch clears it (`clearError`,
-  // called on enqueue).
-  const keep = ok || (error === CANCELLED && session.error != null);
+  // user's own cancel. Transfer failures surface inside the transfer history popover
+  // rather than the outer SFTP pane footer.
+  const keep = ok || wasTransfer || (error === CANCELLED && session.error != null);
+  let transfer = wasTransfer ? undefined : session.transfer;
+  if (isTransfer(front) && ok && !isTransfer(rest[0])) {
+    // The last tick of this transfer; a finished one still shown is an earlier one's.
+    const ticked = session.transfer?.finished ? undefined : session.transfer;
+    const total = ticked?.total ?? 0;
+    transfer = {
+      kind: front.kind,
+      name: front.name ?? '',
+      done: Math.max(total, ticked?.done ?? 0),
+      total,
+      finished: true
+    };
+  }
   return {
     ...session,
     pending: rest,
     refresh: mergeRefresh(session.refresh, front.refresh),
     error: keep ? session.error : (error ?? 'Operation failed'),
-    transfer: wasTransfer ? undefined : session.transfer
+    transfer
   };
+}
+
+/** Drop `shown` from the strip once its linger is over — unless the strip has moved on
+ *  to another transfer since. */
+export function clearFinished(session: SftpSession, shown: Transfer): SftpSession {
+  return session.transfer === shown ? { ...session, transfer: undefined } : session;
 }
 
 function createSftp() {
@@ -301,9 +334,24 @@ function createSftp() {
     },
     progress(id: number, p: TransferProgressDto): void {
       mut(id, (s) => applyProgress(s, p));
+      transferHistory.onBackendProgress(id, p.done, p.total);
     },
     opDone(id: number, ok: boolean, error?: string): void {
-      mut(id, (s) => applyOpDone(s, ok, error));
+      // A box, not a `let`: TypeScript does not see the write inside the callback.
+      const linger: { shown?: Transfer; wasTransfer?: boolean } = {};
+      mut(id, (s) => {
+        linger.wasTransfer = isTransfer(s.pending[0]);
+        const next = applyOpDone(s, ok, error);
+        if (next.transfer?.finished && next.transfer !== s.transfer) linger.shown = next.transfer;
+        return next;
+      });
+      if (linger.wasTransfer) {
+        transferHistory.onBackendOpDone(id, ok, error, !ok && error === CANCELLED);
+      }
+      const { shown } = linger;
+      if (shown) {
+        setTimeout(() => mut(id, (s) => clearFinished(s, shown)), FINISHED_LINGER_MS);
+      }
     },
     beginPreview(id: number, side: PaneSide, path: string, size: number): void {
       mut(id, (s) => ({ ...s, preview: undefined, previewRequest: { side, path, size } }));
@@ -332,6 +380,7 @@ function createSftp() {
       mut(id, (s) => ({ ...s, remote: { ...s.remote, loading: false, error } }));
     },
     remove(id: number): void {
+      transferHistory.unbindBackend(id);
       update((m) => {
         if (!m.has(id)) return m;
         const next = new Map(m);

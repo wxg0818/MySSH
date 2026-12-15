@@ -30,6 +30,7 @@
   import { latencies, latencyStatus, formatLatency } from '$lib/stores/latency';
   import { hostStatusDot } from '$lib/stores/palette';
   import { hiddenHosts } from '$lib/stores/hiddenHosts';
+  import { openHostKeyDialog } from '$lib/stores/hostKeyChanges';
   import { hiddenAccess } from '$lib/stores/settings';
   import { shellCopy } from '$lib/components/shellCopy';
   import { activeEntity } from '$lib/stores/activeEntity';
@@ -923,6 +924,24 @@
                       {$streamerMode ? '主播模式下不显示详情' : card.failure}
                     </p>
                   {/if}
+                  {#if card.hostKey}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="{menuItem} text-status-warn hover:text-status-warn"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        actionOpen = null;
+                        openHostKeyDialog(card.hostKey!, {
+                          kind: 'monitor',
+                          hostName: card.host.name
+                        });
+                      }}
+                    >
+                      <Icon name="shield" size={16} />
+                      核验主机密钥
+                    </button>
+                  {/if}
                   <!-- 隐藏 only while the 隐藏主机 switch is on (2026-12-11). -->
                   {#if card.failure && $hiddenAccess}
                     <button
@@ -1004,6 +1023,26 @@
           <Icon name="plus" size={12} />
         </button>
       </div>
+      {#if card.hostKey}
+        <div class="flex items-center justify-between gap-2 rounded-lg border border-status-warn/40 bg-surface-inset px-3 py-2">
+          <span class="min-w-0 truncate text-xs text-status-warn">
+            主机密钥已变更
+          </span>
+          <button
+            type="button"
+            class="shrink-0 rounded-md bg-connect-surface px-2.5 py-1 text-xs font-medium text-connect transition hover:bg-connect-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+            onclick={(e) => {
+              e.stopPropagation();
+              openHostKeyDialog(card.hostKey!, {
+                kind: 'monitor',
+                hostName: card.host.name
+              });
+            }}
+          >
+            核验主机密钥
+          </button>
+        </div>
+      {/if}
       {#if metaOpen === card.host.name}
         <HostTagPopover host={card.host} groups={hostGroups} onClose={() => (metaOpen = null)} />
       {/if}
