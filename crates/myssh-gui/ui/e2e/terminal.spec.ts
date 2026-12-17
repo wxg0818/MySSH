@@ -365,6 +365,35 @@ test('history suggestions require an arrow before Enter completes a command', as
   await expect.poll(() => getWrites().slice(-1)[0]).toEqual([13]);
 });
 
+test('Tab reaches the shell unless a history suggestion was selected', async ({ page }) => {
+  await page.addInitScript(() => {
+    const scope = JSON.stringify(['web-1', 'deploy', 'web-1.example.com', 22]);
+    localStorage.setItem('myssh-terminal-history-v1', JSON.stringify({
+      [scope]: [{ command: 'cd /var/log', lastUsed: 2 }]
+    }));
+  });
+  await boot(page);
+  await page.getByRole('button', { name: '快速连接 web-1' }).click();
+  await expect(page.locator('.xterm-rows')).toContainText('myssh-ready');
+  await page.locator('.xterm-helper-textarea').focus();
+  const history = page.getByRole('listbox', { name: '历史命令提示' });
+  await page.keyboard.type('cd /v');
+  await expect(history).toBeVisible();
+  await page.keyboard.press('Tab');
+  await expect.poll(() => writes(page).flat().at(-1)).toBe(9);
+  await expect(history).toBeHidden();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.xterm-rows')).toContainText('RESULT-OK');
+  await page.keyboard.type('cd /var/');
+  await expect(history).toBeVisible();
+  await page.keyboard.press('ArrowDown');
+  await expect(history.getByRole('option', { name: 'cd /var/log' })).toHaveAttribute('aria-selected', 'true');
+  const before = writes(page).flat().length;
+  await page.keyboard.press('Tab');
+  await expect.poll(() => writes(page).flat().slice(before))
+    .toEqual([21, ...new TextEncoder().encode('cd /var/log')]);
+});
+
 test('the collapsed sidebar closes only the requested session and its paired SFTP', async ({ page }) => {
   await boot(page);
   await page.getByRole('button', { name: '快速连接 web-1' }).click();
@@ -1090,6 +1119,8 @@ test('docked SFTP side panel context menu and modals remain interactive', async 
 
   const fileRow = page.getByRole('region', { name: '远程文件列表' }).getByTitle('Dockerfile', { exact: true });
   await expect(fileRow).toBeVisible();
+  await fileRow.click();
+  await expect(page.getByRole('dialog', { name: '文件预览' })).toHaveCount(0);
 
   // Online preview via context menu + close button on the preview modal.
   await fileRow.click({ button: 'right' });

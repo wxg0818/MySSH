@@ -88,9 +88,52 @@
       contentFullscreen.set(false);
     }
   }
+  const NON_TEXT_INPUT_TYPES = new Set([
+    'button',
+    'checkbox',
+    'color',
+    'file',
+    'hidden',
+    'image',
+    'radio',
+    'range',
+    'reset',
+    'submit'
+  ]);
+
+  function allowNativeContextMenu(target: EventTarget | null): boolean {
+    const el =
+      target instanceof Element
+        ? target
+        : target instanceof Node
+          ? target.parentElement
+          : null;
+    if (!el) return false;
+
+    // 排除 xterm 终端内部的隐藏 <textarea class="xterm-helper-textarea">
+    if (el.closest('.xterm')) return false;
+
+    if (el instanceof HTMLTextAreaElement) return true;
+    if (el instanceof HTMLInputElement) {
+      return !NON_TEXT_INPUT_TYPES.has(el.type.toLowerCase());
+    }
+    if (el instanceof HTMLElement && el.isContentEditable) return true;
+
+    // 若用户在只读可选文本区（如文件预览）手动拖选了文字，保留右键复制能力
+    const selection = window.getSelection()?.toString().trim();
+    return Boolean(selection && el.closest('.select-text'));
+  }
+
+  function onContextMenu(e: MouseEvent): void {
+    // 已被自定义右键菜单（SessionBar / SftpPane）处理的事件不干涉
+    if (e.defaultPrevented) return;
+    if (!allowNativeContextMenu(e.target)) {
+      e.preventDefault();
+    }
+  }
 </script>
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window onkeydown={onKeydown} oncontextmenu={onContextMenu} />
 
 <div
   class="relative grid h-screen grid-rows-[1fr_auto] overflow-hidden bg-bg text-fg transition-[grid-template-columns] duration-200 ease-out {$contentFullscreen
