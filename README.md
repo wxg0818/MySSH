@@ -67,6 +67,8 @@ Full PTY sessions in tabs, split side by side or top to bottom. Each pane has a 
 
 <img src="assets/terminal.webp" alt="MySSH split terminal panes with highlighted log output" width="900">
 
+When history suggestions appear, press `Tab` for the remote shell's usual completion. To fill in a past command, select it with the up or down arrow first, then press `Tab`.
+
 If a server or jump host changes its host key, MySSH stops the connection and shows the saved and new fingerprints. Verify the new fingerprint through a trusted server console or administrator. If it matches, choose **Update key and reconnect** to recover the affected sessions. MySSH backs up `known_hosts` before replacing a key.
 
 ### Output highlighting
@@ -77,7 +79,7 @@ Logs that are plain text on the server get colour on your screen: log levels, ti
 ### Two panel SFTP
 Local on the left, remote on the right. Select files and folders to transfer them in batches, drag them from one side to the other, or drop files from your file manager onto the remote pane. The file list shows modification times, and a progress bar tracks transfers. Edit local or remote UTF-8 text files up to 1 MiB in place. When you delete remote files, MySSH lists the items for confirmation.
 
-Remote saving uses atomic replacement and requires an SFTP server that supports `posix-rename@openssh.com` and permits creating a temporary file in the target directory.
+Click a folder to open it. Right-click a file to preview or edit it. Remote saving uses atomic replacement and requires an SFTP server that supports `posix-rename@openssh.com` and permits creating a temporary file in the target directory.
 
 <img src="assets/demo.gif" alt="MySSH demo opening a terminal from the dashboard, then editing a remote file in the docked SFTP browser" width="900">
 

@@ -463,9 +463,12 @@ function highlightMarkdown(content: string): string {
  *  previous, un-highlighted behavior, so an unrecognized file is no worse off
  *  than before this feature existed. */
 export function highlightPreview(path: string, content: string): HighlightResult {
+  // Normalize CRLF/CR to LF for HTML rendering so a `</span>` closing tag cannot
+  // split `\r\n` into `\r</span>\n` and produce phantom blank lines in `<pre>`.
+  const normalized = content.replace(/\r\n?/g, '\n');
   const language = detectLanguage(path);
-  if (language === 'markdown') return { html: highlightMarkdown(content), language };
+  if (language === 'markdown') return { html: highlightMarkdown(normalized), language };
   const spec = SPECS[language];
-  if (!spec) return { html: esc(content), language: 'text' };
-  return { html: highlightGeneric(content, spec), language };
+  if (!spec) return { html: esc(normalized), language: 'text' };
+  return { html: highlightGeneric(normalized, spec), language };
 }

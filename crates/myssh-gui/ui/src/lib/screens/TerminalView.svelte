@@ -804,10 +804,15 @@
             return false;
           }
           if (e.key === 'Tab' && lineState.cursor === lineState.text.length) {
-            e.preventDefault();
-            e.stopPropagation();
-            acceptSuggestion();
-            return false;
+            if (historyNavigationActive && suggestionIndex >= 0) {
+              e.preventDefault();
+              e.stopPropagation();
+              acceptSuggestion();
+              return false;
+            }
+            // No history suggestion was explicitly selected: dismiss the popup and let
+            // Tab pass through to the remote shell for native file/directory completion.
+            resetSuggestions();
           }
           if (
             e.key === 'Enter' &&

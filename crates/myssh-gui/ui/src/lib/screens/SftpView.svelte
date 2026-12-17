@@ -1361,7 +1361,6 @@
         onNavigate={guarded((e) => navigate('local', e))}
         onPathSubmit={(path) => navigateToPath('local', path)}
         onToggleMark={(p) => toggleMark('local', p)}
-        onPreview={guarded((e) => preview('local', e))}
         onDragStart={(entry, e) => startPress('local', entry, e)}
         onContextMenu={(entry, e) => openContextMenu('local', entry, e)}
       >
@@ -1412,7 +1411,6 @@
         onPathSubmit={(path) => navigateToPath('remote', path)}
         onChooseUpload={guarded((directory: boolean) => void chooseUpload(directory))}
         onToggleMark={(p) => toggleMark('remote', p)}
-        onPreview={guarded((e) => preview('remote', e))}
         onDragStart={(entry, e) => startPress('remote', entry, e)}
         onContextMenu={(entry, e) => openContextMenu('remote', entry, e)}
         onBackgroundContextMenu={openDirectoryContextMenu}
