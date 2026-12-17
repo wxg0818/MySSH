@@ -26,7 +26,6 @@
     dropZone = false,
     onNavigate,
     onToggleMark,
-    onPreview,
     onPathSubmit,
     onChooseUpload,
     onDragStart,
@@ -50,7 +49,6 @@
     dropZone?: boolean;
     onNavigate: (entry: FileEntryDto) => void;
     onToggleMark: (path: string) => void;
-    onPreview: (entry: FileEntryDto) => void;
     onPathSubmit: (path: string) => void;
     onChooseUpload?: (directory: boolean) => void;
     onDragStart?: (entry: FileEntryDto, event: PointerEvent) => void;
@@ -255,7 +253,9 @@
               type="button"
               class="{rowBase} text-muted hover:bg-primary-soft hover:text-fg"
               title={entry.name}
-              onclick={() => (entry.isDir ? onNavigate(entry) : onPreview(entry))}
+              onclick={() => {
+                if (entry.isDir) onNavigate(entry);
+              }}
               onpointerdown={(e) => onDragStart?.(entry, e)}
               oncontextmenu={(e) => {
                 e.preventDefault();

@@ -43,7 +43,7 @@
 <svelte:window onkeydown={onKeydown} />
 
 <div
-  class="pointer-events-auto fixed inset-0 flex items-start justify-center px-4 pt-[12vh]"
+  class="pointer-events-auto fixed inset-0 flex items-center justify-center px-4 py-6"
   style="z-index: {layer};"
   role="dialog"
   aria-modal="true"

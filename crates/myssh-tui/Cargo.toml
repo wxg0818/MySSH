@@ -23,7 +23,7 @@ name = "omny"
 path = "src/bin/omny.rs"
 
 [dependencies]
-myssh-core = { path = "../myssh-core", version = "0.8.0" }
+myssh-core = { path = "../myssh-core", version = "0.9.0" }
 
 # TUI
 ratatui = "0.29"

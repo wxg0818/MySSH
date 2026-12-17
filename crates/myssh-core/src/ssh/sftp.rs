@@ -20,7 +20,7 @@ use russh_sftp::client::rawsession::Limits;
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, Packet, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, watch, Notify, OnceCell};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time;
 
 use crate::config::app_config::SftpConfig;
@@ -340,6 +340,9 @@ async fn sftp_task_loop(
     cancels: &Cancels,
     transfer_options: TransferOptions<'_>,
 ) {
+    // Reuse one dedicated parallel SFTP channel across transfers in this session,
+    // avoiding repeated channel opens against tight server `MaxSessions` limits.
+    let mut transfer_channel = TransferChannelCache::default();
     while let Some((sent, cmd)) = cmd_rx.recv().await {
         let cancel = Cancel { cancels, sent };
         match cmd {
@@ -358,6 +361,7 @@ async fn sftp_task_loop(
                     event_tx,
                     &cancel,
                     transfer_options,
+                    &mut transfer_channel,
                 )
                 .await
                 .map_err(|e| format!("{e:#}"));
@@ -377,6 +381,7 @@ async fn sftp_task_loop(
                     event_tx,
                     &cancel,
                     transfer_options,
+                    &mut transfer_channel,
                 )
                 .await
                 .map_err(|e| format!("{e:#}"));
@@ -686,6 +691,65 @@ impl TreePlan {
 struct TransferOptions<'a> {
     ssh: Option<&'a SshSession>,
     settings: SftpConfig,
+}
+
+/// Session-scoped reusable parallel SFTP channel. Invalidated on error or cancel so
+/// a stalled/desynchronized stream is never reused by subsequent transfers.
+#[derive(Default)]
+struct TransferChannelCache {
+    channel: Option<TransferChannel>,
+}
+
+impl TransferChannelCache {
+    async fn acquire(
+        &mut self,
+        options: TransferOptions<'_>,
+        cancel: &Cancel<'_>,
+        kind: &str,
+    ) -> anyhow::Result<Option<&TransferChannel>> {
+        if self.channel.is_none() {
+            let Some(ssh) = options.ssh else {
+                return Ok(None);
+            };
+            let opened = tokio::select! {
+                result = time::timeout(OPEN_TIMEOUT, TransferChannel::open(ssh, options.settings)) => result,
+                () = cancel.cancelled() => return Err(Cancelled.into()),
+            };
+            match opened {
+                Ok(Ok(ch)) => {
+                    tracing::info!(
+                        kind,
+                        read_bytes = ch.read_bytes,
+                        write_bytes = ch.write_bytes,
+                        download_concurrency = options.settings.download_requests(),
+                        upload_concurrency = options.settings.upload_requests(),
+                        "Opened reusable parallel SFTP transfer channel"
+                    );
+                    self.channel = Some(ch);
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        kind,
+                        timeout_secs = OPEN_TIMEOUT.as_secs(),
+                        "Parallel SFTP transfer channel timed out; falling back to shared serial channel"
+                    );
+                }
+                Ok(Err(err)) => {
+                    // Some SSH servers allow only one subsystem channel per connection.
+                    tracing::warn!(
+                        kind,
+                        %err,
+                        "Parallel SFTP transfer channel unavailable; falling back to shared serial channel"
+                    );
+                }
+            }
+        }
+        Ok(self.channel.as_ref())
+    }
+
+    fn invalidate(&mut self) {
+        self.channel = None;
+    }
 }
 
 /// A transfer-only channel on the existing SSH connection. The high-level client
@@ -1024,6 +1088,7 @@ where
 }
 
 /// Downloads a remote file or, recursively, a remote folder to `local`.
+#[allow(clippy::too_many_arguments)]
 async fn do_download(
     sftp: &SftpSession,
     remote: &str,
@@ -1032,6 +1097,7 @@ async fn do_download(
     event_tx: &mpsc::Sender<CoreEvent>,
     cancel: &Cancel<'_>,
     options: TransferOptions<'_>,
+    channel_cache: &mut TransferChannelCache,
 ) -> anyhow::Result<()> {
     check_paths(local, remote)?;
     check_download_name(remote, local)?;
@@ -1041,8 +1107,7 @@ async fn do_download(
     // below reports why. Without permissions the type is unknown too.
     let meta = sftp.metadata(remote).await.ok();
     let mode = meta.as_ref().and_then(remote_mode);
-    // One extra channel at most for the whole transfer, including a folder tree.
-    let channel = OnceCell::new();
+    let mut skip_parallel = false;
     match meta
         .as_ref()
         .map(|m| (m.permissions.is_some(), m.file_type()))
@@ -1059,7 +1124,16 @@ async fn do_download(
                 mode,
             };
             let mut progress = Progress::start(transfer_id, file.size, event_tx).await;
-            let result = download_file(sftp, &file, &mut progress, cancel, options, &channel).await;
+            let result = download_file(
+                sftp,
+                &file,
+                &mut progress,
+                cancel,
+                options,
+                channel_cache,
+                &mut skip_parallel,
+            )
+            .await;
             progress.flush().await;
             return result;
         }
@@ -1079,7 +1153,17 @@ async fn do_download(
         }
     }
     for file in &plan.files {
-        match download_file(sftp, file, &mut progress, cancel, options, &channel).await {
+        match download_file(
+            sftp,
+            file,
+            &mut progress,
+            cancel,
+            options,
+            channel_cache,
+            &mut skip_parallel,
+        )
+        .await
+        {
             Err(e) if e.is::<Cancelled>() => return Err(e),
             Err(e) => skipped.add(&file.src, format_args!("{e:#}")),
             Ok(()) => {}
@@ -1095,32 +1179,20 @@ async fn download_file(
     progress: &mut Progress<'_>,
     cancel: &Cancel<'_>,
     options: TransferOptions<'_>,
-    channel: &OnceCell<Option<TransferChannel>>,
+    channel_cache: &mut TransferChannelCache,
+    skip_parallel: &mut bool,
 ) -> anyhow::Result<()> {
     cancel.check()?;
-    if file.size > u64::from(COMPATIBLE_READ_BYTES) {
-        let ready = channel.get_or_init(|| async {
-            let ssh = options.ssh?;
-            match time::timeout(OPEN_TIMEOUT, TransferChannel::open(ssh, options.settings)).await {
-                Ok(Ok(channel)) => Some(channel),
-                Err(_) => {
-                    tracing::debug!("Transfer channel timed out; using the shared SFTP channel");
-                    None
-                }
-                Ok(Err(err)) => {
-                    // Some SSH servers allow only one subsystem channel per connection.
-                    tracing::debug!(%err, "Using the shared SFTP channel for download");
-                    None
-                }
+    if !*skip_parallel && file.size > u64::from(COMPATIBLE_READ_BYTES) {
+        if let Some(channel) = channel_cache.acquire(options, cancel, "download").await? {
+            let result =
+                download_in_parallel(channel, file, progress, cancel, options.settings).await;
+            if result.is_err() {
+                channel_cache.invalidate();
             }
-        });
-        let channel = tokio::select! {
-            result = ready => result,
-            () = cancel.cancelled() => return Err(Cancelled.into()),
-        };
-        if let Some(channel) = channel {
-            return download_in_parallel(channel, file, progress, cancel, options.settings).await;
+            return result;
         }
+        *skip_parallel = true;
     }
 
     let remote_file = sftp
@@ -1310,6 +1382,7 @@ async fn create_local_dir(path: &str, mode: Option<u32>) -> std::io::Result<()> 
 }
 
 /// Uploads a local file or, recursively, a local folder to `remote`.
+#[allow(clippy::too_many_arguments)]
 async fn do_upload(
     local: &str,
     sftp: &russh_sftp::client::SftpSession,
@@ -1318,6 +1391,7 @@ async fn do_upload(
     event_tx: &mpsc::Sender<CoreEvent>,
     cancel: &Cancel<'_>,
     options: TransferOptions<'_>,
+    channel_cache: &mut TransferChannelCache,
 ) -> anyhow::Result<()> {
     check_paths(local, remote)?;
     cancel.check()?;
@@ -1327,8 +1401,7 @@ async fn do_upload(
         .await
         .context("open local file for upload")?;
     let mode = local_mode(&meta);
-    // One extra channel at most for the whole transfer, including a folder tree.
-    let channel = OnceCell::new();
+    let mut skip_parallel = false;
     if meta.is_file() {
         let size = meta.len();
         let mut progress = Progress::start(transfer_id, size, event_tx).await;
@@ -1341,7 +1414,8 @@ async fn do_upload(
             &mut progress,
             cancel,
             options,
-            &channel,
+            channel_cache,
+            &mut skip_parallel,
         )
         .await;
         progress.flush().await;
@@ -1370,7 +1444,8 @@ async fn do_upload(
             &mut progress,
             cancel,
             options,
-            &channel,
+            channel_cache,
+            &mut skip_parallel,
         )
         .await
         {
@@ -1527,31 +1602,13 @@ async fn upload_file(
     progress: &mut Progress<'_>,
     cancel: &Cancel<'_>,
     options: TransferOptions<'_>,
-    channel: &OnceCell<Option<TransferChannel>>,
+    channel_cache: &mut TransferChannelCache,
+    skip_parallel: &mut bool,
 ) -> anyhow::Result<()> {
     cancel.check()?;
-    if size > u64::from(COMPATIBLE_WRITE_BYTES) {
-        let ready = channel.get_or_init(|| async {
-            let ssh = options.ssh?;
-            match time::timeout(OPEN_TIMEOUT, TransferChannel::open(ssh, options.settings)).await {
-                Ok(Ok(channel)) => Some(channel),
-                Err(_) => {
-                    tracing::debug!("Transfer channel timed out; using the shared SFTP channel");
-                    None
-                }
-                Ok(Err(err)) => {
-                    // Some SSH servers allow only one subsystem channel per connection.
-                    tracing::debug!(%err, "Using the shared SFTP channel for upload");
-                    None
-                }
-            }
-        });
-        let channel = tokio::select! {
-            result = ready => result,
-            () = cancel.cancelled() => return Err(Cancelled.into()),
-        };
-        if let Some(channel) = channel {
-            return upload_in_parallel(
+    if !*skip_parallel && size > u64::from(COMPATIBLE_WRITE_BYTES) {
+        if let Some(channel) = channel_cache.acquire(options, cancel, "upload").await? {
+            let result = upload_in_parallel(
                 channel,
                 local,
                 remote,
@@ -1561,7 +1618,12 @@ async fn upload_file(
                 options.settings,
             )
             .await;
+            if result.is_err() {
+                channel_cache.invalidate();
+            }
+            return result;
         }
+        *skip_parallel = true;
     }
 
     let mut local_file = tokio::fs::File::open(local)
@@ -2934,6 +2996,7 @@ mod tests {
             &tx,
             &no_cancel(&cancels),
             TransferOptions::default(),
+            &mut TransferChannelCache::default(),
         )
         .await
         .expect_err("the link is reported");
@@ -2972,6 +3035,7 @@ mod tests {
             &tx,
             &no_cancel(&cancels),
             TransferOptions::default(),
+            &mut TransferChannelCache::default(),
         )
         .await
         .expect("downloaded");
@@ -2999,6 +3063,7 @@ mod tests {
             &tx,
             &no_cancel(&cancels),
             TransferOptions::default(),
+            &mut TransferChannelCache::default(),
         )
         .await;
         set_mode(path("up/private"), 0o700);
@@ -3032,6 +3097,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let cancels = Cancels::default();
         let cancel = no_cancel(&cancels);
+        let mut channel_cache = TransferChannelCache::default();
         let upload = do_upload(
             src.to_str().expect("utf-8"),
             &sftp,
@@ -3040,6 +3106,7 @@ mod tests {
             &tx,
             &cancel,
             TransferOptions::default(),
+            &mut channel_cache,
         );
         let watch = async {
             while let Some(CoreEvent::FileTransferProgress(_, done, _)) = rx.recv().await {
@@ -3080,6 +3147,7 @@ mod tests {
             &tx,
             &cancel,
             TransferOptions::default(),
+            &mut TransferChannelCache::default(),
         )
         .await
         .expect("uploaded");
@@ -3116,6 +3184,7 @@ mod tests {
                 &tx,
                 &cancel,
                 TransferOptions::default(),
+                &mut TransferChannelCache::default(),
             )
             .await
             .expect("folder downloaded");
@@ -3127,6 +3196,7 @@ mod tests {
                 &tx,
                 &cancel,
                 TransferOptions::default(),
+                &mut TransferChannelCache::default(),
             )
             .await
             .expect("file downloaded");
@@ -3138,6 +3208,7 @@ mod tests {
                 &tx,
                 &cancel,
                 TransferOptions::default(),
+                &mut TransferChannelCache::default(),
             )
             .await
             .expect("file uploaded");
