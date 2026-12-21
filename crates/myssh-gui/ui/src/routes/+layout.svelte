@@ -11,8 +11,11 @@
     driveMetricsRefresh,
     maxSplits,
     showHiddenFiles,
+    syncTerminalCwd,
+    terminalScrollback,
     outputHighlight,
-    hiddenAccess
+    hiddenAccess,
+    syncSplitOnly
   } from '$lib/stores/settings';
   import { highlightRules, builtinHighlight } from '$lib/stores/highlightRules';
   import { trayBehavior, driveTray } from '$lib/stores/tray';
@@ -35,8 +38,11 @@
     void refreshInterval.hydrate();
     void maxSplits.hydrate();
     void showHiddenFiles.hydrate();
+    void syncTerminalCwd.hydrate();
+    void terminalScrollback.hydrate();
     void outputHighlight.hydrate();
     void hiddenAccess.hydrate();
+    void syncSplitOnly.hydrate();
     void highlightRules.hydrate();
     void builtinHighlight.hydrate();
     void trayBehavior.hydrate();

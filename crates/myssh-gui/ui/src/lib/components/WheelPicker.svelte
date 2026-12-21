@@ -244,7 +244,9 @@
         type="button"
         tabindex="-1"
         aria-pressed={selected}
-        class="relative flex shrink-0 items-center justify-center snap-center text-sm tabular-nums transition {selected
+        class="relative flex shrink-0 items-center justify-center whitespace-nowrap snap-center tabular-nums transition {item.label.length > 3
+          ? 'text-xs'
+          : 'text-sm'} {selected
           ? 'font-bold text-connect'
           : 'text-muted'}"
         style:width="{itemWidth}px"

@@ -5,7 +5,9 @@ import {
   MIN_PANEL_WIDTH,
   clampPanelWidth,
   dockedSftpWrapperBlocksPointerEvents,
-  panelWidthFromPointer
+  panelWidthFromPointer,
+  parseStoredPanelVisible,
+  parseStoredPanelWidth
 } from './sftpPanel';
 
 describe('SFTP panel width', () => {
@@ -27,6 +29,26 @@ describe('SFTP panel width', () => {
   it('falls back to the default for invalid widths', () => {
     expect(clampPanelWidth(Number.NaN)).toBe(DEFAULT_PANEL_WIDTH);
     expect(panelWidthFromPointer(10, 0, 0)).toBe(DEFAULT_PANEL_WIDTH);
+  });
+});
+
+describe('remembered SFTP panel state', () => {
+  it('restores a stored width and clamps out-of-range values', () => {
+    expect(parseStoredPanelWidth('28')).toBe(28);
+    expect(parseStoredPanelWidth('99')).toBe(MAX_PANEL_WIDTH);
+    expect(parseStoredPanelWidth('1')).toBe(MIN_PANEL_WIDTH);
+  });
+
+  it('falls back to the default for missing or garbage widths', () => {
+    expect(parseStoredPanelWidth(null)).toBe(DEFAULT_PANEL_WIDTH);
+    expect(parseStoredPanelWidth('')).toBe(DEFAULT_PANEL_WIDTH);
+    expect(parseStoredPanelWidth('abc')).toBe(DEFAULT_PANEL_WIDTH);
+  });
+
+  it('shows the panel unless it was explicitly hidden', () => {
+    expect(parseStoredPanelVisible(null)).toBe(true);
+    expect(parseStoredPanelVisible('true')).toBe(true);
+    expect(parseStoredPanelVisible('false')).toBe(false);
   });
 });
 

@@ -4,6 +4,8 @@
 import { commands } from '$lib/bindings';
 import type {
   ConfirmHostKeyInput,
+  EditableFileVersionDto,
+  EditableTextFileDto,
   FileEntryDto,
   HostDto,
   HostGroupDto,
@@ -16,7 +18,8 @@ import type {
   TerminalOpenDto,
   TraySupportDto,
   UpdateConfigDto,
-  UpdateInfoDto
+  UpdateInfoDto,
+  WriteFileResultDto
 } from '$lib/bindings';
 
 export class SftpOpenError extends Error {
@@ -201,21 +204,22 @@ export async function sftpList(sessionId: number, path: string): Promise<void> {
   if (res.status === 'error') throw new Error(res.error.message);
 }
 
-/** Upload a local file or folder to a remote path; progress arrives as `transfer-progress`. */
-export async function sftpUpload(sessionId: number, local: string, remote: string): Promise<void> {
+/** Upload a local file or folder to a remote path; returns the backend transfer id. */
+export async function sftpUpload(sessionId: number, local: string, remote: string): Promise<number> {
   const res = await commands.sftpUpload(sessionId, local, remote);
   if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
 }
 
-/** Download a remote file or folder to a local path; progress arrives as
- *  `transfer-progress`. */
+/** Download a remote file or folder to a local path; returns the backend transfer id. */
 export async function sftpDownload(
   sessionId: number,
   local: string,
   remote: string
-): Promise<void> {
+): Promise<number> {
   const res = await commands.sftpDownload(sessionId, local, remote);
   if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
 }
 
 /** Create a remote directory; completion arrives as `sftp-op-done`. */
@@ -242,8 +246,8 @@ export async function sftpPreview(sessionId: number, path: string): Promise<void
   if (res.status === 'error') throw new Error(res.error.message);
 }
 
-/** Read a full remote UTF-8 text file (up to 1 MiB) for inline editing. */
-export async function sftpReadFile(sessionId: number, path: string): Promise<string> {
+/** Read a full remote UTF-8 text file (up to 1 MiB) and its version fingerprint for inline editing. */
+export async function sftpReadFile(sessionId: number, path: string): Promise<EditableTextFileDto> {
   const res = await commands.sftpReadFile(sessionId, path);
   if (res.status === 'error') throw new Error(res.error.message);
   return res.data;
@@ -253,15 +257,35 @@ export async function sftpReadFile(sessionId: number, path: string): Promise<str
 export async function sftpWriteFile(
   sessionId: number,
   path: string,
-  content: string
-): Promise<void> {
-  const res = await commands.sftpWriteFile(sessionId, path, content);
+  content: string,
+  expectedVersion: EditableFileVersionDto | null = null
+): Promise<WriteFileResultDto> {
+  const res = await commands.sftpWriteFile(sessionId, path, content, expectedVersion);
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
+/** Cancel all transfers in the session. */
+export async function sftpCancel(sessionId: number): Promise<void> {
+  const res = await commands.sftpCancel(sessionId);
   if (res.status === 'error') throw new Error(res.error.message);
 }
 
-/** Cancel the session's running transfer; its `sftp-op-done` says it was cancelled. */
-export async function sftpCancel(sessionId: number): Promise<void> {
-  const res = await commands.sftpCancel(sessionId);
+/** Cancel a single transfer without affecting queued transfers in this session. */
+export async function sftpCancelTransfer(sessionId: number, transferId: number): Promise<void> {
+  const res = await commands.sftpCancelTransfer(sessionId, transferId);
+  if (res.status === 'error') throw new Error(res.error.message);
+}
+
+/** Pause a single transfer at its next chunk/file boundary. */
+export async function sftpPauseTransfer(sessionId: number, transferId: number): Promise<void> {
+  const res = await commands.sftpPauseTransfer(sessionId, transferId);
+  if (res.status === 'error') throw new Error(res.error.message);
+}
+
+/** Resume a previously paused transfer. */
+export async function sftpResumeTransfer(sessionId: number, transferId: number): Promise<void> {
+  const res = await commands.sftpResumeTransfer(sessionId, transferId);
   if (res.status === 'error') throw new Error(res.error.message);
 }
 
@@ -290,16 +314,27 @@ export async function previewLocalFile(path: string): Promise<string> {
   return res.data;
 }
 
-/** Read a full local UTF-8 text file (up to 1 MiB) for inline editing. */
-export async function readLocalFile(path: string): Promise<string> {
+/** Read a full local UTF-8 text file (up to 1 MiB) and its version fingerprint for inline editing. */
+export async function readLocalFile(path: string): Promise<EditableTextFileDto> {
   const res = await commands.readLocalFile(path);
   if (res.status === 'error') throw new Error(res.error.message);
   return res.data;
 }
 
 /** Overwrite a local UTF-8 text file from inline editing (up to 1 MiB). */
-export async function writeLocalFile(path: string, content: string): Promise<void> {
-  const res = await commands.writeLocalFile(path, content);
+export async function writeLocalFile(
+  path: string,
+  content: string,
+  expectedVersion: EditableFileVersionDto | null = null
+): Promise<WriteFileResultDto> {
+  const res = await commands.writeLocalFile(path, content, expectedVersion);
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
+/** Reveal a local file in Finder / Explorer (or open its parent folder if moved). */
+export async function revealLocalPath(path: string): Promise<void> {
+  const res = await commands.revealLocalPath(path);
   if (res.status === 'error') throw new Error(res.error.message);
 }
 

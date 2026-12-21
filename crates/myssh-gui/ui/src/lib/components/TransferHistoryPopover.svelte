@@ -6,11 +6,16 @@
     summarizeHistory,
     filterHistory,
     formatDuration,
+    formatTransferEta,
+    formatTransferSpeed,
+    formatTransferShortTime,
     formatTransferTime,
     isRecordActive,
     type TransferFilter,
     type TransferRecord
   } from '$lib/stores/transferHistory';
+  import { revealLocalPath } from '$lib/ipc/commands';
+  import { lastError } from '$lib/stores/notifications';
   import { dialogs } from '$lib/stores/dialogs';
   import { palette } from '$lib/stores/palette';
   import { maskText } from '$lib/stores/streamer';
@@ -38,6 +43,8 @@
   let filter = $state<TransferFilter>('all');
   let now = $state(typeof performance !== 'undefined' ? performance.now() : Date.now());
   let errorTooltip = $state<{ text: string; right: number; bottom: number } | null>(null);
+  let copiedId = $state<string | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
   let lastSessionId: number | undefined;
 
   const copy = $derived($shellCopy.transfers);
@@ -89,15 +96,63 @@
 
   function displayDuration(item: TransferRecord): string {
     if (isRecordActive(item.status)) {
-      return formatDuration(Math.max(item.durationMs, now - item.startedAt));
+      const live = (item.elapsedBeforePauseMs ?? 0) + Math.max(0, now - item.startedAt);
+      return formatDuration(Math.max(item.durationMs, live));
     }
     return formatDuration(item.durationMs);
   }
 
   function itemTooltip(item: TransferRecord): string {
-    return item.kind === 'upload'
-      ? `${item.localPath} → ${item.remotePath}`
-      : `${item.remotePath} → ${item.localPath}`;
+    const src = $maskText(item.kind === 'upload' ? item.localPath : item.remotePath);
+    const dst = $maskText(item.kind === 'upload' ? item.remotePath : item.localPath);
+    return `${src} → ${dst}`;
+  }
+
+  function parentDir(fullPath: string): string {
+    const trimmed = fullPath.replace(/[\\/]+$/, '');
+    const slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+    if (slash < 0) return fullPath;
+    if (slash === 0) return '/';
+    return trimmed.slice(0, slash + 1);
+  }
+
+  function targetDirLabel(item: TransferRecord): string {
+    const raw = item.kind === 'download' ? item.localPath : item.remotePath;
+    return $maskText(parentDir(raw));
+  }
+
+  function canRevealDownload(item: TransferRecord): boolean {
+    return item.kind === 'download' && item.status === 'success' && Boolean(item.localPath);
+  }
+
+  function openDownloadedLocation(item: TransferRecord): void {
+    if (!canRevealDownload(item)) return;
+    void revealLocalPath(item.localPath).catch((err) => {
+      lastError.set(err instanceof Error ? err.message : String(err));
+    });
+  }
+
+  function jumpToRemoteDir(item: TransferRecord): void {
+    if (!connected || item.kind !== 'upload' || !transferHistory.canNavigateRemote(sftpSessionId)) {
+      return;
+    }
+    const dir = parentDir(item.remotePath).replace(/\/+$/, '') || '/';
+    if (transferHistory.navigateRemote(sftpSessionId, dir)) {
+      onClose();
+    }
+  }
+
+  function copyTargetPath(item: TransferRecord): void {
+    const text = item.kind === 'download' ? item.localPath : item.remotePath;
+    if (!text) return;
+    void navigator.clipboard?.writeText(text).then(() => {
+      copiedId = item.id;
+      if (copiedTimer !== undefined) clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => {
+        copiedId = null;
+        copiedTimer = undefined;
+      }, 1200);
+    });
   }
 
   $effect(() => {
@@ -145,7 +200,7 @@
     bind:this={panelEl}
     role="region"
     aria-label={copy.title}
-    class="transfer-popover fixed bottom-10 right-3 z-[55] flex max-h-[365px] w-[680px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-xl border border-default bg-surface-raised shadow-soft"
+    class="transfer-popover fixed bottom-10 right-3 z-[55] flex max-h-[365px] w-[740px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-xl border border-default bg-surface-raised shadow-soft"
   >
     <!-- Popover Header -->
     <div class="flex shrink-0 items-center justify-between gap-2 border-b border-default bg-surface-raised px-4 py-2.5">
@@ -214,16 +269,27 @@
         <span>{copy.failed}</span>
         <span class="font-mono font-bold tabular-nums text-status-crit">{summary.failed}</span>
       </button>
+      <span class="select-none text-faint" aria-hidden="true">｜</span>
+      <button
+        type="button"
+        class="flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition {filter === 'cancelled'
+          ? 'bg-surface text-fg ring-1 ring-default'
+          : 'text-muted hover:bg-surface/80 hover:text-fg'}"
+        onclick={() => (filter = 'cancelled')}
+      >
+        <span>{copy.cancelled}</span>
+        <span class="font-mono font-bold tabular-nums text-muted">{summary.cancelled}</span>
+      </button>
     </div>
 
     <!-- Table Header -->
     <div
-      class="grid shrink-0 grid-cols-[minmax(0,1fr)_148px_72px_56px_104px] gap-3 border-b border-default bg-surface-raised px-4 py-1.5 text-[11px] font-semibold text-faint"
+      class="grid shrink-0 grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)_88px_72px_138px] gap-3 border-b border-default bg-surface-raised px-4 py-1.5 text-[11px] font-semibold text-faint"
     >
       <div class="text-left">{copy.colFile}</div>
+      <div class="text-left">{copy.colTarget}</div>
       <div class="text-left">{copy.colTime}</div>
-      <div class="text-left">{copy.colSize}</div>
-      <div class="text-left">{copy.colDuration}</div>
+      <div class="text-left">{copy.colSizeDuration}</div>
       <div class="text-right">{copy.colStatus}</div>
     </div>
 
@@ -238,8 +304,12 @@
         </div>
       {:else}
         {#each filtered as item (item.id)}
+          {@const revealable = canRevealDownload(item)}
+          {@const jumpableRemote =
+            connected && item.kind === 'upload' && transferHistory.canNavigateRemote(sftpSessionId)}
+          {@const dirLabel = targetDirLabel(item)}
           <div
-            class="transfer-row group grid grid-cols-[minmax(0,1fr)_148px_72px_56px_104px] items-center gap-3 px-4 py-2.5 text-xs transition hover:bg-surface-inset/50"
+            class="transfer-row group grid grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)_88px_72px_138px] items-center gap-3 px-4 py-2.5 text-xs transition hover:bg-surface-inset/50"
           >
             <div class="flex min-w-0 items-center gap-2">
               {#if item.kind === 'upload'}
@@ -257,34 +327,85 @@
                   ↓
                 </span>
               {/if}
-              <span class="truncate font-medium text-fg" title={itemTooltip(item)}>{item.name}</span>
+              {#if revealable}
+                <button
+                  type="button"
+                  class="min-w-0 truncate text-left font-medium text-fg transition hover:text-primary hover:underline"
+                  title="{copy.revealInFolder} · {itemTooltip(item)}"
+                  onclick={() => openDownloadedLocation(item)}
+                >
+                  {$maskText(item.name)}
+                </button>
+              {:else}
+                <span class="truncate font-medium text-fg" title={itemTooltip(item)}>
+                  {$maskText(item.name)}
+                </span>
+              {/if}
+            </div>
+
+            <div class="flex min-w-0 items-center gap-1 text-muted">
+              {#if revealable}
+                <button
+                  type="button"
+                  class="inline-flex min-w-0 items-center gap-1 truncate font-mono text-[11px] transition hover:text-primary"
+                  title="{copy.revealInFolder} · {itemTooltip(item)}"
+                  onclick={() => openDownloadedLocation(item)}
+                >
+                  <svg class="h-3 w-3 shrink-0 opacity-75" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <path d="M2 4.5A1.5 1.5 0 013.5 3H6l1.5 1.5h5A1.5 1.5 0 0114 6v5.5a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 012 11.5v-7z" />
+                  </svg>
+                  <span class="truncate">{dirLabel}</span>
+                </button>
+              {:else if jumpableRemote}
+                <button
+                  type="button"
+                  class="min-w-0 truncate text-left font-mono text-[11px] transition hover:text-primary"
+                  title="{copy.jumpToRemote} · {itemTooltip(item)}"
+                  onclick={() => jumpToRemoteDir(item)}
+                >
+                  {dirLabel}
+                </button>
+              {:else}
+                <span class="min-w-0 truncate font-mono text-[11px] opacity-70" title={itemTooltip(item)}>
+                  {dirLabel}
+                </span>
+              {/if}
+              <button
+                type="button"
+                title={copiedId === item.id ? copy.copied : copy.copyPath}
+                aria-label={copy.copyPath}
+                class="grid h-4 w-4 shrink-0 place-items-center rounded text-[11px] opacity-0 transition hover:text-primary focus-visible:opacity-100 group-hover:opacity-100 {copiedId === item.id ? '!opacity-100 text-status-ok' : ''}"
+                onclick={() => copyTargetPath(item)}
+              >
+                {copiedId === item.id ? '✓' : '⧉'}
+              </button>
+            </div>
+
+            <div
+              class="whitespace-nowrap text-left font-mono text-[11px] tabular-nums text-muted"
+              title={formatTransferTime(item.createdAt)}
+            >
+              {formatTransferShortTime(item.createdAt)}
             </div>
 
             <div class="whitespace-nowrap text-left font-mono text-[11px] tabular-nums text-muted">
-              {formatTransferTime(item.createdAt)}
-            </div>
-
-            <div class="whitespace-nowrap text-left font-mono text-[11.5px] tabular-nums text-muted">
-              {displaySize(item)}
-            </div>
-
-            <div class="whitespace-nowrap text-left font-mono text-[11.5px] tabular-nums text-muted">
-              {displayDuration(item)}
+              <div>{displaySize(item)}</div>
+              <div class="text-[10px] text-faint">{displayDuration(item)}</div>
             </div>
 
             <div class="text-right">
               {#if item.status === 'success'}
                 <span
-                  class="inline-flex items-center rounded-full bg-status-ok-soft px-2 py-0.5 text-[11px] font-medium text-status-ok"
+                  class="inline-flex items-center whitespace-nowrap rounded-full bg-status-ok-soft px-2 py-0.5 text-[11px] font-medium text-status-ok"
                 >
                   {copy.statusSuccess}
                 </span>
               {:else if item.status === 'failed' || item.status === 'cancelled'}
-                <div class="inline-flex items-center justify-end gap-1.5">
+                <div class="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
                   {#if connected && transferHistory.canRetry(sftpSessionId)}
                     <button
                       type="button"
-                      class="text-[11px] font-medium text-primary opacity-0 transition hover:underline focus-visible:opacity-100 group-hover:opacity-100"
+                      class="whitespace-nowrap text-[11px] font-medium text-primary opacity-0 transition hover:underline focus-visible:opacity-100 group-hover:opacity-100"
                       onclick={() => retryItem(item)}
                     >
                       {copy.retry}
@@ -292,56 +413,131 @@
                   {/if}
                   <span
                     role="status"
-                    class="inline-flex items-center rounded-full bg-status-crit-soft px-2 py-0.5 text-[11px] font-medium text-status-crit {item.error
-                      ? 'cursor-help'
-                      : ''}"
+                    class="inline-flex items-center whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium {item.status === 'cancelled'
+                      ? 'bg-surface-inset text-muted'
+                      : 'bg-status-crit-soft text-status-crit'} {item.error ? 'cursor-help' : ''}"
                     onmouseenter={(e) => showErrorTooltip(e.currentTarget, item.error)}
                     onmouseleave={hideErrorTooltip}
                   >
                     {item.status === 'cancelled' ? copy.statusCancelled : copy.statusFailed}
                   </span>
                 </div>
-              {:else if item.status === 'preparing'}
-                <div class="flex flex-col items-end gap-0.5">
-                  <div class="inline-flex items-center gap-1.5">
+              {:else if item.status === 'paused'}
+                {@const pct = progressPercent(item)}
+                <div class="flex flex-col items-end gap-1">
+                  <div class="inline-flex items-center justify-end gap-1 whitespace-nowrap">
+                    <span class="whitespace-nowrap font-mono text-[11px] font-medium tabular-nums text-status-warn">
+                      {copy.statusPaused} {pct}%
+                    </span>
+                    {#if item.transferId != null && transferHistory.canResume(sftpSessionId)}
+                      <button
+                        type="button"
+                        title={copy.resume}
+                        aria-label={copy.resume}
+                        class="grid h-5 w-5 shrink-0 place-items-center rounded text-primary transition hover:bg-primary-soft"
+                        onclick={() => transferHistory.resume(item)}
+                      >
+                        <svg class="h-3 w-3" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                          <path d="M5 3.5l8 4.5-8 4.5V3.5z" />
+                        </svg>
+                      </button>
+                    {/if}
                     {#if transferHistory.canCancel(sftpSessionId)}
                       <button
                         type="button"
-                        class="text-[10.5px] font-medium text-muted opacity-0 transition hover:text-status-crit focus-visible:opacity-100 group-hover:opacity-100"
-                        onclick={() => transferHistory.cancel(sftpSessionId)}
+                        title={copy.cancel}
+                        aria-label={copy.cancel}
+                        class="grid h-5 w-5 shrink-0 place-items-center rounded text-muted transition hover:bg-status-crit-soft hover:text-status-crit"
+                        onclick={() => transferHistory.cancel(item)}
                       >
-                        {copy.cancel}
+                        <Icon name="close" size={12} />
                       </button>
                     {/if}
-                    <span class="font-mono text-[10.5px] font-medium text-primary">{copy.preparing}</span>
                   </div>
-                  <div class="h-1.5 w-20 overflow-hidden rounded-full bg-primary-soft" role="progressbar" aria-label={item.name}>
+                  <div class="h-1.5 w-28 overflow-hidden rounded-full bg-surface-inset" role="progressbar" aria-label={item.name} aria-valuenow={pct}>
+                    <div class="h-full rounded-full bg-status-warn/80" style="width: {pct}%"></div>
+                  </div>
+                </div>
+              {:else if item.status === 'preparing'}
+                <div class="flex flex-col items-end gap-1">
+                  <div class="inline-flex items-center justify-end gap-1 whitespace-nowrap">
+                    <span class="whitespace-nowrap font-mono text-[11px] font-medium text-primary">{copy.preparing}</span>
+                    {#if item.transferId != null && transferHistory.canPause(sftpSessionId)}
+                      <button
+                        type="button"
+                        title={copy.pause}
+                        aria-label={copy.pause}
+                        class="grid h-5 w-5 shrink-0 place-items-center rounded text-muted transition hover:bg-surface-inset hover:text-fg"
+                        onclick={() => transferHistory.pause(item)}
+                      >
+                        <svg class="h-3 w-3" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                          <rect x="4" y="3" width="2.8" height="10" rx="0.8" />
+                          <rect x="9.2" y="3" width="2.8" height="10" rx="0.8" />
+                        </svg>
+                      </button>
+                    {/if}
+                    {#if transferHistory.canCancel(sftpSessionId)}
+                      <button
+                        type="button"
+                        title={copy.cancel}
+                        aria-label={copy.cancel}
+                        class="grid h-5 w-5 shrink-0 place-items-center rounded text-muted transition hover:bg-status-crit-soft hover:text-status-crit"
+                        onclick={() => transferHistory.cancel(item)}
+                      >
+                        <Icon name="close" size={12} />
+                      </button>
+                    {/if}
+                  </div>
+                  <div class="h-1.5 w-28 overflow-hidden rounded-full bg-primary-soft" role="progressbar" aria-label={item.name}>
                     <div class="h-full w-1/3 rounded-full bg-primary motion-safe:animate-pulse"></div>
                   </div>
                 </div>
               {:else}
                 {@const pct = progressPercent(item)}
-                <div class="flex flex-col items-end gap-0.5">
-                  <div class="inline-flex items-center gap-1.5">
+                {@const speed = formatTransferSpeed(item.done, item.durationMs)}
+                {@const eta = formatTransferEta(item.done, item.total, item.durationMs)}
+                <div class="flex flex-col items-end gap-1">
+                  <div class="inline-flex items-center justify-end gap-1 whitespace-nowrap">
+                    <span class="whitespace-nowrap font-mono text-[11px] font-medium tabular-nums text-primary">
+                      {copy.transferring(pct)}
+                    </span>
+                    {#if item.transferId != null && transferHistory.canPause(sftpSessionId)}
+                      <button
+                        type="button"
+                        title={copy.pause}
+                        aria-label={copy.pause}
+                        class="grid h-5 w-5 shrink-0 place-items-center rounded text-muted transition hover:bg-surface-inset hover:text-fg"
+                        onclick={() => transferHistory.pause(item)}
+                      >
+                        <svg class="h-3 w-3" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                          <rect x="4" y="3" width="2.8" height="10" rx="0.8" />
+                          <rect x="9.2" y="3" width="2.8" height="10" rx="0.8" />
+                        </svg>
+                      </button>
+                    {/if}
                     {#if transferHistory.canCancel(sftpSessionId)}
                       <button
                         type="button"
-                        class="text-[10.5px] font-medium text-muted opacity-0 transition hover:text-status-crit focus-visible:opacity-100 group-hover:opacity-100"
-                        onclick={() => transferHistory.cancel(sftpSessionId)}
+                        title={copy.cancel}
+                        aria-label={copy.cancel}
+                        class="grid h-5 w-5 shrink-0 place-items-center rounded text-muted transition hover:bg-status-crit-soft hover:text-status-crit"
+                        onclick={() => transferHistory.cancel(item)}
                       >
-                        {copy.cancel}
+                        <Icon name="close" size={12} />
                       </button>
                     {/if}
-                    <span class="font-mono text-[10.5px] font-medium tabular-nums text-primary">
-                      {copy.transferring(pct)}
-                    </span>
                   </div>
-                  <div class="h-1.5 w-20 overflow-hidden rounded-full bg-primary-soft" role="progressbar" aria-label={item.name} aria-valuenow={pct}>
+                  <div class="h-1.5 w-28 overflow-hidden rounded-full bg-primary-soft" role="progressbar" aria-label={item.name} aria-valuenow={pct}>
                     <div
                       class="h-full rounded-full bg-primary transition-[width] duration-100 ease-linear"
                       style="width: {pct}%"
                     ></div>
                   </div>
+                  {#if speed || eta}
+                    <span class="whitespace-nowrap font-mono text-[10px] tabular-nums text-faint">
+                      {#if speed}{speed}{/if}{#if speed && eta} · {/if}{#if eta}{eta}{/if}
+                    </span>
+                  {/if}
                 </div>
               {/if}
             </div>

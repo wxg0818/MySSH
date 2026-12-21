@@ -148,6 +148,15 @@ export function isStreamerChord(e: KeyboardEvent): boolean {
 
 export const streamerChordLabel = isMac ? '⌘⇧S' : 'Ctrl+Shift+S';
 
+/** Multi-terminal sync input toggle chord: ⌘⇧Y on macOS, Ctrl+Shift+Y elsewhere
+ *  (avoids Ctrl+Shift+I DevTools conflict). */
+export function isSyncChord(e: KeyboardEvent): boolean {
+  if (e.repeat || e.altKey || e.isComposing || !e.shiftKey || !(e.metaKey || e.ctrlKey)) return false;
+  return e.key === 'y' || e.key === 'Y' || (e.code === 'KeyY' && !/^[a-z]$/i.test(e.key));
+}
+
+export const syncChordLabel = isMac ? '⌘⇧Y' : 'Ctrl+Shift+Y';
+
 /** Moves focus to the previous (-1) or next (1) pane of a split (2026-12-11): ⌘[ / ⌘]
  *  on macOS, where ⌘ never reaches the shell; Ctrl+Alt+← / → elsewhere — not Ctrl+[,
  *  which a terminal reads as Esc. 0 for any other key. Held keys repeat on purpose. */

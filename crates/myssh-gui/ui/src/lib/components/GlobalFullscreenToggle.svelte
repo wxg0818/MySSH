@@ -49,15 +49,21 @@
   import { contentFullscreen, workspaceSize } from '$lib/stores/ui';
   import { palette } from '$lib/stores/palette';
   import { canSplit, splitSession, splitTargetsFor, spawnSession } from '$lib/stores/navigation';
-  import { paneLayouts } from '$lib/stores/paneLayout';
-  import { maxSplits } from '$lib/stores/settings';
+  import { findGroupContainingSession, listLeaves, paneLayouts } from '$lib/stores/paneLayout';
+  import { maxSplits, syncSplitOnly } from '$lib/stores/settings';
   import { hosts } from '$lib/stores/hosts';
   import { sessions } from '$lib/stores/sessions';
   import { statuses } from '$lib/stores/statuses';
   import { streamerMode } from '$lib/stores/streamer';
   import SplitTargetPicker from './SplitTargetPicker.svelte';
   import QuickCommandMenu from './QuickCommandMenu.svelte';
+  import TerminalSyncPopover from './TerminalSyncPopover.svelte';
+  import { terminalSync } from '$lib/stores/terminalSync';
+  import { syncChordLabel } from '$lib/stores/ui';
   import { snippetCopy } from '$lib/screens/snippetCopy';
+  import { shellCopy } from './shellCopy';
+  import { isMac } from '$lib/platform';
+  import { openTerminalSearch, searchChordLabel } from '$lib/screens/terminalSearch';
   import { loadSnippets, loadTemplates } from '$lib/stores/snippetActions';
 
   let {
@@ -74,24 +80,56 @@
   // when the focused pane is a terminal; both lists load each time it opens, so it
   // never depends on the Snippets screen having been visited.
   let quickOpen = $state(false);
+  let syncOpen = $state(false);
   const focusedTerminal = $derived(
     splitSessionId == null
       ? undefined
       : $sessions.find((s) => s.id === splitSessionId && s.kind === 'terminal')
   );
+  const syncActive = $derived($terminalSync.phase !== 'idle');
+  const inSplitTerminal = $derived.by(() => {
+    if (splitSessionId == null) return false;
+    const found = findGroupContainingSession($paneLayouts, splitSessionId);
+    const layout = found ? $paneLayouts.get(found.groupId) : undefined;
+    if (!layout) return false;
+    let terminalCount = 0;
+    for (const leaf of listLeaves(layout.root)) {
+      if ($sessions.some((s) => s.id === leaf.sessionId && s.kind === 'terminal')) {
+        terminalCount += 1;
+        if (terminalCount >= 2) return true;
+      }
+    }
+    return false;
+  });
+  const syncDisabled = $derived($syncSplitOnly && !inSplitTerminal && !syncActive);
+
+  $effect(() => {
+    if (syncDisabled && syncOpen) {
+      syncOpen = false;
+    }
+  });
 
   function toggleSplitPopover(direction: 'row' | 'column'): void {
     quickOpen = false;
+    syncOpen = false;
     splitPopover = splitPopover === direction ? null : direction;
   }
 
   function toggleQuickMenu(): void {
     splitPopover = null;
+    syncOpen = false;
     quickOpen = !quickOpen;
     if (quickOpen) {
       void loadSnippets();
       void loadTemplates();
     }
+  }
+
+  function toggleSyncPopover(): void {
+    if (syncDisabled) return;
+    splitPopover = null;
+    quickOpen = false;
+    syncOpen = !syncOpen;
   }
 
   // Same live-subscription trick PaneToolbar.svelte uses: `splitTargetsFor`/
@@ -150,6 +188,20 @@
     <Icon name="plus" size={14} />
   </button>
   {#if focusedTerminal}
+    <button
+      type="button"
+      class={btn}
+      title="{$shellCopy.searchPlaceholder} ({searchChordLabel(isMac)})"
+      aria-label={$shellCopy.searchPlaceholder}
+      onclick={() => {
+        splitPopover = null;
+        quickOpen = false;
+        syncOpen = false;
+        openTerminalSearch(focusedTerminal.id);
+      }}
+    >
+      <Icon name="search" size={14} />
+    </button>
     <div class="relative">
       <button
         type="button"
@@ -164,6 +216,60 @@
       </button>
       {#if quickOpen}
         <QuickCommandMenu session={focusedTerminal} onClose={() => (quickOpen = false)} />
+      {/if}
+    </div>
+  {/if}
+  {#if focusedTerminal || syncActive}
+    <div class="relative flex items-center gap-1">
+      <button
+        type="button"
+        class={syncActive
+          ? 'inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium shadow-soft backdrop-blur transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus ' +
+            ($terminalSync.phase === 'paused'
+              ? 'border-status-warn/50 bg-status-warn/15 text-status-warn'
+              : 'border-status-warn bg-status-warn/15 text-status-warn')
+          : `${btn} ${syncOpen ? 'bg-connect-surface text-connect' : ''}`}
+        title={syncDisabled
+          ? $shellCopy.terminalSync.splitOnlyDisabled
+          : `${$shellCopy.terminalSync.title} (${syncChordLabel})`}
+        aria-label={syncDisabled
+          ? $shellCopy.terminalSync.splitOnlyDisabled
+          : $shellCopy.terminalSync.title}
+        disabled={syncDisabled}
+        aria-haspopup="dialog"
+        aria-expanded={syncOpen}
+        onclick={toggleSyncPopover}
+      >
+        <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6.5 9.5l3-3" />
+          <path d="M5 11a2.5 2.5 0 010-3.5l1.5-1.5a2.5 2.5 0 013.5 0" />
+          <path d="M11 5a2.5 2.5 0 010 3.5L9.5 10a2.5 2.5 0 01-3.5 0" />
+        </svg>
+        {#if syncActive}
+          <span class="whitespace-nowrap font-mono tabular-nums">
+            {$terminalSync.memberIds.size}
+          </span>
+        {/if}
+      </button>
+      {#if syncActive}
+        <button
+          type="button"
+          class="{btn} hover:border-status-crit/40 hover:bg-status-crit/10 hover:text-status-crit"
+          title={$shellCopy.terminalSync.stop}
+          aria-label={$shellCopy.terminalSync.stop}
+          onclick={() => {
+            syncOpen = false;
+            terminalSync.stop();
+          }}
+        >
+          <Icon name="close" size={13} />
+        </button>
+      {/if}
+      {#if syncOpen}
+        <TerminalSyncPopover
+          focusedSessionId={splitSessionId}
+          onClose={() => (syncOpen = false)}
+        />
       {/if}
     </div>
   {/if}
@@ -252,5 +358,6 @@
   onclick={() => {
     splitPopover = null;
     quickOpen = false;
+    syncOpen = false;
   }}
 />

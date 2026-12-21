@@ -190,17 +190,18 @@ jobs:
           }
           # Driven by the formats this leg asked `tauri build` for, so a bundler that
           # stops emitting one fails the dry run instead of only the tag.
+          tag="v${version}"
           for format in ${BUNDLES//,/ }; do
             case "$format" in
-              dmg)      collect dmg      .dmg      "${{ matrix.asset }}.dmg"
-                        verify_dmg "${{ matrix.asset }}.dmg" ;;
-              appimage) collect appimage .AppImage "${{ matrix.asset }}.AppImage" ;;
-              deb)      collect deb      .deb      "${{ matrix.asset }}.deb" ;;
-              rpm)      collect rpm      .rpm      "${{ matrix.asset }}.rpm" ;;
+              dmg)      collect dmg      .dmg      "${{ matrix.asset }}-${tag}.dmg"
+                        verify_dmg "${{ matrix.asset }}-${tag}.dmg" ;;
+              appimage) collect appimage .AppImage "${{ matrix.asset }}-${tag}.AppImage" ;;
+              deb)      collect deb      .deb      "${{ matrix.asset }}-${tag}.deb" ;;
+              rpm)      collect rpm      .rpm      "${{ matrix.asset }}-${tag}.rpm" ;;
               *) echo "unknown bundle format: $format"; exit 1 ;;
             esac
           done
-          ls -lh "${{ matrix.asset }}".*
+          ls -lh "${{ matrix.asset }}"-*.*
 
       # linuxdeploy bundles the build host's display-stack libraries into the
       # AppImage and AppRun puts them ahead of the system's, so a current Mesa fails
@@ -220,9 +221,12 @@ jobs:
 
       - name: Unbundle the display stack from the AppImage
         if: contains(matrix.bundles, 'appimage')
+        shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1   # the runners have no FUSE
-        run: scripts/appimage-unbundle-display-stack.sh "${{ matrix.asset }}.AppImage"
+        run: |
+          version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          scripts/appimage-unbundle-display-stack.sh "${{ matrix.asset }}-v${version}.AppImage"
 
       - name: Collect bundles (Windows)
         if: runner.os == 'Windows'
@@ -241,7 +245,7 @@ jobs:
           $subsystem = [BitConverter]::ToUInt16($exe, [BitConverter]::ToInt32($exe, 0x3C) + 92)
           if ($subsystem -ne 2) { throw "MySSH.exe links as subsystem $subsystem, expected 2 (Windows GUI)" }
 
-          Copy-Item $setup[0].FullName "${{ matrix.asset }}-setup.exe"
+          Copy-Item $setup[0].FullName "${{ matrix.asset }}-setup-v$version.exe"
           Get-ChildItem "${{ matrix.asset }}*"
 
       - name: Upload GUI artifact
@@ -299,15 +303,15 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@72f2c25fcb47643c292f7107632f7a47c1df5cd8 # v2.3.2
         with:
-          name: mySSH ${{ github.ref_name }}
+          name: MySSH ${{ github.ref_name }}
           body: ${{ steps.changelog.outputs.body }}
           draft: true
           prerelease: false
           fail_on_unmatched_files: true
           files: |
-            artifacts/MySSH-aarch64-apple-darwin.dmg
-            artifacts/MySSH-x86_64-apple-darwin.dmg
-            artifacts/MySSH-x86_64.AppImage
-            artifacts/MySSH-x86_64.deb
-            artifacts/MySSH-x86_64.rpm
-            artifacts/MySSH-x86_64-setup.exe
+            artifacts/MySSH-aarch64-apple-darwin-${{ github.ref_name }}.dmg
+            artifacts/MySSH-x86_64-apple-darwin-${{ github.ref_name }}.dmg
+            artifacts/MySSH-x86_64-${{ github.ref_name }}.AppImage
+            artifacts/MySSH-x86_64-${{ github.ref_name }}.deb
+            artifacts/MySSH-x86_64-${{ github.ref_name }}.rpm
+            artifacts/MySSH-x86_64-setup-${{ github.ref_name }}.exe

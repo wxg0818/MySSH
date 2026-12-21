@@ -13,8 +13,10 @@
   import { language } from '$lib/stores/language';
   import { lastError } from '$lib/stores/notifications';
   import { renderSnippetTemplate } from '$lib/ipc/commands';
-  import { alternateScreens, pasteIntoTerminal } from '$lib/stores/terminalInput';
-  import { sessionLabel, type Session } from '$lib/stores/sessions';
+  import { alternateScreens, pasteIntoTerminal, prepareFill } from '$lib/stores/terminalInput';
+  import { sessions, sessionLabel, type Session } from '$lib/stores/sessions';
+  import { terminalSync } from '$lib/stores/terminalSync';
+  import { shellCopy } from './shellCopy';
   import { snippetCopy } from '$lib/screens/snippetCopy';
   import {
     buildQuickItems,
@@ -93,6 +95,13 @@
       lastError.set(message(e));
       return;
     }
+    if (syncFillActive) {
+      const outcome = terminalSync.dispatchPaste(session.id, prepareFill(text));
+      if (outcome === 'broadcast' || outcome === 'intercepted') {
+        onClose();
+        return;
+      }
+    }
     const result = pasteIntoTerminal(session.id, text);
     if (result === 'ok') onClose();
     else notice = result === 'multiline' ? copy.qcMultiline : copy.qcNotConnected;
@@ -141,6 +150,19 @@
     }
   }
 
+  const syncFillActive = $derived(
+    $terminalSync.phase === 'active' && $terminalSync.memberIds.has(session.id)
+  );
+  const syncMemberLabels = $derived.by(() => {
+    if (!syncFillActive) return '';
+    return [...$terminalSync.memberIds]
+      .map((id) => {
+        const s = $sessions.find((entry) => entry.id === id);
+        return s ? sessionLabel(s) : `#${id}`;
+      })
+      .join('、');
+  });
+
   const iconBtn =
     'grid h-6 w-6 shrink-0 place-items-center rounded-md text-faint transition hover:bg-surface-inset hover:text-fg ' +
     'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
@@ -153,10 +175,22 @@
   aria-label={copy.quickCommands}
 >
   <div class="border-b border-default p-2">
-    <p class="mb-1.5 flex items-center gap-1.5 px-0.5 text-[11px] text-muted">
-      <span class="h-1.5 w-1.5 shrink-0 rounded-full {blocked ? 'bg-status-off' : 'bg-status-ok'}"></span>
-      <span class="truncate">{copy.qcFillTarget(sessionLabel(session))}</span>
-    </p>
+    {#if syncFillActive}
+      <p
+        class="mb-1.5 flex items-center gap-1.5 rounded-md bg-status-warn/10 px-2 py-1 text-[11px] text-status-warn"
+        title={syncMemberLabels}
+      >
+        <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-status-warn"></span>
+        <span class="truncate">
+          {$shellCopy.terminalSync.statusActive($terminalSync.memberIds.size)} · {syncMemberLabels}
+        </span>
+      </p>
+    {:else}
+      <p class="mb-1.5 flex items-center gap-1.5 px-0.5 text-[11px] text-muted">
+        <span class="h-1.5 w-1.5 shrink-0 rounded-full {blocked ? 'bg-status-off' : 'bg-status-ok'}"></span>
+        <span class="truncate">{copy.qcFillTarget(sessionLabel(session))}</span>
+      </p>
+    {/if}
     <!-- svelte-ignore a11y_autofocus -->
     <input
       type="search"

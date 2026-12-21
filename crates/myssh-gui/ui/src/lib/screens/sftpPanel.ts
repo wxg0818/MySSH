@@ -1,6 +1,14 @@
+import { readLocalPreference } from '$lib/stores/localPreferences';
+
 export const DEFAULT_PANEL_WIDTH = 22;
 export const MIN_PANEL_WIDTH = 18;
 export const MAX_PANEL_WIDTH = 35;
+/** Below this window width (px), terminal + SFTP switch to a segmented single-view toggle. */
+export const NARROW_WORKSPACE_BREAKPOINT = 768;
+
+export function isNarrowWorkspace(width: number): boolean {
+  return Number.isFinite(width) && width > 0 && width < NARROW_WORKSPACE_BREAKPOINT;
+}
 
 export function clampPanelWidth(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_PANEL_WIDTH;
@@ -11,6 +19,52 @@ export function clampPanelWidth(value: number): number {
 export function panelWidthFromPointer(clientX: number, left: number, width: number): number {
   if (!Number.isFinite(width) || width <= 0) return DEFAULT_PANEL_WIDTH;
   return clampPanelWidth(((left + width - clientX) / width) * 100);
+}
+
+const WIDTH_KEY = 'myssh-sftp-panel-width';
+const VISIBLE_KEY = 'myssh-sftp-panel-visible';
+
+/** Parse a stored width; anything missing or invalid falls back to the default. */
+export function parseStoredPanelWidth(raw: string | null): number {
+  if (raw == null || raw.trim() === '') return DEFAULT_PANEL_WIDTH;
+  return clampPanelWidth(Number(raw));
+}
+
+/** Parse the stored "panel is shown" flag; the panel is shown unless explicitly hidden. */
+export function parseStoredPanelVisible(raw: string | null): boolean {
+  return raw !== 'false';
+}
+
+export function loadPanelWidth(): number {
+  try {
+    return parseStoredPanelWidth(readLocalPreference(WIDTH_KEY));
+  } catch {
+    return DEFAULT_PANEL_WIDTH;
+  }
+}
+
+export function savePanelWidth(value: number): void {
+  try {
+    localStorage.setItem(WIDTH_KEY, String(clampPanelWidth(value)));
+  } catch {
+    // localStorage unavailable (hardened webview): the width just isn't remembered.
+  }
+}
+
+export function loadPanelVisible(): boolean {
+  try {
+    return parseStoredPanelVisible(readLocalPreference(VISIBLE_KEY));
+  } catch {
+    return true;
+  }
+}
+
+export function savePanelVisible(value: boolean): void {
+  try {
+    localStorage.setItem(VISIBLE_KEY, String(value));
+  } catch {
+    // See savePanelWidth.
+  }
 }
 
 /** Whether +page.svelte's per-session absolute wrapper should itself refuse

@@ -63,6 +63,11 @@ export interface Session {
    *  first-output grace period have both elapsed; undefined for non-terminal
    *  sessions, where it has no meaning. */
   terminalExposed?: boolean;
+  /** Latest tracked working directory of this terminal session (absolute POSIX path). */
+  terminalCwd?: string;
+  /** Monotonic version incremented whenever `terminalCwd` changes so a paired SFTP
+   *  panel only syncs on genuine terminal directory changes (and catches up on expand). */
+  terminalCwdVersion?: number;
   /** A command to type into the terminal, with Enter, once it is first exposed —
    *  how a "run in a terminal" template (a log follow) starts. Cleared once sent, so
    *  a reconnect never runs it again. */
@@ -253,6 +258,16 @@ function createSessions() {
           };
         })
       );
+    },
+    setTerminalCwd(id: number, cwd: string): void {
+      update((list) => {
+        const target = list.find((s) => s.id === id && s.kind === 'terminal');
+        if (!target || target.terminalCwd === cwd) return list;
+        const nextVersion = (target.terminalCwdVersion ?? 0) + 1;
+        return list.map((s) =>
+          s.id === id ? { ...s, terminalCwd: cwd, terminalCwdVersion: nextVersion } : s
+        );
+      });
     },
     close(id: number): void {
       update((list) =>

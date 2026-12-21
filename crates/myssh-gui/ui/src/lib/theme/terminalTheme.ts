@@ -6,6 +6,7 @@
 // for red/green/yellow and cool blue/violet accents to stay on the monochrome brand
 // tone. Both maps are tuned for AA-legible reading on their surface.
 import type { ITheme } from '@xterm/xterm';
+import type { SearchDecorationColors } from '$lib/screens/terminalSearch';
 import type { Theme } from '$lib/stores/theme';
 
 const dark: ITheme = {
@@ -61,4 +62,23 @@ const THEMES: Record<Theme, ITheme> = { dark, light };
 /** The xterm theme object for the app theme; applied to every open terminal on toggle. */
 export function xtermTheme(theme: Theme): ITheme {
   return THEMES[theme];
+}
+
+const searchDark: SearchDecorationColors = {
+  matchBackground: '#5b4a1e',
+  matchBorder: '#8a7230',
+  activeMatchBackground: '#b86a1c',
+  activeMatchBorder: '#ffb454'
+};
+
+const searchLight: SearchDecorationColors = {
+  matchBackground: '#fde9a8',
+  matchBorder: '#e0b84a',
+  activeMatchBackground: '#ffb454',
+  activeMatchBorder: '#c46a00'
+};
+
+/** Match highlight colours for terminal search, per app theme. */
+export function searchDecorations(theme: Theme): SearchDecorationColors {
+  return theme === 'dark' ? searchDark : searchLight;
 }

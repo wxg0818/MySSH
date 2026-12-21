@@ -397,3 +397,198 @@ function createHiddenAccess() {
 }
 
 export const hiddenAccess = createHiddenAccess();
+
+// Terminal -> SFTP directory sync: when enabled, terminal `cd` changes mirror to the
+// paired SFTP side panel while it is expanded (and catch up on re-expand). Default OFF.
+const SYNC_CWD_LOCAL_KEY = 'myssh-sync-terminal-cwd';
+const SYNC_CWD_STORE_KEY = 'syncTerminalCwd';
+
+function mirroredSyncTerminalCwd(): boolean {
+  try {
+    return readLocalPreference(SYNC_CWD_LOCAL_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function createSyncTerminalCwd() {
+  const initial = mirroredSyncTerminalCwd();
+  const { subscribe, set: setStore } = writable<boolean>(initial);
+  let current = initial;
+  let interacted = false;
+
+  function apply(on: boolean, user: boolean): void {
+    current = on;
+    setStore(on);
+    try {
+      localStorage.setItem(SYNC_CWD_LOCAL_KEY, String(on));
+    } catch {
+      // localStorage unavailable (hardened webview): the store copy is canonical.
+    }
+    if (user) {
+      interacted = true;
+      void (async () => {
+        try {
+          const { load } = await import('@tauri-apps/plugin-store');
+          const store = await load(STORE_FILE);
+          await store.set(SYNC_CWD_STORE_KEY, on);
+          await store.save();
+        } catch {
+          // Not under Tauri (tests, vite preview): the localStorage mirror suffices.
+        }
+      })();
+    }
+  }
+
+  return {
+    subscribe,
+    set: (on: boolean) => apply(on, true),
+    toggle: () => apply(!current, true),
+    /** Reconcile with the canonical tauri-plugin-store value once Tauri is reachable. */
+    async hydrate(): Promise<void> {
+      try {
+        const { load } = await import('@tauri-apps/plugin-store');
+        const store = await load(STORE_FILE);
+        const saved = await store.get<boolean>(SYNC_CWD_STORE_KEY);
+        if (!interacted && typeof saved === 'boolean') apply(saved, false);
+      } catch {
+        // Store unreachable: keep the mirrored value.
+      }
+    }
+  };
+}
+
+export const syncTerminalCwd = createSyncTerminalCwd();
+
+// Terminal scrollback buffer size (lines). Persisted via tauri-plugin-store with a
+// localStorage mirror; TerminalView subscribes so changing it updates open terminals
+// immediately without reconnecting.
+const SCROLLBACK_LOCAL_KEY = 'myssh-terminal-scrollback';
+const SCROLLBACK_STORE_KEY = 'terminalScrollback';
+export const SCROLLBACK_MIN = 500;
+export const SCROLLBACK_MAX = 100_000;
+export const SCROLLBACK_DEFAULT = 5000;
+export const SCROLLBACK_OPTIONS = [1000, 3000, 5000, 10000, 20000, 50000] as const;
+
+export function clampScrollback(value: unknown): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n)) return SCROLLBACK_DEFAULT;
+  return Math.max(SCROLLBACK_MIN, Math.min(SCROLLBACK_MAX, Math.round(n)));
+}
+
+function createTerminalScrollback() {
+  let initial = SCROLLBACK_DEFAULT;
+  try {
+    const raw = readLocalPreference(SCROLLBACK_LOCAL_KEY);
+    if (raw != null) initial = clampScrollback(raw);
+  } catch {
+    // localStorage unavailable: use default until hydrate resolves.
+  }
+
+  const { subscribe, set: setStore } = writable<number>(initial);
+  let interacted = false;
+
+  function apply(lines: number, user: boolean): void {
+    const value = clampScrollback(lines);
+    setStore(value);
+    try {
+      localStorage.setItem(SCROLLBACK_LOCAL_KEY, String(value));
+    } catch {
+      // localStorage unavailable (hardened webview): the store copy is canonical.
+    }
+    if (user) {
+      interacted = true;
+      void (async () => {
+        try {
+          const { load } = await import('@tauri-apps/plugin-store');
+          const store = await load(STORE_FILE);
+          await store.set(SCROLLBACK_STORE_KEY, value);
+          await store.save();
+        } catch {
+          // Not under Tauri (tests, vite preview): the localStorage mirror suffices.
+        }
+      })();
+    }
+  }
+
+  return {
+    subscribe,
+    set: (lines: number) => apply(lines, true),
+    /** Reconcile with the canonical tauri-plugin-store value once Tauri is reachable. */
+    async hydrate(): Promise<void> {
+      try {
+        const { load } = await import('@tauri-apps/plugin-store');
+        const store = await load(STORE_FILE);
+        const saved = await store.get<number>(SCROLLBACK_STORE_KEY);
+        if (!interacted && typeof saved === 'number') apply(saved, false);
+      } catch {
+        // Store unreachable: keep the mirrored value.
+      }
+    }
+  };
+}
+
+export const terminalScrollback = createTerminalScrollback();
+
+// Restrict synchronized input to split panes only. Default ON so users cannot
+// accidentally broadcast keystrokes to hidden background tabs unless they
+// explicitly confirm disabling this safeguard in Settings.
+const SYNC_SPLIT_ONLY_LOCAL_KEY = 'myssh-sync-split-only';
+const SYNC_SPLIT_ONLY_STORE_KEY = 'syncSplitOnly';
+
+function mirroredSyncSplitOnly(): boolean {
+  try {
+    return readLocalPreference(SYNC_SPLIT_ONLY_LOCAL_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+function createSyncSplitOnly() {
+  const initial = mirroredSyncSplitOnly();
+  const { subscribe, set: setStore } = writable<boolean>(initial);
+  let current = initial;
+  let interacted = false;
+
+  function apply(on: boolean, user: boolean): void {
+    current = on;
+    setStore(on);
+    try {
+      localStorage.setItem(SYNC_SPLIT_ONLY_LOCAL_KEY, String(on));
+    } catch {
+      // localStorage unavailable (hardened webview): the store copy is canonical.
+    }
+    if (user) {
+      interacted = true;
+      void (async () => {
+        try {
+          const { load } = await import('@tauri-apps/plugin-store');
+          const store = await load(STORE_FILE);
+          await store.set(SYNC_SPLIT_ONLY_STORE_KEY, on);
+          await store.save();
+        } catch {
+          // Not under Tauri (tests, vite preview): the localStorage mirror suffices.
+        }
+      })();
+    }
+  }
+
+  return {
+    subscribe,
+    set: (on: boolean) => apply(on, true),
+    toggle: () => apply(!current, true),
+    /** Reconcile with the canonical tauri-plugin-store value once Tauri is reachable. */
+    async hydrate(): Promise<void> {
+      try {
+        const { load } = await import('@tauri-apps/plugin-store');
+        const store = await load(STORE_FILE);
+        const saved = await store.get<boolean>(SYNC_SPLIT_ONLY_STORE_KEY);
+        if (!interacted && typeof saved === 'boolean') apply(saved, false);
+      } catch {
+        // Store unreachable: keep the mirrored value.
+      }
+    }
+  };
+}
+
+export const syncSplitOnly = createSyncSplitOnly();

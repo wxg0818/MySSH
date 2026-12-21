@@ -15,10 +15,13 @@
   import HostResources from './HostResources.svelte';
   import SftpPane from './SftpPane.svelte';
   import FileEditorModal from './FileEditorModal.svelte';
+  import FileSearchBar from '$lib/components/FileSearchBar.svelte';
+  import { isLikelyTextFile } from './sftpPaneHelpers';
+  import { applySearchMarksToHtml, findExactMatches } from './fileSearch';
   import SftpDeleteConfirm from './SftpDeleteConfirm.svelte';
   import { DEFAULT_PANEL_WIDTH } from './sftpPanel';
   import { isEditableFile } from './fileTypeIcon';
-  import type { FileEntryDto } from '$lib/bindings';
+  import type { EditableFileVersionDto, FileEntryDto } from '$lib/bindings';
   import { sessions, type Session } from '$lib/stores/sessions';
   import { observeHostKeyChange, openHostKeyDialog } from '$lib/stores/hostKeyChanges';
   import {
@@ -29,11 +32,14 @@
     repeatedName,
     rootOf,
     baseName,
+    formatBytes,
+    formatDate,
     isPlainName,
     CANCELLED,
     type PaneSide
   } from '$lib/stores/sftp';
   import { transferHistory, type TransferRecord } from '$lib/stores/transferHistory';
+  import { syncTerminalCwd } from '$lib/stores/settings';
   import { lastError } from '$lib/stores/notifications';
   import { maskText } from '$lib/stores/streamer';
   import { dropPoint, isMac, isWindows } from '$lib/platform';
@@ -54,6 +60,9 @@
     sftpReadFile,
     sftpWriteFile,
     sftpCancel,
+    sftpCancelTransfer,
+    sftpPauseTransfer,
+    sftpResumeTransfer,
     listLocalDir,
     listLocalRoots,
     previewLocalFile,
@@ -227,7 +236,14 @@
   let openError = $state<string | undefined>(undefined);
   let openGen = 0;
   let lastRetryVersion = $state(0);
+  let lastSyncedCwdVersion = 0;
   let destroyed = false;
+
+  const pairedTerminal = $derived(
+    compact && session.pairedTo != null
+      ? $sessions.find((s) => s.id === session.pairedTo && s.kind === 'terminal')
+      : undefined
+  );
   let mirrored: string | undefined;
   let choosingUpload = false;
   let choosingDownload = false;
@@ -254,13 +270,16 @@
     | 'mkdir'
     | 'rename'
     | 'delete';
+  let binaryInfo = $state<{ side: PaneSide; entry: FileEntryDto } | null>(null);
   let editor = $state<{
     side: PaneSide;
     path: string;
     content: string;
+    version: EditableFileVersionDto | null;
     loading: boolean;
     loaded: boolean;
     saving: boolean;
+    conflict: boolean;
     error: string | null;
   } | null>(null);
   let editorGeneration = 0;
@@ -285,6 +304,68 @@
   // element, `:global(.tok-*)` selectors) — since `{@html}`
   // content bypasses Svelte's scoped-style hashing).
   const rendered = $derived(view?.preview ? highlightPreview(view.preview.path, view.preview.content) : null);
+  let previewSearchOpen = $state(false);
+  let previewSearchQuery = $state('');
+  let previewMatchIndex = $state(0);
+  let previewSearchInput: HTMLInputElement | undefined;
+  let previewBodyEl = $state<HTMLDivElement>();
+
+  const previewMatches = $derived(
+    previewSearchOpen && previewSearchQuery && view?.preview
+      ? findExactMatches(view.preview.content, previewSearchQuery)
+      : []
+  );
+  const clampedPreviewMatchIndex = $derived(
+    previewMatches.length === 0 ? 0 : Math.min(previewMatchIndex, previewMatches.length - 1)
+  );
+  const previewMarkedHtml = $derived(
+    rendered
+      ? previewSearchOpen && previewSearchQuery && previewMatches.length > 0
+        ? applySearchMarksToHtml(rendered.html, previewMatches, clampedPreviewMatchIndex)
+        : rendered.html
+      : ''
+  );
+  const previewLoadedBytes = $derived(
+    view?.preview ? new TextEncoder().encode(view.preview.content).length : 0
+  );
+  const previewTruncated = $derived(
+    Boolean(view?.preview && view.preview.size > 0 && previewLoadedBytes < view.preview.size)
+  );
+
+  function scrollPreviewToMatch(idx: number): void {
+    const el = previewBodyEl?.querySelector(`[data-match-idx="${idx}"]`);
+    if (el instanceof HTMLElement) {
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }
+
+  $effect(() => {
+    void previewSearchQuery;
+    previewMatchIndex = 0;
+    if (previewSearchOpen && previewMatches.length > 0) {
+      void tick().then(() => scrollPreviewToMatch(0));
+    }
+  });
+
+  function openPreviewSearch(): void {
+    previewSearchOpen = true;
+    void tick().then(() => {
+      previewSearchInput?.focus();
+      previewSearchInput?.select();
+    });
+  }
+
+  function closePreviewSearch(): void {
+    previewSearchOpen = false;
+    previewSearchQuery = '';
+    previewMatchIndex = 0;
+  }
+
+  function stepPreviewMatch(dir: -1 | 1): void {
+    if (previewMatches.length === 0) return;
+    previewMatchIndex = (clampedPreviewMatchIndex + dir + previewMatches.length) % previewMatches.length;
+    void tick().then(() => scrollPreviewToMatch(previewMatchIndex));
+  }
 
   // Drive letters on Windows, where `..` stops at the drive the pane is on. A single
   // root elsewhere, and then there is nothing to switch.
@@ -403,13 +484,23 @@
     sftp.setStatus(id, 'connected');
     void loadRoots();
     void refreshLocal(home);
-    refreshRemote('/');
+    if ($syncTerminalCwd && compact && active && pairedTerminal?.terminalCwd) {
+      lastSyncedCwdVersion = pairedTerminal.terminalCwdVersion ?? 0;
+      refreshRemote(pairedTerminal.terminalCwd);
+    } else {
+      refreshRemote('/');
+    }
   }
 
   onMount(() => {
     lastRetryVersion = session.sftpRetryVersion ?? 0;
     transferHistory.registerRetryHandler(session.id, retryTransferRecord);
-    transferHistory.registerCancelHandler(session.id, cancelTransfers);
+    transferHistory.registerCancelHandler(session.id, cancelTransferRecord);
+    transferHistory.registerPauseHandler(session.id, pauseTransferRecord);
+    transferHistory.registerResumeHandler(session.id, resumeTransferRecord);
+    transferHistory.registerNavigateRemoteHandler(session.id, (dir) => {
+      navigateToPath('remote', dir);
+    });
     void openSftp();
   });
 
@@ -418,6 +509,23 @@
     if (ver > lastRetryVersion) {
       lastRetryVersion = ver;
       void openSftp();
+    }
+  });
+
+  // Sync paired terminal CWD -> SFTP remote directory ONLY when the setting is enabled
+  // and this side panel is expanded (`active === true`). When collapsed/hidden, terminal
+  // `cd` events are not mirrored; once re-expanded, any newer `terminalCwdVersion`
+  // catches up immediately.
+  $effect(() => {
+    if (!$syncTerminalCwd || !compact || !active || backendId == null || view?.status !== 'connected') {
+      return;
+    }
+    const cwd = pairedTerminal?.terminalCwd;
+    const version = pairedTerminal?.terminalCwdVersion ?? 0;
+    if (!cwd || version <= lastSyncedCwdVersion) return;
+    lastSyncedCwdVersion = version;
+    if (view.remote.path !== cwd) {
+      refreshRemote(cwd);
     }
   });
 
@@ -497,6 +605,18 @@
     }
   }
 
+  function handleDoubleClick(side: PaneSide, entry: FileEntryDto): void {
+    if (entry.isDir) {
+      navigate(side, entry);
+      return;
+    }
+    if (isLikelyTextFile(entry.name)) {
+      void openEditor(side, entry.path);
+    } else {
+      binaryInfo = { side, entry };
+    }
+  }
+
   async function openEditor(side: PaneSide, path: string): Promise<void> {
     const id = backendId;
     if (id == null) return;
@@ -506,20 +626,24 @@
       side,
       path,
       content: '',
+      version: null,
       loading: true,
       loaded: false,
       saving: false,
+      conflict: false,
       error: null
     };
     try {
-      const content =
+      const file =
         side === 'local' ? await readLocalFile(path) : await sftpReadFile(id, path);
       if (destroyed || generation !== editorGeneration || !editor) return;
       editor = {
         ...editor,
-        content,
+        content: file.content,
+        version: file.version,
         loading: false,
         loaded: true,
+        conflict: false,
         error: null
       };
     } catch (err) {
@@ -528,24 +652,34 @@
         ...editor,
         loading: false,
         loaded: false,
+        conflict: false,
         error: errMsg(err)
       };
     }
   }
 
-  async function saveEditor(nextContent: string): Promise<void> {
+  async function saveEditor(nextContent: string, force = false): Promise<void> {
     const id = backendId;
     const current = editor;
     if (id == null || !current || current.loading || !current.loaded || current.saving) return;
     const generation = editorGeneration;
-    editor = { ...current, saving: true, error: null };
+    editor = { ...current, saving: true, conflict: false, error: null };
     try {
-      if (current.side === 'local') {
-        await writeLocalFile(current.path, nextContent);
-      } else {
-        await sftpWriteFile(id, current.path, nextContent);
+      const expectedVersion = force ? null : current.version;
+      const outcome =
+        current.side === 'local'
+          ? await writeLocalFile(current.path, nextContent, expectedVersion)
+          : await sftpWriteFile(id, current.path, nextContent, expectedVersion);
+      if (destroyed || generation !== editorGeneration || !editor) return;
+      if (outcome.conflict) {
+        editor = {
+          ...editor,
+          saving: false,
+          conflict: true,
+          error: null
+        };
+        return;
       }
-      if (destroyed || generation !== editorGeneration) return;
       editor = null;
       if (view) {
         if (current.side === 'local') void refreshLocal(view.local.path);
@@ -556,6 +690,7 @@
       editor = {
         ...editor,
         saving: false,
+        conflict: false,
         error: errMsg(err)
       };
     }
@@ -585,13 +720,38 @@
     outbox = [...outbox, ...actions.map((run) => ({ transfer, run }))];
   }
 
-  // Stops the running transfer and drops the queued ones; the core cancels what was
-  // sent before this, so a transfer started afterwards runs.
+  // Stops the running transfer and drops the queued ones (used by the banner's
+  // session-wide stop button); a transfer started afterwards still runs.
   function cancelTransfers(): void {
     const id = backendId;
     if (id == null) return;
     outbox = outbox.filter((op) => !op.transfer);
     void sftpCancel(id).catch((err) => lastError.set(errMsg(err)));
+  }
+
+  // Cancels only the targeted transfer without dropping other queued transfers in `outbox`.
+  function cancelTransferRecord(record: TransferRecord): void {
+    const id = backendId;
+    if (id == null) return;
+    if (record.transferId != null) {
+      void sftpCancelTransfer(id, record.transferId).catch((err) => lastError.set(errMsg(err)));
+    } else {
+      void sftpCancel(id).catch((err) => lastError.set(errMsg(err)));
+    }
+  }
+
+  function pauseTransferRecord(record: TransferRecord): void {
+    const id = backendId;
+    if (id == null || record.transferId == null) return;
+    transferHistory.markPaused(session.id, record.id);
+    void sftpPauseTransfer(id, record.transferId).catch((err) => lastError.set(errMsg(err)));
+  }
+
+  function resumeTransferRecord(record: TransferRecord): void {
+    const id = backendId;
+    if (id == null || record.transferId == null) return;
+    transferHistory.markResumed(session.id, record.id);
+    void sftpResumeTransfer(id, record.transferId).catch((err) => lastError.set(errMsg(err)));
   }
 
   // A transfer held back until the user agrees to replace what is there.
@@ -644,13 +804,15 @@
         files.map((file) => () => {
           const remotePath = joinRemote(dir, file.name);
           sftp.pushOp(id, { kind: 'upload', name: file.name, refresh: 'remote' });
-          transferHistory.startRecord(session.id, {
+          const recordId = transferHistory.startRecord(session.id, {
             kind: 'upload',
             name: file.name,
             localPath: file.path,
             remotePath
           });
-          void sftpUpload(id, file.path, remotePath).catch(onDispatchError(id));
+          void sftpUpload(id, file.path, remotePath)
+            .then((tid) => transferHistory.attachTransferId(session.id, recordId, tid))
+            .catch(onDispatchError(id));
         }),
         true
       )
@@ -677,13 +839,15 @@
           plain.map((file) => () => {
             const localPath = joinLocal(dir, file.name);
             sftp.pushOp(id, { kind: 'download', name: file.name, refresh: 'local' });
-            transferHistory.startRecord(session.id, {
+            const recordId = transferHistory.startRecord(session.id, {
               kind: 'download',
               name: file.name,
               localPath,
               remotePath: file.path
             });
-            void sftpDownload(id, localPath, file.path).catch(onDispatchError(id));
+            void sftpDownload(id, localPath, file.path)
+              .then((tid) => transferHistory.attachTransferId(session.id, recordId, tid))
+              .catch(onDispatchError(id));
           }),
           true
         ),
@@ -699,14 +863,16 @@
         [
           () => {
             sftp.pushOp(id, { kind: 'upload', name: record.name, refresh: 'remote' });
-            transferHistory.startRecord(session.id, {
+            const recordId = transferHistory.startRecord(session.id, {
               kind: 'upload',
               name: record.name,
               localPath: record.localPath,
               remotePath: record.remotePath,
               reuseId: record.id
             });
-            void sftpUpload(id, record.localPath, record.remotePath).catch(onDispatchError(id));
+            void sftpUpload(id, record.localPath, record.remotePath)
+              .then((tid) => transferHistory.attachTransferId(session.id, recordId, tid))
+              .catch(onDispatchError(id));
           }
         ],
         true
@@ -716,14 +882,16 @@
         [
           () => {
             sftp.pushOp(id, { kind: 'download', name: record.name, refresh: 'local' });
-            transferHistory.startRecord(session.id, {
+            const recordId = transferHistory.startRecord(session.id, {
               kind: 'download',
               name: record.name,
               localPath: record.localPath,
               remotePath: record.remotePath,
               reuseId: record.id
             });
-            void sftpDownload(id, record.localPath, record.remotePath).catch(onDispatchError(id));
+            void sftpDownload(id, record.localPath, record.remotePath)
+              .then((tid) => transferHistory.attachTransferId(session.id, recordId, tid))
+              .catch(onDispatchError(id));
           }
         ],
         true
@@ -1116,6 +1284,7 @@
   }
 
   function closePreview(): void {
+    closePreviewSearch();
     if (backendId != null) sftp.clearPreview(backendId);
   }
 
@@ -1359,6 +1528,7 @@
         dropActive={drag?.target?.side === 'local'}
         dropDir={drag?.target?.side === 'local' ? drag.target.row : undefined}
         onNavigate={guarded((e) => navigate('local', e))}
+        onDoubleClick={guarded((e) => handleDoubleClick('local', e))}
         onPathSubmit={(path) => navigateToPath('local', path)}
         onToggleMark={(p) => toggleMark('local', p)}
         onDragStart={(entry, e) => startPress('local', entry, e)}
@@ -1408,6 +1578,7 @@
         dropDir={drag?.target?.side === 'remote' ? drag.target.row : osDrop?.row}
         dropZone
         onNavigate={guarded((e) => navigate('remote', e))}
+        onDoubleClick={guarded((e) => handleDoubleClick('remote', e))}
         onPathSubmit={(path) => navigateToPath('remote', path)}
         onChooseUpload={guarded((directory: boolean) => void chooseUpload(directory))}
         onToggleMark={(p) => toggleMark('remote', p)}
@@ -1513,43 +1684,126 @@
 {#if active && view?.preview}
   {@const { path: previewPath, side, size } = view.preview}
   <Modal label={copy.filePreview} size="wide" onClose={closePreview}>
-    <header class="border-b border-default px-5 py-3.5">
-      <div class="flex min-w-0 items-center justify-between gap-3">
-        <h2 class="min-w-0 truncate font-mono text-xs text-muted" title={previewPath}>
-          {previewPath}
-        </h2>
-        {#if rendered && rendered.language !== 'text'}
-          <span class="shrink-0 rounded-full bg-surface-inset px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-faint">
-            {LANGUAGE_LABELS[rendered.language] ?? rendered.language}
-          </span>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="flex min-h-0 flex-1 flex-col"
+      onkeydown={(e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+          e.preventDefault();
+          e.stopPropagation();
+          openPreviewSearch();
+        }
+      }}
+    >
+      <header class="border-b border-default px-5 py-3.5">
+        <div class="flex min-w-0 items-center justify-between gap-3">
+          <h2 class="min-w-0 truncate font-mono text-xs text-muted" title={previewPath}>
+            {previewPath}
+          </h2>
+          <div class="flex shrink-0 items-center gap-2">
+            {#if view.preview.content.length > 0}
+              <button
+                type="button"
+                class="grid h-6 w-6 place-items-center rounded text-muted transition hover:bg-surface-inset hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {previewSearchOpen ? 'bg-primary-soft text-primary' : ''}"
+                title="在文件中查找 (⌘F / Ctrl+F)"
+                aria-label="在文件中查找"
+                aria-pressed={previewSearchOpen}
+                onclick={() => (previewSearchOpen ? closePreviewSearch() : openPreviewSearch())}
+              >
+                <Icon name="search" size={13} />
+              </button>
+            {/if}
+            {#if rendered && rendered.language !== 'text'}
+              <span class="shrink-0 rounded-full bg-surface-inset px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-faint">
+                {LANGUAGE_LABELS[rendered.language] ?? rendered.language}
+              </span>
+            {/if}
+          </div>
+        </div>
+      </header>
+      {#if previewSearchOpen}
+        <FileSearchBar
+          bind:query={previewSearchQuery}
+          matchIndex={clampedPreviewMatchIndex}
+          matchCount={previewMatches.length}
+          onStep={stepPreviewMatch}
+          onClose={closePreviewSearch}
+          onReady={(el) => (previewSearchInput = el)}
+        />
+      {/if}
+      <div bind:this={previewBodyEl} class="min-h-0 flex-1 overflow-auto px-5 py-4">
+        {#if view.preview.content.length === 0}
+          <p class="text-sm text-faint">{copy.emptyFile}</p>
+        {:else}
+          <pre class="select-text whitespace-pre-wrap break-words font-mono text-xs text-fg">{@html previewMarkedHtml}</pre>
+          {#if previewTruncated}
+            <p class="mt-4 rounded-lg border border-default bg-surface-inset px-3 py-2 text-xs text-muted">
+              已展示前 {formatBytes(previewLoadedBytes)}（文件共 {formatBytes(size)}），完整内容请下载或在线编辑查看。
+            </p>
+          {/if}
         {/if}
       </div>
-    </header>
-    <div class="min-h-0 flex-1 overflow-auto px-5 py-4">
-      {#if view.preview.content.length === 0}
-        <p class="text-sm text-faint">{copy.emptyFile}</p>
-      {:else}
-        <pre class="select-text whitespace-pre-wrap break-words font-mono text-xs text-fg">{@html rendered?.html ?? ''}</pre>
-      {/if}
-    </div>
-    <footer class="flex justify-end gap-2 border-t border-default px-5 py-3">
-      {#if isEditableFile(previewPath, false, size)}
+      <footer class="flex justify-end gap-2 border-t border-default px-5 py-3">
+        {#if isEditableFile(previewPath, false, size)}
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full border border-default px-4 py-2 text-sm text-fg transition hover:bg-surface-inset"
+            onclick={() => void openEditor(side, previewPath)}
+          >
+            <Icon name="fileEdit" size={14} />
+            {copy.onlineEdit}
+          </button>
+        {/if}
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-full border border-default px-4 py-2 text-sm text-fg transition hover:bg-surface-inset"
-          onclick={() => void openEditor(side, previewPath)}
+          class="rounded-full px-4 py-2 text-sm text-muted transition hover:bg-surface-inset hover:text-fg"
+          onclick={closePreview}
         >
-          <Icon name="fileEdit" size={14} />
-          {copy.onlineEdit}
+          {copy.close}
         </button>
+      </footer>
+    </div>
+  </Modal>
+{/if}
+
+{#if active && binaryInfo}
+  {@const info = binaryInfo}
+  <Modal label="文件信息" onClose={() => (binaryInfo = null)}>
+    <header class="border-b border-default px-5 py-3.5">
+      <h2 class="truncate font-mono text-sm font-semibold text-fg" title={info.entry.path}>
+        {info.entry.name}
+      </h2>
+    </header>
+    <div class="space-y-2 px-5 py-4 text-xs text-muted">
+      <div class="flex justify-between gap-4">
+        <span class="text-faint">路径</span>
+        <span class="truncate font-mono text-fg">{info.entry.path}</span>
+      </div>
+      <div class="flex justify-between gap-4">
+        <span class="text-faint">大小</span>
+        <span class="tabular-nums text-fg">{formatBytes(info.entry.size)}</span>
+      </div>
+      <div class="flex justify-between gap-4">
+        <span class="text-faint">修改时间</span>
+        <span class="tabular-nums text-fg">{formatDate(info.entry.modified, true)}</span>
+      </div>
+      <p class="pt-1 text-faint">该文件为二进制或归档格式，建议下载到本地查看。</p>
+    </div>
+    <footer class="flex justify-end gap-2 border-t border-default px-5 py-3">
+      <Button variant="ghost" onclick={() => (binaryInfo = null)}>{copy.close}</Button>
+      {#if info.side === 'remote'}
+        <Button
+          variant="primary"
+          onclick={() => {
+            const target = info.entry;
+            binaryInfo = null;
+            if (compact) void chooseDownload([target]);
+            else download([target]);
+          }}
+        >
+          {copy.download}
+        </Button>
       {/if}
-      <button
-        type="button"
-        class="rounded-full px-4 py-2 text-sm text-muted transition hover:bg-surface-inset hover:text-fg"
-        onclick={closePreview}
-      >
-        {copy.close}
-      </button>
     </footer>
   </Modal>
 {/if}
@@ -1561,6 +1815,7 @@
     loading={editor.loading}
     loaded={editor.loaded}
     saving={editor.saving}
+    conflict={editor.conflict}
     error={editor.error}
     copy={{
       title: copy.fileEditor,
@@ -1572,7 +1827,10 @@
       saving: copy.saving,
       close: copy.close
     }}
-    onSave={(nextContent) => void saveEditor(nextContent)}
+    onSave={(nextContent, force) => void saveEditor(nextContent, force)}
+    onReload={() => {
+      if (editor) void openEditor(editor.side, editor.path);
+    }}
     onClose={closeEditor}
   />
 {/if}
@@ -1596,4 +1854,13 @@
   :global(.tok-key) { color: var(--text); font-weight: 600; }
   :global(.tok-attr) { color: var(--status-warn); }
   :global(.tok-punct) { color: var(--text-muted); }
+  :global(.file-search-match) {
+    background-color: color-mix(in srgb, var(--status-warn) 32%, transparent);
+    color: inherit;
+    border-radius: 2px;
+  }
+  :global(.file-search-match-active) {
+    background-color: color-mix(in srgb, var(--status-warn) 62%, transparent);
+    outline: 1px solid var(--status-warn);
+  }
 </style>
