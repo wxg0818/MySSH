@@ -311,11 +311,11 @@ async sftpList(sessionId: number, path: string) : Promise<Result<null, CommandEr
 }
 },
 /**
- * Upload a local file or folder to a remote path (tech-gui.md §4.2). Allocates a
- * transfer id owned by this session so `transfer-progress` routes back to the tab
- * (§3.4).
+ * Upload a local file or folder to a remote path (tech-gui.md §4.2). Allocates and
+ * returns the transfer id owned by this session so `transfer-progress` and per-task
+ * cancel/pause/resume controls route back to the exact task (§3.4).
  */
-async sftpUpload(sessionId: number, local: string, remote: string) : Promise<Result<null, CommandError>> {
+async sftpUpload(sessionId: number, local: string, remote: string) : Promise<Result<number, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("sftp_upload", { sessionId, local, remote }) };
 } catch (e) {
@@ -324,12 +324,10 @@ async sftpUpload(sessionId: number, local: string, remote: string) : Promise<Res
 }
 },
 /**
- * Download a remote file or folder to a local path (tech-gui.md §4.2). See
- * `sftp_upload` for the transfer-id routing. `local` ends in the name the server
- * listed, which the frontend checks is one plain name; the core keeps every name in
- * a folder inside the destination (§3.2).
+ * Download a remote file or folder to a local path (tech-gui.md §4.2). Returns the
+ * allocated transfer id for per-task control.
  */
-async sftpDownload(sessionId: number, local: string, remote: string) : Promise<Result<null, CommandError>> {
+async sftpDownload(sessionId: number, local: string, remote: string) : Promise<Result<number, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("sftp_download", { sessionId, local, remote }) };
 } catch (e) {
@@ -382,9 +380,9 @@ async sftpPreview(sessionId: number, path: string) : Promise<Result<null, Comman
 }
 },
 /**
- * Read a full remote UTF-8 text file (up to 1 MiB) for inline editing.
+ * Read a full remote UTF-8 text file (up to 1 MiB) and its version fingerprint for inline editing.
  */
-async sftpReadFile(sessionId: number, path: string) : Promise<Result<string, CommandError>> {
+async sftpReadFile(sessionId: number, path: string) : Promise<Result<EditableTextFileDto, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("sftp_read_file", { sessionId, path }) };
 } catch (e) {
@@ -393,23 +391,56 @@ async sftpReadFile(sessionId: number, path: string) : Promise<Result<string, Com
 }
 },
 /**
- * Overwrite a remote UTF-8 text file from inline editing (up to 1 MiB).
+ * Overwrite a remote UTF-8 text file from inline editing (up to 1 MiB). When
+ * `expected_version` is provided, checks for external modifications before replacing.
  */
-async sftpWriteFile(sessionId: number, path: string, content: string) : Promise<Result<null, CommandError>> {
+async sftpWriteFile(sessionId: number, path: string, content: string, expectedVersion: EditableFileVersionDto | null) : Promise<Result<WriteFileResultDto, CommandError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("sftp_write_file", { sessionId, path, content }) };
+    return { status: "ok", data: await TAURI_INVOKE("sftp_write_file", { sessionId, path, content, expectedVersion }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
 /**
- * Cancel the transfer this session is running (tech-gui.md §4.2). It stops at its
- * next step, and its `sftp-op-done` says it was cancelled.
+ * Cancel all transfers this session is running (tech-gui.md §4.2).
  */
 async sftpCancel(sessionId: number) : Promise<Result<null, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("sftp_cancel", { sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Cancel a single transfer without affecting other queued transfers in this session.
+ */
+async sftpCancelTransfer(sessionId: number, transferId: number) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("sftp_cancel_transfer", { sessionId, transferId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Pause a single transfer at its next chunk/file boundary.
+ */
+async sftpPauseTransfer(sessionId: number, transferId: number) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("sftp_pause_transfer", { sessionId, transferId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Resume a previously paused transfer.
+ */
+async sftpResumeTransfer(sessionId: number, transferId: number) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("sftp_resume_transfer", { sessionId, transferId }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -458,9 +489,9 @@ async previewLocalFile(path: string) : Promise<Result<string, CommandError>> {
 }
 },
 /**
- * Read a full local UTF-8 text file (up to 1 MiB) for inline editing.
+ * Read a full local UTF-8 text file (up to 1 MiB) and its version fingerprint for inline editing.
  */
-async readLocalFile(path: string) : Promise<Result<string, CommandError>> {
+async readLocalFile(path: string) : Promise<Result<EditableTextFileDto, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("read_local_file", { path }) };
 } catch (e) {
@@ -469,11 +500,24 @@ async readLocalFile(path: string) : Promise<Result<string, CommandError>> {
 }
 },
 /**
- * Overwrite a local UTF-8 text file from inline editing (up to 1 MiB).
+ * Overwrite a local UTF-8 text file from inline editing (up to 1 MiB). When
+ * `expected_version` is provided, checks for external modifications before replacing.
  */
-async writeLocalFile(path: string, content: string) : Promise<Result<null, CommandError>> {
+async writeLocalFile(path: string, content: string, expectedVersion: EditableFileVersionDto | null) : Promise<Result<WriteFileResultDto, CommandError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("write_local_file", { path, content }) };
+    return { status: "ok", data: await TAURI_INVOKE("write_local_file", { path, content, expectedVersion }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Reveal a downloaded local file in the OS file manager (Finder / Explorer / etc.),
+ * falling back to opening its parent folder if the file was moved or deleted.
+ */
+async revealLocalPath(path: string) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("reveal_local_path", { path }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -718,6 +762,15 @@ export type ConfirmHostKeyInput = { changeId: string; targetName: string; oldFin
  * frontend consumes a discriminated union keyed on `kind`.
  */
 export type ConnectionStatusDto = { kind: "unknown" } | { kind: "connecting" } | { kind: "connected" } | { kind: "failed"; message: string }
+/**
+ * Version fingerprint of an editable text file at load time, used for optimistic
+ * conflict detection when saving back.
+ */
+export type EditableFileVersionDto = { size: number; mtime: number | null; digest: string }
+/**
+ * Editable UTF-8 text file content paired with its version fingerprint.
+ */
+export type EditableTextFileDto = { content: string; version: EditableFileVersionDto }
 /**
  * A background error surfaced to the user.
  */
@@ -1029,6 +1082,10 @@ export type UpdateConfigDto = { checkOnStartup: boolean; skipVersion: string }
  * none is invented (§4.1).
  */
 export type UpdateInfoDto = { version: string; url: string; tag: string; canSelfUpdate: boolean }
+/**
+ * Outcome of saving an inline-edited text file.
+ */
+export type WriteFileResultDto = { saved: boolean; conflict: boolean }
 
 /** tauri-specta globals **/
 

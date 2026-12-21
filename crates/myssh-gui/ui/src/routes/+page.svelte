@@ -34,9 +34,14 @@
     clampPanelWidth,
     DEFAULT_PANEL_WIDTH,
     dockedSftpWrapperBlocksPointerEvents,
+    isNarrowWorkspace,
+    loadPanelVisible,
+    loadPanelWidth,
     MAX_PANEL_WIDTH,
     MIN_PANEL_WIDTH,
-    panelWidthFromPointer
+    panelWidthFromPointer,
+    savePanelVisible,
+    savePanelWidth
   } from '$lib/screens/sftpPanel';
   import { closePane } from '$lib/stores/navigation';
   import { workspaceSize } from '$lib/stores/ui';
@@ -137,8 +142,11 @@
   const pairedSftp = $derived(
     pairedSftpId == null ? undefined : $sessions.find((s) => s.id === pairedSftpId && s.kind === 'sftp')
   );
-  let sidePanelVisible = $state(true);
-  let sidePanelPercent = $state(DEFAULT_PANEL_WIDTH);
+  let sidePanelVisible = $state(loadPanelVisible());
+  let sidePanelPercent = $state(loadPanelWidth());
+  // Remember the docked SFTP panel's width and open/closed state across restarts.
+  $effect(() => savePanelWidth(sidePanelPercent));
+  $effect(() => savePanelVisible(sidePanelVisible));
   let workspace: HTMLDivElement;
   let dividerPointer: number | undefined;
   let dividerDragging = $state(false);
@@ -173,8 +181,20 @@
   // branch) instead of looking closed; `sidePanelRevealed` is what now holds
   // back the actual file listing/host-resources content until the terminal is
   // exposed too, so the two still become fully usable at the same moment.
+  let windowWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1280);
+  const narrowPaired = $derived(
+    activeGroupLayout == null &&
+      activeTerminal != null &&
+      pairedSftp != null &&
+      isNarrowWorkspace(windowWidth)
+  );
+  let narrowView = $state<'terminal' | 'sftp'>('terminal');
+
   const sidePanelOpen = $derived(
-    activeGroupLayout == null && activeTerminal != null && pairedSftp != null && sidePanelVisible
+    activeGroupLayout == null &&
+      activeTerminal != null &&
+      pairedSftp != null &&
+      (narrowPaired ? narrowView === 'sftp' : sidePanelVisible)
   );
   // Whether the docked panel's real content (file listing, host resources) may
   // be shown, as opposed to a placeholder matching its own "settingUp" message.
@@ -244,6 +264,8 @@
      button): same value that already drives activeTerminal/the SFTP pairing
      above -- the *focused* leaf inside a split group, or the lone active
      session outside one. GlobalFullscreenToggle's split button acts on this pane. -->
+<svelte:window bind:innerWidth={windowWidth} />
+
 <AppShell
   sidePanelOpen={activeTerminal != null && sidePanelOpen}
   sidePanelWidth={sidePanelPercent}
@@ -289,7 +311,7 @@
            keep this full-bleed box taking pointer events and sitting on top
            (mounted after the terminal's own wrapper), silently eating every
            click meant for the terminal underneath. See sftpPanel.ts's doc comment. -->
-      {@const hitTestBlocked = dockedSftpWrapperBlocksPointerEvents(isDockedSftp)}
+      {@const hitTestBlocked = dockedSftpWrapperBlocksPointerEvents(isDockedSftp && !narrowPaired)}
       <div
         class="absolute {leaf ? 'group' : ''} {visible && !hitTestBlocked ? '' : 'pointer-events-none'}"
         style={rect
@@ -304,9 +326,9 @@
                terminals: who this pane is connected to, plus its actions. -->
           <TerminalView
             session={s}
-            active={visible}
-            focused={leaf ? focusedInGroup : visible}
-            sidePanelOpen={isActiveSingle && sidePanelOpen}
+            active={narrowPaired && isActiveSingle ? narrowView === 'terminal' : visible}
+            focused={leaf ? focusedInGroup : narrowPaired && isActiveSingle ? narrowView === 'terminal' : visible}
+            sidePanelOpen={isActiveSingle && sidePanelOpen && !narrowPaired}
             sidePanelWidth={sidePanelPercent}
             framed={leaf != null}
           >
@@ -324,8 +346,8 @@
             session={s}
             active={leaf != null || activeSessionId === s.id || (pairedSftpId === s.id && sidePanelOpen)}
             compact={leaf == null && activeTerminal != null && pairedSftpId === s.id && sidePanelOpen}
-            panelWidth={sidePanelPercent}
-            liftToTop={leaf == null && activeTerminal != null && sidePanelOpen && pairedSftpId === s.id}
+            panelWidth={narrowPaired && pairedSftpId === s.id ? 100 : sidePanelPercent}
+            liftToTop={leaf == null && activeTerminal != null && sidePanelOpen && pairedSftpId === s.id && !narrowPaired}
             revealed={sidePanelRevealed}
           />
         {/if}
@@ -367,7 +389,37 @@
       </div>
     {/each}
 
-    {#if activeTerminal && pairedSftpId != null}
+    {#if narrowPaired}
+      <div
+        role="tablist"
+        aria-label="视图切换"
+        data-narrow-view-switcher
+        class="absolute bottom-3 left-1/2 z-[45] flex -translate-x-1/2 items-center gap-0.5 rounded-full border border-default bg-surface-raised/95 p-0.5 text-xs shadow-soft backdrop-blur"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={narrowView === 'terminal'}
+          class="rounded-full px-3 py-1 font-medium transition {narrowView === 'terminal'
+            ? 'bg-primary text-primary-fg'
+            : 'text-muted hover:text-fg'}"
+          onclick={() => (narrowView = 'terminal')}
+        >
+          终端
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={narrowView === 'sftp'}
+          class="rounded-full px-3 py-1 font-medium transition {narrowView === 'sftp'
+            ? 'bg-primary text-primary-fg'
+            : 'text-muted hover:text-fg'}"
+          onclick={() => (narrowView = 'sftp')}
+        >
+          SFTP
+        </button>
+      </div>
+    {:else if activeTerminal && pairedSftpId != null}
       {#if sidePanelOpen}
         <div
           data-sftp-divider
@@ -386,6 +438,7 @@
             onpointermove={moveDividerResize}
             onpointerup={endDividerResize}
             onpointercancel={endDividerResize}
+            ondblclick={() => (sidePanelPercent = DEFAULT_PANEL_WIDTH)}
             onkeydown={resizeDividerByKeyboard}
           >
             <!-- `border-l`, not `bg-default` (not a real Tailwind class here,

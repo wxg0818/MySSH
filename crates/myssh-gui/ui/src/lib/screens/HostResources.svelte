@@ -1,6 +1,8 @@
 <script lang="ts">
-  // The compact file manager shares the dashboard's existing per-host monitoring
-  // data. This section stays visible above the directory listing.
+  // Compact per-host resource monitor shown above the SFTP directory listing.
+  // Renders inside a single unified card: header + 3 horizontal resource rows
+  // (icon + label + full-width bar + right-aligned percentage), with collapsible
+  // single-line summary and inline details (OS, uptime, loadAvg, topProcesses).
   import { hosts } from '$lib/stores/hosts';
   import { metrics } from '$lib/stores/metrics';
   import { statuses } from '$lib/stores/statuses';
@@ -22,6 +24,10 @@
   const sample = $derived($metrics.get(hostName));
   const connection = $derived($statuses.get(hostName));
   const osInfo = $derived(sample?.osInfo ? $maskText(sample.osInfo) : '—');
+  const topProcesses = $derived(sample?.topProcesses ?? []);
+
+  let collapsed = $state(false);
+  let detailsOpen = $state(false);
 
   /** A missing sample stays unknown; do not turn it into 0%. */
   function percentage(value: number | null | undefined): number | null {
@@ -38,107 +44,236 @@
 </script>
 
 <section aria-label="服务器资源" class="resource-overview mt-2">
-  <div class="resource-summary mb-2 flex min-w-0 items-start gap-2 rounded-xl bg-surface-inset px-2.5 py-2">
-    <span class="mt-1"><StatusDot status={hostStatusDot(connection)} size={8} label="服务器状态" /></span>
-    <div class="resource-identity min-w-0 flex-1">
-      <div class="truncate text-xs font-semibold" title={hostName}>{hostName}</div>
-      <div class="truncate font-mono text-xs text-muted" title={sample?.osInfo ? osInfo : undefined}>
-        {#if host}{host.user}@{displayHostname(host.hostname, $streamerMode)} · {/if}{osInfo}
-      </div>
-    </div>
-    <div class="resource-uptime shrink-0 text-right text-[10px] text-faint">
-      <div>运行时间</div>
-      <div class="mt-1 text-muted">{sample?.uptime ?? '—'}</div>
-    </div>
-  </div>
-
-  {#if resources.every((resource) => resource.value == null)}
-    <p class="mb-2 text-xs text-faint">暂无资源数据</p>
-  {/if}
-  <div class="resource-grid grid grid-cols-2 gap-2">
-    {#each resources as resource (resource.id)}
-      <section
-        aria-label="{resource.label}利用率"
-        data-resource={resource.id}
-        class="resource-card min-w-0 rounded-xl border border-default bg-surface-inset px-1.5 py-2 {resource.id === 'disk' ? 'col-span-full' : ''}"
-      >
-        <div class="resource-card-heading mb-2 flex min-w-0 items-center gap-0.5">
-          <span class="shrink-0" style:color={resource.color}><Icon name={resource.icon} size={12} /></span>
-          <span class="whitespace-nowrap text-[10px] text-muted">{resource.label}</span>
-          <span class="resource-value ml-auto text-xs font-semibold tabular-nums" style:color={resource.color}>
-            {resource.value == null ? '—' : `${resource.value}%`}
+  {#if collapsed}
+    <button
+      type="button"
+      class="collapsed-bar group w-full overflow-hidden rounded-xl border border-default bg-surface-inset text-left transition hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+      aria-label="展开资源"
+      aria-expanded="false"
+      title="{hostName} · 点击展开服务器资源"
+      onclick={() => (collapsed = false)}
+    >
+      <span class="shrink-0">
+        <StatusDot status={hostStatusDot(connection)} size={8} label="服务器状态" />
+      </span>
+      <span class="collapsed-host min-w-0 truncate text-xs font-semibold text-fg" title={hostName}>
+        {hostName}
+      </span>
+      <div class="collapsed-metrics flex min-w-0 items-center justify-end gap-2 font-mono text-[11px] tabular-nums whitespace-nowrap">
+        {#each resources as resource (resource.id)}
+          <span
+            class="collapsed-pill inline-flex items-center justify-center whitespace-nowrap"
+            style:--res-color={resource.color}
+            style:color={resource.color}
+            title="{resource.label}利用率 {resource.value == null ? '暂无数据' : `${resource.value}%`}"
+          >
+            <span class="collapsed-icon shrink-0" aria-hidden="true">
+              <Icon name={resource.icon} size={11} />
+            </span>
+            <span class="collapsed-label">{resource.label}</span>
+            <span>{resource.value == null ? '—' : `${resource.value}%`}</span>
           </span>
-        </div>
-        <div
-          role="progressbar"
-          aria-label="{resource.label}利用率"
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={resource.value ?? undefined}
-          aria-valuetext={resource.value == null ? '暂无数据' : `${resource.value}%`}
-          class="h-1.5 overflow-hidden rounded-full bg-surface"
-        >
-          {#if resource.value != null}
-            <div class="h-full rounded-full" style:width="{resource.value}%" style:background-color={resource.color}></div>
+        {/each}
+      </div>
+      <span
+        class="collapsed-chevron grid shrink-0 place-items-center justify-self-end text-muted transition-colors group-hover:text-fg"
+        aria-hidden="true"
+      >
+        <Icon name="chevron" size={14} />
+      </span>
+    </button>
+  {:else}
+    <div class="rounded-xl border border-default bg-surface-inset px-3 py-2.5 space-y-2.5">
+      <!-- Single-line header: status + host + address + clear text actions -->
+      <div class="flex min-w-0 items-center gap-2">
+        <span class="shrink-0"><StatusDot status={hostStatusDot(connection)} size={8} label="服务器状态" /></span>
+        <div class="flex min-w-0 flex-1 items-baseline gap-1.5">
+          <span class="min-w-0 truncate text-xs font-semibold text-fg" title={hostName}>{hostName}</span>
+          {#if host}
+            <span class="min-w-0 truncate font-mono text-[11px] text-muted">
+              {host.user}@{displayHostname(host.hostname, $streamerMode)}
+            </span>
           {/if}
         </div>
-      </section>
-    {/each}
-  </div>
+        <div class="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            class="rounded px-1.5 py-0.5 text-[11px] text-muted transition hover:bg-surface hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+            aria-label={detailsOpen ? '隐藏详情' : '资源详情'}
+            aria-expanded={detailsOpen}
+            onclick={() => (detailsOpen = !detailsOpen)}
+          >
+            {detailsOpen ? '隐藏详情' : '详情'}
+          </button>
+          <button
+            type="button"
+            class="rounded px-1.5 py-0.5 text-[11px] text-muted transition hover:bg-surface hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+            aria-label="折叠资源"
+            aria-expanded="true"
+            onclick={() => {
+              collapsed = true;
+              detailsOpen = false;
+            }}
+          >
+            收起
+          </button>
+        </div>
+      </div>
+
+      {#if resources.every((resource) => resource.value == null)}
+        <p class="text-xs text-faint">暂无资源数据</p>
+      {/if}
+
+      <!-- Horizontal 3-row resource bars: [Icon] [Label] [Progress bar] [%] -->
+      <div class="space-y-2">
+        {#each resources as resource (resource.id)}
+          <section
+            aria-label="{resource.label}利用率"
+            data-resource={resource.id}
+            class="grid grid-cols-[1rem_2.25rem_minmax(0,1fr)_2.5rem] items-center gap-2 text-xs"
+          >
+            <span class="grid place-items-center" style:color={resource.color}>
+              <Icon name={resource.icon} size={14} />
+            </span>
+            <span class="whitespace-nowrap text-muted">{resource.label}</span>
+            <div
+              role="progressbar"
+              aria-label="{resource.label}利用率"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={resource.value ?? undefined}
+              aria-valuetext={resource.value == null ? '暂无数据' : `${resource.value}%`}
+              class="h-1.5 overflow-hidden rounded-full bg-surface"
+            >
+              {#if resource.value != null}
+                <div
+                  class="h-full rounded-full transition-[width] duration-200"
+                  style:width="{resource.value}%"
+                  style:background-color={resource.color}
+                ></div>
+              {/if}
+            </div>
+            <span class="text-right font-mono font-medium tabular-nums text-fg">
+              {resource.value == null ? '—' : `${resource.value}%`}
+            </span>
+          </section>
+        {/each}
+      </div>
+
+      <!-- Inline details section (no duplicate header fields, no "0s前更新", clear process columns) -->
+      {#if detailsOpen}
+        <div
+          class="space-y-2 border-t border-default pt-2.5 text-xs"
+          data-resource-details
+        >
+          <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-muted">
+            <dt class="text-faint">系统</dt>
+            <dd class="truncate font-mono text-fg" title={sample?.osInfo ? osInfo : undefined}>{osInfo}</dd>
+            <dt class="text-faint">运行</dt>
+            <dd class="flex min-w-0 items-center justify-between gap-2">
+              <span class="truncate text-fg">{sample?.uptime ?? '—'}</span>
+              {#if sample?.loadAvg}
+                <span class="shrink-0 text-faint">
+                  负载 <span class="font-mono text-fg">{sample.loadAvg}</span>
+                </span>
+              {/if}
+            </dd>
+          </dl>
+
+          {#if topProcesses.length > 0}
+            <div class="space-y-1 border-t border-default pt-2">
+              <div class="grid grid-cols-[minmax(0,1fr)_3.25rem_3.25rem] text-[11px] text-faint">
+                <span>高占用进程</span>
+                <span class="text-right">CPU</span>
+                <span class="text-right">内存</span>
+              </div>
+              <ul class="space-y-0.5 font-mono text-[11px] tabular-nums">
+                {#each topProcesses.slice(0, 5) as proc, i (i)}
+                  <li class="grid grid-cols-[minmax(0,1fr)_3.25rem_3.25rem] items-center">
+                    <span class="truncate text-fg">{$maskText(proc.name)}</span>
+                    <span class="text-right font-medium text-fg">{proc.cpuPercent.toFixed(1)}%</span>
+                    <span class="text-right text-muted">{proc.memPercent.toFixed(1)}%</span>
+                  </li>
+                {/each}
+              </ul>
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </div>
+  {/if}
 </section>
 
 <style>
-  @container (max-width: 200px) {
-    .resource-card:not([data-resource='disk']) .resource-card-heading {
-      flex-wrap: wrap;
+  .resource-overview {
+    container-type: inline-size;
+    container-name: host-resources;
+  }
+
+  .collapsed-bar {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.5rem 0.625rem;
+  }
+
+  .collapsed-pill {
+    gap: 0.25rem;
+  }
+
+  .collapsed-icon {
+    display: none;
+  }
+
+  /* Mid-narrow panel (~225px-295px): hide hostName, keep full Chinese labels */
+  @container host-resources (max-width: 270px) {
+    .collapsed-bar {
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      gap: 0.375rem;
+      padding: 0.5rem 0.5rem;
     }
 
-    .resource-card:not([data-resource='disk']) .resource-value {
-      flex-basis: 100%;
-      text-align: right;
+    .collapsed-host {
+      display: none;
+    }
+
+    .collapsed-metrics {
+      gap: 0.4375rem;
     }
   }
 
-  @container (max-width: 150px) {
-    .resource-overview {
-      margin-top: 0.25rem;
-    }
-
-    .resource-summary {
-      flex-wrap: wrap;
+  /* Ultra-narrow panel (<240px): strict single-row Grid with dedicated chevron column
+     and lightweight icon-capsule pills so metrics never collide with the expand icon. */
+  @container host-resources (max-width: 215px) {
+    .collapsed-bar {
+      grid-template-columns: 8px minmax(0, 1fr) 14px;
       gap: 0.25rem;
-      margin-bottom: 0.25rem;
-      padding: 0.25rem 0.375rem;
+      padding: 0.375rem 0.375rem;
     }
 
-    .resource-identity {
-      flex-basis: calc(100% - 1rem);
+    .collapsed-label {
+      display: none;
     }
 
-    .resource-uptime {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.25rem;
-      margin-left: 1rem;
-      max-width: calc(100% - 1rem);
-      text-align: left;
+    .collapsed-icon {
+      display: inline-flex;
     }
 
-    .resource-uptime div {
-      margin-top: 0;
+    .collapsed-metrics {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.1875rem;
+      overflow: hidden;
     }
 
-    .resource-grid {
-      gap: 0.25rem;
+    .collapsed-pill {
+      gap: 0.125rem;
+      padding: 0.125rem 0.125rem;
+      border-radius: 9999px;
+      background: color-mix(in srgb, var(--res-color) 12%, transparent);
+      font-size: 11px;
+      line-height: 1.2;
     }
-
-    .resource-card {
-      padding: 0.25rem;
-    }
-
-    .resource-card-heading {
-      margin-bottom: 0.25rem;
-    }
-
   }
 </style>

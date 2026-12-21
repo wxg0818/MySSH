@@ -5,6 +5,7 @@
 //! emits `LocalDirListed` (§4.3).
 
 use tauri::{AppHandle, State};
+use tauri_plugin_opener::OpenerExt;
 use tauri_specta::Event;
 use tokio::sync::{mpsc, oneshot};
 
@@ -17,11 +18,13 @@ use myssh_core::ssh::sftp::{
     list_local_dir as core_list_local_dir, local_roots,
     preview_local_file as core_preview_local_file,
     read_local_text_file as core_read_local_text_file,
-    write_local_text_file as core_write_local_text_file, SftpCommand, SftpManager,
+    write_local_text_file as core_write_local_text_file, SftpCommand, SftpManager, WriteTextError,
 };
 
 use crate::bridge;
-use crate::dto::{FileEntryDto, SftpOpenErrorDto};
+use crate::dto::{
+    EditableFileVersionDto, EditableTextFileDto, FileEntryDto, SftpOpenErrorDto, WriteFileResultDto,
+};
 use crate::error::CommandError;
 use crate::state::GuiState;
 
@@ -97,9 +100,9 @@ pub fn sftp_list(
     Ok(())
 }
 
-/// Upload a local file or folder to a remote path (tech-gui.md §4.2). Allocates a
-/// transfer id owned by this session so `transfer-progress` routes back to the tab
-/// (§3.4).
+/// Upload a local file or folder to a remote path (tech-gui.md §4.2). Allocates and
+/// returns the transfer id owned by this session so `transfer-progress` and per-task
+/// cancel/pause/resume controls route back to the exact task (§3.4).
 #[tauri::command]
 #[specta::specta]
 pub fn sftp_upload(
@@ -107,7 +110,7 @@ pub fn sftp_upload(
     session_id: u64,
     local: String,
     remote: String,
-) -> Result<(), CommandError> {
+) -> Result<u64, CommandError> {
     let transfer_id = state.next_transfer(session_id);
     state.send_sftp(
         session_id,
@@ -117,13 +120,11 @@ pub fn sftp_upload(
             transfer_id,
         },
     );
-    Ok(())
+    Ok(transfer_id)
 }
 
-/// Download a remote file or folder to a local path (tech-gui.md §4.2). See
-/// `sftp_upload` for the transfer-id routing. `local` ends in the name the server
-/// listed, which the frontend checks is one plain name; the core keeps every name in
-/// a folder inside the destination (§3.2).
+/// Download a remote file or folder to a local path (tech-gui.md §4.2). Returns the
+/// allocated transfer id for per-task control.
 #[tauri::command]
 #[specta::specta]
 pub fn sftp_download(
@@ -131,7 +132,7 @@ pub fn sftp_download(
     session_id: u64,
     local: String,
     remote: String,
-) -> Result<(), CommandError> {
+) -> Result<u64, CommandError> {
     let transfer_id = state.next_transfer(session_id);
     state.send_sftp(
         session_id,
@@ -141,7 +142,7 @@ pub fn sftp_download(
             transfer_id,
         },
     );
-    Ok(())
+    Ok(transfer_id)
 }
 
 /// Create a remote directory (tech-gui.md §4.2); completion arrives as `sftp-op-done`.
@@ -193,26 +194,29 @@ pub fn sftp_preview(
     Ok(())
 }
 
-/// Read a full remote UTF-8 text file (up to 1 MiB) for inline editing.
+/// Read a full remote UTF-8 text file (up to 1 MiB) and its version fingerprint for inline editing.
 #[tauri::command]
 #[specta::specta]
 pub async fn sftp_read_file(
     state: State<'_, GuiState>,
     session_id: u64,
     path: String,
-) -> Result<String, CommandError> {
+) -> Result<EditableTextFileDto, CommandError> {
     let (reply, rx) = oneshot::channel();
     state
         .try_send_sftp(session_id, SftpCommand::ReadText { path, reply })
         .map_err(|message| CommandError { message })?;
-    rx.await
+    let file = rx
+        .await
         .map_err(|_| CommandError {
             message: "SFTP session closed before reading file".to_string(),
         })?
-        .map_err(|message| CommandError { message })
+        .map_err(|message| CommandError { message })?;
+    Ok(file.into())
 }
 
-/// Overwrite a remote UTF-8 text file from inline editing (up to 1 MiB).
+/// Overwrite a remote UTF-8 text file from inline editing (up to 1 MiB). When
+/// `expected_version` is provided, checks for external modifications before replacing.
 #[tauri::command]
 #[specta::specta]
 pub async fn sftp_write_file(
@@ -220,7 +224,8 @@ pub async fn sftp_write_file(
     session_id: u64,
     path: String,
     content: String,
-) -> Result<(), CommandError> {
+    expected_version: Option<EditableFileVersionDto>,
+) -> Result<WriteFileResultDto, CommandError> {
     let (reply, rx) = oneshot::channel();
     state
         .try_send_sftp(
@@ -228,23 +233,67 @@ pub async fn sftp_write_file(
             SftpCommand::WriteText {
                 path,
                 content,
+                expected_version: expected_version.map(Into::into),
                 reply,
             },
         )
         .map_err(|message| CommandError { message })?;
-    rx.await
-        .map_err(|_| CommandError {
-            message: "SFTP session closed before saving file".to_string(),
-        })?
-        .map_err(|message| CommandError { message })
+    match rx.await.map_err(|_| CommandError {
+        message: "SFTP session closed before saving file".to_string(),
+    })? {
+        Ok(()) => Ok(WriteFileResultDto {
+            saved: true,
+            conflict: false,
+        }),
+        Err(WriteTextError::Conflict) => Ok(WriteFileResultDto {
+            saved: false,
+            conflict: true,
+        }),
+        Err(WriteTextError::Other(message)) => Err(CommandError { message }),
+    }
 }
 
-/// Cancel the transfer this session is running (tech-gui.md §4.2). It stops at its
-/// next step, and its `sftp-op-done` says it was cancelled.
+/// Cancel all transfers this session is running (tech-gui.md §4.2).
 #[tauri::command]
 #[specta::specta]
 pub fn sftp_cancel(state: State<'_, GuiState>, session_id: u64) -> Result<(), CommandError> {
     state.cancel_sftp(session_id);
+    Ok(())
+}
+
+/// Cancel a single transfer without affecting other queued transfers in this session.
+#[tauri::command]
+#[specta::specta]
+pub fn sftp_cancel_transfer(
+    state: State<'_, GuiState>,
+    session_id: u64,
+    transfer_id: u64,
+) -> Result<(), CommandError> {
+    state.cancel_sftp_transfer(session_id, transfer_id);
+    Ok(())
+}
+
+/// Pause a single transfer at its next chunk/file boundary.
+#[tauri::command]
+#[specta::specta]
+pub fn sftp_pause_transfer(
+    state: State<'_, GuiState>,
+    session_id: u64,
+    transfer_id: u64,
+) -> Result<(), CommandError> {
+    state.pause_sftp_transfer(session_id, transfer_id);
+    Ok(())
+}
+
+/// Resume a previously paused transfer.
+#[tauri::command]
+#[specta::specta]
+pub fn sftp_resume_transfer(
+    state: State<'_, GuiState>,
+    session_id: u64,
+    transfer_id: u64,
+) -> Result<(), CommandError> {
+    state.resume_sftp_transfer(session_id, transfer_id);
     Ok(())
 }
 
@@ -288,24 +337,67 @@ pub async fn preview_local_file(path: String) -> Result<String, CommandError> {
         })
 }
 
-/// Read a full local UTF-8 text file (up to 1 MiB) for inline editing.
+/// Read a full local UTF-8 text file (up to 1 MiB) and its version fingerprint for inline editing.
 #[tauri::command]
 #[specta::specta]
-pub async fn read_local_file(path: String) -> Result<String, CommandError> {
-    core_read_local_text_file(&path)
+pub async fn read_local_file(path: String) -> Result<EditableTextFileDto, CommandError> {
+    let file = core_read_local_text_file(&path)
         .await
         .map_err(|e| CommandError {
             message: format!("{e:#}"),
-        })
+        })?;
+    Ok(file.into())
 }
 
-/// Overwrite a local UTF-8 text file from inline editing (up to 1 MiB).
+/// Overwrite a local UTF-8 text file from inline editing (up to 1 MiB). When
+/// `expected_version` is provided, checks for external modifications before replacing.
 #[tauri::command]
 #[specta::specta]
-pub async fn write_local_file(path: String, content: String) -> Result<(), CommandError> {
-    core_write_local_text_file(&path, &content)
-        .await
-        .map_err(|e| CommandError {
-            message: format!("{e:#}"),
+pub async fn write_local_file(
+    path: String,
+    content: String,
+    expected_version: Option<EditableFileVersionDto>,
+) -> Result<WriteFileResultDto, CommandError> {
+    match core_write_local_text_file(&path, &content, expected_version.map(Into::into)).await {
+        Ok(()) => Ok(WriteFileResultDto {
+            saved: true,
+            conflict: false,
+        }),
+        Err(WriteTextError::Conflict) => Ok(WriteFileResultDto {
+            saved: false,
+            conflict: true,
+        }),
+        Err(WriteTextError::Other(message)) => Err(CommandError { message }),
+    }
+}
+
+/// Reveal a downloaded local file in the OS file manager (Finder / Explorer / etc.),
+/// falling back to opening its parent folder if the file was moved or deleted.
+#[tauri::command]
+#[specta::specta]
+pub fn reveal_local_path(app: AppHandle, path: String) -> Result<(), CommandError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError {
+            message: "Local path is empty".to_string(),
+        });
+    }
+    let target = std::path::Path::new(trimmed);
+    if target.exists() {
+        app.opener()
+            .reveal_item_in_dir(target)
+            .map_err(|e| CommandError {
+                message: e.to_string(),
+            })
+    } else if let Some(parent) = target.parent().filter(|p| p.exists()) {
+        app.opener()
+            .open_path(parent.to_string_lossy().as_ref(), None::<&str>)
+            .map_err(|e| CommandError {
+                message: e.to_string(),
+            })
+    } else {
+        Err(CommandError {
+            message: format!("Local path no longer exists: {trimmed}"),
         })
+    }
 }

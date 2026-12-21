@@ -33,10 +33,10 @@
 
 | 平台 | 文件 |
 |------|------|
-| macOS Apple Silicon | `MySSH-aarch64-apple-darwin.dmg` |
-| macOS Intel | `MySSH-x86_64-apple-darwin.dmg` |
-| Linux x86_64 | `MySSH-x86_64.AppImage` / `.deb` / `.rpm` |
-| Windows x86_64 | `MySSH-x86_64-setup.exe` |
+| macOS Apple Silicon | `MySSH-aarch64-apple-darwin-v1.0.0.dmg` |
+| macOS Intel | `MySSH-x86_64-apple-darwin-v1.0.0.dmg` |
+| Linux x86_64 | `MySSH-x86_64-v1.0.0.AppImage` / `.deb` / `.rpm` |
+| Windows x86_64 | `MySSH-x86_64-setup-v1.0.0.exe` |
 
 ### macOS 上用 Homebrew 安装
 
@@ -67,6 +67,16 @@ MySSH 本身不需要注册账号，直接读取现有的 `~/.ssh/config`，包�
 
 <img src="assets/terminal.webp" alt="显示高亮日志的 MySSH 分屏终端" width="900">
 
+### 多终端同步输入
+支持将键盘输入和快捷指令同步广播到多个分屏终端（macOS 按 `⌘⇧Y`，Windows / Linux 按 `Ctrl+Shift+Y`）。参与同步的终端会在标签栏、窗格顶部与状态栏显示醒目标识；遇到密码/验证码提示或全屏程序自动暂停同步，执行高风险命令或多行粘贴前弹出二次确认。默认仅在分屏状态下启用同步输入，防止误向后台标签页发送命令（可在设置中经高危确认关闭）。
+
+<img src="assets/sync-input.gif" alt="MySSH 多终端同步输入与高危命令二次确认演示" width="900">
+
+### 终端内容搜索
+macOS 按 `⌘F`（Windows / Linux 按 `Ctrl+Shift+F`）打开终端搜索框，支持大小写/正则选项、实时匹配计数与高亮跳转（含备用屏幕覆盖高亮），分屏终端各自独立搜索。历史滚动行数可在设置中自定义（500 – 100,000 行）。
+
+<img src="assets/terminal-search.gif" alt="MySSH 终端内容搜索与匹配高亮演示" width="900">
+
 出现历史命令提示时，直接按 `Tab` 仍可使用远程 Shell 的补全功能。要填入历史命令，先用上下方向键选中一条，再按 `Tab`。
 
 如果服务器或跳板机的主机密钥发生变化，MySSH 会暂停连接并展示新旧指纹。请通过可信的服务器控制台或管理员核实新指纹。确认一致后，点击「更新密钥并重连」即可恢复受影响的会话。替换 `known_hosts` 中的密钥前会先备份原文件。
@@ -79,11 +89,11 @@ MySSH 本身不需要注册账号，直接读取现有的 `~/.ssh/config`，包�
 ### 双栏 SFTP
 左边本地，右边远程。可以勾选文件和文件夹批量传输，从一侧拖到另一侧，或从系统文件管理器拖到远程窗格上传。列表显示修改时间，进度条显示传输进度。可以直接编辑不超过 1 MiB 的本地或远程 UTF-8 文本文件。删除远程文件前，MySSH 会列出待删除项并请你确认。
 
-单击目录进入下一层。要查看文件，右键点击文件并选择「在线预览」或「在线编辑」。保存远程文件会使用原子替换。服务器需要支持 `posix-rename@openssh.com`，并允许在目标目录创建临时文件。
+单击目录进入下一层，或通过顶部可点击面包屑快速跳转；支持按名称、大小、修改时间排序。双击文本文件直接在线编辑（支持 `⌘F` / `Ctrl+F` 页内搜索与保存前乐观锁冲突检测），双击二进制文件展示文件信息与下载入口。远程上传先写入 `.filepart` 临时文件并在校验后原子替换，中断后支持校验续传。可在设置中开启「终端与 SFTP 目录联动」，让展开的 SFTP 面板自动跟随终端目录切换。
 
 <img src="assets/demo.gif" alt="MySSH 从主机总览打开终端，再在侧边 SFTP 面板编辑远程文件的演示" width="900">
 
-点击状态栏「传输」，可以查看当前会话最近 200 条记录、取消传输或重试失败和已取消的任务。关闭会话后记录会清除。
+点击状态栏「传输」，可以查看当前会话最近 200 条记录、实时速度与预计剩余时间（ETA），支持单任务暂停、继续、取消、单独筛选已取消任务、复制目标路径、跳转远程目录或在系统文件管理器中定位已下载文件。关闭会话后记录会清除。
 
 下载时仍可浏览远程目录。大文件上传和下载支持并发分块传输。可在 MySSH 配置目录的 `config.toml` 中设置新会话的参数。
 
@@ -128,6 +138,8 @@ macOS 按 ⌘K，Windows 和 Linux 按 Ctrl+K，搜索主机和已打开的会�
 | 操作 | macOS | Windows / Linux |
 |---|---|---|
 | 搜索主机和会话 | ⌘K | Ctrl+K |
+| 搜索终端内容 | ⌘F | Ctrl+Shift+F |
+| 开启或退出多终端同步输入 | ⌘⇧Y | Ctrl+Shift+Y |
 | 收起或展开侧边栏 | ⌘B | Ctrl+B |
 | 关闭当前标签 | ⌘W | —（Ctrl+W 留给 shell 删除单词） |
 | 分屏时切换到上一个 / 下一个窗格 | ⌘[ / ⌘] | Ctrl+Alt+← / → |
@@ -216,6 +228,13 @@ crates/myssh-core   核心引擎，与前端无关
 crates/myssh-tui    TUI 应用（可执行文件：myssh-tui）
 crates/myssh-gui    Tauri 桌面应用
 ```
+
+## 贡献者
+
+- **[@wxg0818](https://github.com/wxg0818)** — 项目维护者
+- **Claude Code** — AI 协作贡献者
+- **ChatGPT** — AI 协作贡献者
+- **Gemini** — AI 协作贡献者
 
 ## 许可证
 

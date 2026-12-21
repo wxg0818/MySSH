@@ -33,10 +33,10 @@ Download your desktop installer from [**Releases**](https://github.com/wxg0818/M
 
 | Platform | File |
 |----------|------|
-| macOS Apple Silicon | `MySSH-aarch64-apple-darwin.dmg` |
-| macOS Intel | `MySSH-x86_64-apple-darwin.dmg` |
-| Linux x86_64 | `MySSH-x86_64.AppImage` / `.deb` / `.rpm` |
-| Windows x86_64 | `MySSH-x86_64-setup.exe` |
+| macOS Apple Silicon | `MySSH-aarch64-apple-darwin-v1.0.0.dmg` |
+| macOS Intel | `MySSH-x86_64-apple-darwin-v1.0.0.dmg` |
+| Linux x86_64 | `MySSH-x86_64-v1.0.0.AppImage` / `.deb` / `.rpm` |
+| Windows x86_64 | `MySSH-x86_64-setup-v1.0.0.exe` |
 
 ### Homebrew on macOS
 
@@ -67,6 +67,16 @@ Full PTY sessions in tabs, split side by side or top to bottom. Each pane has a 
 
 <img src="assets/terminal.webp" alt="MySSH split terminal panes with highlighted log output" width="900">
 
+### Multi-terminal synchronized input
+Broadcast keystrokes and quick commands across multiple split panes at once (⌘⇧Y on macOS, Ctrl+Shift+Y on Windows and Linux). Synced panes show clear status badges in the tab bar, pane header and status bar. MySSH automatically pauses sync on password/OTP prompts or full-screen apps, and pops a confirmation dialog before running high-risk commands or multi-line pastes. By default sync is restricted to split panes so you never broadcast to hidden background tabs by mistake (configurable in Settings with a high-risk confirmation).
+
+<img src="assets/sync-input.gif" alt="MySSH multi-terminal synchronized input and high-risk command confirmation" width="900">
+
+### Terminal search
+Press ⌘F on macOS or Ctrl+Shift+F on Windows and Linux to search terminal scrollback with live match counts, case/regex toggles and highlighted matches (including in alternate-screen buffers). Each split pane keeps its own independent search state. Scrollback depth is configurable from 500 to 100,000 lines in Settings.
+
+<img src="assets/terminal-search.gif" alt="MySSH terminal content search and match highlighting" width="900">
+
 When history suggestions appear, press `Tab` for the remote shell's usual completion. To fill in a past command, select it with the up or down arrow first, then press `Tab`.
 
 If a server or jump host changes its host key, MySSH stops the connection and shows the saved and new fingerprints. Verify the new fingerprint through a trusted server console or administrator. If it matches, choose **Update key and reconnect** to recover the affected sessions. MySSH backs up `known_hosts` before replacing a key.
@@ -79,11 +89,11 @@ Logs that are plain text on the server get colour on your screen: log levels, ti
 ### Two panel SFTP
 Local on the left, remote on the right. Select files and folders to transfer them in batches, drag them from one side to the other, or drop files from your file manager onto the remote pane. The file list shows modification times, and a progress bar tracks transfers. Edit local or remote UTF-8 text files up to 1 MiB in place. When you delete remote files, MySSH lists the items for confirmation.
 
-Click a folder to open it. Right-click a file to preview or edit it. Remote saving uses atomic replacement and requires an SFTP server that supports `posix-rename@openssh.com` and permits creating a temporary file in the target directory.
+Click a folder to open it, or jump via the clickable breadcrumb bar. Sort entries by name, size or modification time. Double-click a text file to edit it inline (with ⌘F / Ctrl+F in-file search and optimistic conflict detection on save), or double-click a binary file to inspect and download it. Remote uploads write to a `.filepart` temporary file before atomic replacement and verify digests when resuming interrupted transfers. Optionally mirror terminal `cd` changes into the expanded SFTP panel from Settings.
 
 <img src="assets/demo.gif" alt="MySSH demo opening a terminal from the dashboard, then editing a remote file in the docked SFTP browser" width="900">
 
-Choose **Transfers** in the status bar to view the last 200 transfers for the current session, cancel a transfer or retry a failed or cancelled one. Closing the session clears its history.
+Choose **Transfers** in the status bar to view the last 200 transfers with live transfer speed and ETA, pause/resume/cancel individual tasks, filter cancelled items, copy target paths, jump to remote folders or reveal downloaded files in your OS file manager. Closing the session clears its history.
 
 You can browse remote directories while a file downloads. Large files use concurrent SFTP reads and writes. Configure new sessions in `config.toml` in your MySSH config directory.
 
@@ -128,6 +138,8 @@ An earlier M4 Mac comparison reported around 130 MB of RAM for MySSH and 649 MB 
 | Action | macOS | Windows / Linux |
 |---|---|---|
 | Search hosts and sessions | ⌘K | Ctrl+K |
+| Search terminal output | ⌘F | Ctrl+Shift+F |
+| Toggle synchronized input | ⌘⇧Y | Ctrl+Shift+Y |
 | Collapse or expand the sidebar | ⌘B | Ctrl+B |
 | Close the current tab | ⌘W | — (Ctrl+W stays the shell's delete-word) |
 | Previous / next pane in a split | ⌘[ / ⌘] | Ctrl+Alt+← / → |
@@ -216,6 +228,13 @@ crates/myssh-core   engine, frontend agnostic
 crates/myssh-tui    TUI application (binary: myssh-tui)
 crates/myssh-gui    Tauri desktop application
 ```
+
+## Contributors
+
+- **[@wxg0818](https://github.com/wxg0818)** — Maintainer
+- **Claude Code** — AI coding contributor
+- **ChatGPT** — AI coding contributor
+- **Gemini** — AI coding contributor
 
 ## License
 

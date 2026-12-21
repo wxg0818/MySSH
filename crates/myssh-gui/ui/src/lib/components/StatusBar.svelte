@@ -14,6 +14,7 @@
   import { latencies, latencyStatus, formatLatency } from '$lib/stores/latency';
   import { findGroupContainingSession, listLeaves, paneLayouts } from '$lib/stores/paneLayout';
   import { transferHistory, summarizeHistory } from '$lib/stores/transferHistory';
+  import { terminalSync } from '$lib/stores/terminalSync';
   import { StatusDot } from '$lib/theme';
   import { LATENCY_TEXT, SESSION_STATUS_TEXT, paneSummary } from './statusBarText';
   import { shellCopy } from './shellCopy';
@@ -56,6 +57,30 @@
 
   const transferItems = $derived(sftpSession ? ($transferHistory.get(sftpSession.id) ?? []) : []);
   const transferSummary = $derived(summarizeHistory(transferItems));
+  const syncCopy = $derived($shellCopy.terminalSync);
+  const syncActive = $derived($terminalSync.phase !== 'idle');
+  const syncStatusLabel = $derived.by(() => {
+    if (!syncActive) return '';
+    const count = $terminalSync.memberIds.size;
+    if ($terminalSync.phase === 'paused') {
+      if ($terminalSync.sensitiveIds.size > 0) {
+        const names = [...$terminalSync.sensitiveIds]
+          .map((id) => {
+            const s = $sessions.find((entry) => entry.id === id);
+            return s ? sessionLabel(s) : `#${id}`;
+          })
+          .join(', ');
+        return syncCopy.statusPausedSensitive(names);
+      }
+      if ($terminalSync.pauseReasons.has('alternate-screen')) return syncCopy.statusPausedAlt;
+      if ($terminalSync.pauseReasons.has('member-changed')) return syncCopy.statusPausedMember;
+      return syncCopy.statusPausedManual;
+    }
+    if (terminal && !$terminalSync.memberIds.has(terminal.id)) {
+      return syncCopy.statusNotMember(count);
+    }
+    return syncCopy.statusActive(count);
+  });
   const scopeLabel = $derived(
     scopeSession
       ? `${sessionLabel(scopeSession)}${address ? ` · ${address}` : ''}`
@@ -89,8 +114,53 @@
   {:else if !terminal}
     <span class="min-w-0 truncate">就绪</span>
   {/if}
-  {#if right || sftpSession}
+  {#if right || sftpSession || syncActive}
     <div class="ml-auto flex shrink-0 items-center gap-3">
+      {#if syncActive}
+        <div
+          class="inline-flex h-[22px] items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium {$terminalSync.phase === 'paused'
+            ? 'border-status-warn/40 bg-status-warn/10 text-status-warn'
+            : 'border-status-warn/60 bg-status-warn/15 text-status-warn'}"
+        >
+          <span
+            class="h-1.5 w-1.5 shrink-0 rounded-full {$terminalSync.phase === 'active'
+              ? 'bg-status-warn motion-safe:animate-pulse'
+              : 'bg-muted'}"
+          ></span>
+          <span class="max-w-56 truncate">{syncStatusLabel}</span>
+          {#if $terminalSync.phase === 'paused'}
+            {@const resumeBlocked = $terminalSync.sensitiveIds.size > 0 || $terminalSync.altScreenIds.size > 0}
+            <button
+              type="button"
+              disabled={resumeBlocked}
+              title={resumeBlocked ? syncStatusLabel : undefined}
+              class="rounded px-1.5 py-0.5 text-[10.5px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 {$terminalSync.readyToResume
+                ? 'bg-primary text-primary-fg hover:opacity-90'
+                : 'bg-surface text-fg hover:bg-surface-inset'}"
+              onclick={() => terminalSync.resume()}
+            >
+              {syncCopy.resume}
+            </button>
+          {:else if $terminalSync.phase === 'active'}
+            <button
+              type="button"
+              class="rounded px-1 py-0.5 text-[10.5px] text-muted transition hover:bg-surface hover:text-fg"
+              onclick={() => terminalSync.pause('manual')}
+            >
+              {syncCopy.pause}
+            </button>
+          {/if}
+          <button
+            type="button"
+            title={syncCopy.stop}
+            aria-label={syncCopy.stop}
+            class="grid h-4 w-4 place-items-center rounded text-muted transition hover:bg-status-crit/15 hover:text-status-crit"
+            onclick={() => terminalSync.stop()}
+          >
+            ✕
+          </button>
+        </div>
+      {/if}
       {#if right}
         <span class="tabular-nums">{right}</span>
       {/if}

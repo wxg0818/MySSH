@@ -18,6 +18,7 @@
   import PassphrasePrompt from '$lib/screens/PassphrasePrompt.svelte';
   import PasswordPrompt from '$lib/screens/PasswordPrompt.svelte';
   import HostKeyChangedDialog from '$lib/screens/HostKeyChangedDialog.svelte';
+  import SyncDangerConfirmModal from './SyncDangerConfirmModal.svelte';
   import SnippetResults from '$lib/screens/SnippetResults.svelte';
   import UpdateBanner from './UpdateBanner.svelte';
   import { support } from '$lib/stores/support';
@@ -27,9 +28,12 @@
     isCollapseChord,
     isCloseTabChord,
     isStreamerChord,
+    isSyncChord,
     paneCycleStep,
     sidebarCollapsed
   } from '$lib/stores/ui';
+  import { findGroupContainingSession, listLeaves, paneLayouts } from '$lib/stores/paneLayout';
+  import { terminalSync } from '$lib/stores/terminalSync';
   import { activeEntity } from '$lib/stores/activeEntity';
   import { palette } from '$lib/stores/palette';
   import { dialogs } from '$lib/stores/dialogs';
@@ -75,6 +79,19 @@
     } else if (isStreamerChord(e)) {
       e.preventDefault();
       streamerMode.toggle();
+    } else if (isSyncChord(e)) {
+      e.preventDefault();
+      if (get(dialogs).length > 0 || get(palette).open) return;
+      if (get(terminalSync).phase !== 'idle') {
+        terminalSync.stop();
+      } else if (splitSessionId != null) {
+        const layouts = get(paneLayouts);
+        const found = findGroupContainingSession(layouts, splitSessionId);
+        const layout = found ? layouts.get(found.groupId) : undefined;
+        if (layout) {
+          terminalSync.start(listLeaves(layout.root).map((leaf) => leaf.sessionId));
+        }
+      }
     } else if (paneStep !== 0) {
       // ⌘[ / ⌘] (Ctrl+Alt+←/→ off macOS) move between the panes of a split
       // (2026-12-11). Outside a split, or under a dialog/the palette, it is left alone.
@@ -173,6 +190,7 @@
   <PassphrasePrompt />
   <PasswordPrompt />
   <HostKeyChangedDialog />
+  <SyncDangerConfirmModal />
   <SnippetResults />
   <UpdateBanner />
 </div>

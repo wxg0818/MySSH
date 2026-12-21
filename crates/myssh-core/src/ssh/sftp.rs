@@ -6,10 +6,11 @@
 //! All operations are non-blocking from the UI perspective.
 //! Progress is reported via [`CoreEvent::FileTransferProgress`].
 
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -19,7 +20,8 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits;
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, Packet, StatusCode};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time;
 
@@ -41,8 +43,70 @@ const COMPATIBLE_WRITE_BYTES: u32 = 64 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// Upper bound for loading and saving a file in the inline text editor (1 MiB).
 pub const MAX_EDIT_FILE_BYTES: usize = 1024 * 1024;
+/// Maximum bytes read for quick file preview (512 KiB).
+pub const MAX_PREVIEW_FILE_BYTES: usize = 512 * 1024;
 const POSIX_RENAME: &str = "posix-rename@openssh.com";
+/// Sample size (head + tail) hashed to verify `.filepart` matches the local file
+/// before resuming an interrupted upload.
+const RESUME_VERIFY_SAMPLE_BYTES: u64 = 64 * 1024;
+/// Close the auxiliary parallel/save SFTP channel after this much idle time so it
+/// does not hold a remote `MaxSessions` slot indefinitely.
+const TRANSFER_CHANNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 static EDIT_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Version fingerprint of an editable text file at load time, used for optimistic
+/// conflict detection on save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditableFileVersion {
+    pub size: u64,
+    pub mtime: Option<i64>,
+    /// Lowercase hex SHA-256 of the file's UTF-8 bytes.
+    pub digest: String,
+}
+
+/// Result of reading a text file for inline editing: UTF-8 content plus its version
+/// fingerprint for conflict detection when saving back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditableTextFile {
+    pub content: String,
+    pub version: EditableFileVersion,
+}
+
+/// Error returned when saving an inline-edited text file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteTextError {
+    /// The file changed on disk/remote since it was loaded; the caller should prompt
+    /// the user to reload or force-overwrite.
+    Conflict,
+    /// Any other I/O, permission, size-limit, or protocol error.
+    Other(String),
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+fn version_meta_changed(expected: &EditableFileVersion, size: u64, mtime: Option<i64>) -> bool {
+    size != expected.size || mtime != expected.mtime
+}
+
+fn needs_digest_verification(expected: &EditableFileVersion, mtime: Option<i64>) -> bool {
+    mtime.is_none() || expected.mtime.is_none() || mtime == Some(now_unix_secs())
+}
 
 // ---------------------------------------------------------------------------
 // FileEntry — represents one file or directory in a panel listing
@@ -116,18 +180,22 @@ pub enum SftpCommand {
     MkDir(String),
     /// Rename / move a remote path.
     Rename { from: String, to: String },
-    /// Read the first 4 096 bytes of a remote file for preview.
+    /// Read up to `MAX_PREVIEW_FILE_BYTES` of a remote file for preview.
     ReadPreview(String),
-    /// Read a full UTF-8 text file (up to `MAX_EDIT_FILE_BYTES`) for inline editing.
+    /// Read a full UTF-8 text file (up to `MAX_EDIT_FILE_BYTES`) for inline editing,
+    /// along with its version fingerprint for optimistic conflict detection.
     ReadText {
         path: String,
-        reply: oneshot::Sender<Result<String, String>>,
+        reply: oneshot::Sender<Result<EditableTextFile, String>>,
     },
     /// Overwrite a remote UTF-8 text file from inline editing, preserving existing mode.
+    /// When `expected_version` is `Some`, fails with [`WriteTextError::Conflict`] if the
+    /// remote file changed since it was loaded.
     WriteText {
         path: String,
         content: String,
-        reply: oneshot::Sender<Result<(), String>>,
+        expected_version: Option<EditableFileVersion>,
+        reply: oneshot::Sender<Result<(), WriteTextError>>,
     },
     /// Shut down the task gracefully.
     Disconnect,
@@ -290,6 +358,22 @@ impl SftpManager {
         self.cancels.bump();
     }
 
+    /// Cancels a single transfer by its [`TransferId`] without affecting other queued
+    /// transfers in this session.
+    pub fn cancel_transfer(&self, transfer_id: TransferId) {
+        self.cancels.cancel_id(transfer_id);
+    }
+
+    /// Pauses a single transfer at its next chunk/file boundary.
+    pub fn pause_transfer(&self, transfer_id: TransferId) {
+        self.cancels.pause_id(transfer_id);
+    }
+
+    /// Resumes a previously paused transfer from its current offset.
+    pub fn resume_transfer(&self, transfer_id: TransferId) {
+        self.cancels.resume_id(transfer_id);
+    }
+
     /// Cancels the transfers, sends [`SftpCommand::Disconnect`] and drops the sender.
     pub fn disconnect(self) {
         self.send(SftpCommand::Disconnect);
@@ -340,11 +424,30 @@ async fn sftp_task_loop(
     cancels: &Cancels,
     transfer_options: TransferOptions<'_>,
 ) {
-    // Reuse one dedicated parallel SFTP channel across transfers in this session,
-    // avoiding repeated channel opens against tight server `MaxSessions` limits.
+    // Reuse one auxiliary RawSftpSession across transfers and atomic inline saves,
+    // releasing it automatically after `TRANSFER_CHANNEL_IDLE_TIMEOUT` of inactivity
+    // so it neither exhausts `MaxSessions` nor stays open indefinitely.
     let mut transfer_channel = TransferChannelCache::default();
-    while let Some((sent, cmd)) = cmd_rx.recv().await {
-        let cancel = Cancel { cancels, sent };
+    loop {
+        let next = match transfer_channel.idle_deadline() {
+            Some(deadline) => {
+                tokio::select! {
+                    item = cmd_rx.recv() => item,
+                    () = time::sleep_until(deadline) => {
+                        tracing::debug!(
+                            idle_secs = TRANSFER_CHANNEL_IDLE_TIMEOUT.as_secs(),
+                            "Closing idle auxiliary SFTP channel"
+                        );
+                        transfer_channel.invalidate();
+                        continue;
+                    }
+                }
+            }
+            None => cmd_rx.recv().await,
+        };
+        let Some((sent, cmd)) = next else {
+            break;
+        };
         match cmd {
             SftpCommand::ListDir(_) => unreachable!("list requests use the browsing task"),
 
@@ -353,6 +456,11 @@ async fn sftp_task_loop(
                 local,
                 transfer_id,
             } => {
+                let cancel = Cancel {
+                    cancels,
+                    sent,
+                    transfer_id: Some(transfer_id),
+                };
                 let result = do_download(
                     sftp,
                     &remote,
@@ -365,6 +473,7 @@ async fn sftp_task_loop(
                 )
                 .await
                 .map_err(|e| format!("{e:#}"));
+                cancels.finish_transfer(transfer_id);
                 let _ = event_tx.send(CoreEvent::SftpOpDone { result }).await;
             }
 
@@ -373,6 +482,11 @@ async fn sftp_task_loop(
                 remote,
                 transfer_id,
             } => {
+                let cancel = Cancel {
+                    cancels,
+                    sent,
+                    transfer_id: Some(transfer_id),
+                };
                 let result = do_upload(
                     &local,
                     sftp,
@@ -385,6 +499,7 @@ async fn sftp_task_loop(
                 )
                 .await
                 .map_err(|e| format!("{e:#}"));
+                cancels.finish_transfer(transfer_id);
                 let _ = event_tx.send(CoreEvent::SftpOpDone { result }).await;
             }
 
@@ -425,11 +540,18 @@ async fn sftp_task_loop(
             SftpCommand::WriteText {
                 path,
                 content,
+                expected_version,
                 reply,
             } => {
-                let result = do_write_text(sftp, transfer_options.ssh, &path, &content)
-                    .await
-                    .map_err(|e| format!("{e:#}"));
+                let result = do_write_text(
+                    sftp,
+                    transfer_options,
+                    &mut transfer_channel,
+                    &path,
+                    &content,
+                    expected_version.as_ref(),
+                )
+                .await;
                 let _ = reply.send(result);
             }
 
@@ -583,11 +705,13 @@ fn check_paths(local: &str, remote: &str) -> anyhow::Result<()> {
 /// up to never end.
 const MAX_DEPTH: usize = 64;
 
-/// How many times a manager's transfers were cancelled, and a wake-up for a step
-/// waiting on that.
+/// Per-session and per-transfer cancellation + pause state, paired with a wake-up
+/// notifier for in-flight transfer loops.
 #[derive(Debug, Default)]
 struct Cancels {
     count: AtomicU64,
+    cancelled_ids: Mutex<HashSet<TransferId>>,
+    paused_ids: Mutex<HashSet<TransferId>>,
     changed: Notify,
 }
 
@@ -598,23 +722,94 @@ impl Cancels {
 
     fn bump(&self) {
         self.count.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut paused) = self.paused_ids.lock() {
+            paused.clear();
+        }
         self.changed.notify_waiters();
+    }
+
+    fn cancel_id(&self, id: TransferId) {
+        if let Ok(mut set) = self.cancelled_ids.lock() {
+            set.insert(id);
+        }
+        if let Ok(mut paused) = self.paused_ids.lock() {
+            paused.remove(&id);
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn pause_id(&self, id: TransferId) {
+        if let Ok(mut paused) = self.paused_ids.lock() {
+            paused.insert(id);
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn resume_id(&self, id: TransferId) {
+        if let Ok(mut paused) = self.paused_ids.lock() {
+            paused.remove(&id);
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn is_cancelled(&self, id: TransferId) -> bool {
+        self.cancelled_ids
+            .lock()
+            .map(|set| set.contains(&id))
+            .unwrap_or(false)
+    }
+
+    fn is_paused(&self, id: TransferId) -> bool {
+        self.paused_ids
+            .lock()
+            .map(|set| set.contains(&id))
+            .unwrap_or(false)
+    }
+
+    fn finish_transfer(&self, id: TransferId) {
+        if let Ok(mut set) = self.cancelled_ids.lock() {
+            set.remove(&id);
+        }
+        if let Ok(mut paused) = self.paused_ids.lock() {
+            paused.remove(&id);
+        }
     }
 }
 
-/// Whether the transfer at hand was cancelled: the manager's cancel count has moved
-/// on from the one its command was sent under.
+/// Whether the transfer at hand was cancelled or paused: checks both session-wide
+/// cancel generation and per-transfer id state.
 struct Cancel<'a> {
     cancels: &'a Cancels,
     sent: u64,
+    transfer_id: Option<TransferId>,
 }
 
 impl Cancel<'_> {
     fn check(&self) -> anyhow::Result<()> {
-        if self.cancels.count() == self.sent {
-            Ok(())
-        } else {
-            Err(Cancelled.into())
+        if self.cancels.count() != self.sent {
+            return Err(Cancelled.into());
+        }
+        if let Some(id) = self.transfer_id {
+            if self.cancels.is_cancelled(id) {
+                return Err(Cancelled.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits while this transfer is paused, immediately waking and returning
+    /// `Err(Cancelled)` if it is cancelled during the pause.
+    async fn wait_if_paused(&self) -> anyhow::Result<()> {
+        loop {
+            let changed = self.cancels.changed.notified();
+            self.check()?;
+            let paused = self
+                .transfer_id
+                .is_some_and(|id| self.cancels.is_paused(id));
+            if !paused {
+                return Ok(());
+            }
+            changed.await;
         }
     }
 
@@ -693,14 +888,27 @@ struct TransferOptions<'a> {
     settings: SftpConfig,
 }
 
-/// Session-scoped reusable parallel SFTP channel. Invalidated on error or cancel so
-/// a stalled/desynchronized stream is never reused by subsequent transfers.
+/// Session-scoped reusable auxiliary SFTP channel (shared by parallel transfers and
+/// atomic inline saves). Invalidated on error/cancel or after idle timeout so a
+/// stalled stream is never reused and remote `MaxSessions` slots are returned.
 #[derive(Default)]
 struct TransferChannelCache {
     channel: Option<TransferChannel>,
+    last_used: Option<time::Instant>,
 }
 
 impl TransferChannelCache {
+    fn touch(&mut self) {
+        self.last_used = Some(time::Instant::now());
+    }
+
+    fn idle_deadline(&self) -> Option<time::Instant> {
+        self.channel
+            .as_ref()
+            .and(self.last_used)
+            .map(|t| t + TRANSFER_CHANNEL_IDLE_TIMEOUT)
+    }
+
     async fn acquire(
         &mut self,
         options: TransferOptions<'_>,
@@ -744,21 +952,44 @@ impl TransferChannelCache {
                 }
             }
         }
+        if self.channel.is_some() {
+            self.touch();
+        }
         Ok(self.channel.as_ref())
+    }
+
+    async fn acquire_for_save(
+        &mut self,
+        options: TransferOptions<'_>,
+    ) -> anyhow::Result<&TransferChannel> {
+        if self.channel.is_none() {
+            let ssh = options
+                .ssh
+                .context("Atomic remote saving requires an SSH connection")?;
+            let ch = time::timeout(OPEN_TIMEOUT, TransferChannel::open(ssh, options.settings))
+                .await
+                .context("open SFTP save channel timed out")??;
+            self.channel = Some(ch);
+        }
+        self.touch();
+        Ok(self.channel.as_ref().expect("channel just initialized"))
     }
 
     fn invalidate(&mut self) {
         self.channel = None;
+        self.last_used = None;
     }
 }
 
 /// A transfer-only channel on the existing SSH connection. The high-level client
-/// handles directory browsing, while this channel can issue offset reads/writes in parallel.
+/// handles directory browsing, while this channel can issue offset reads/writes in parallel
+/// and send `posix-rename@openssh.com` for atomic inline saves.
 struct TransferChannel {
     client: RawSftpSession,
     read_bytes: u32,
     write_bytes: u32,
     max_packet_len: Option<u64>,
+    supports_posix_rename: bool,
 }
 
 impl TransferChannel {
@@ -773,6 +1004,10 @@ impl TransferChannel {
     ) -> anyhow::Result<Self> {
         let mut client = RawSftpSession::new(stream);
         let version = client.init().await?;
+        let supports_posix_rename = version
+            .extensions
+            .get(POSIX_RENAME)
+            .is_some_and(|v| v == "1");
         let requested_read = settings.download_chunk_bytes();
         let requested_write = settings.upload_chunk_bytes();
         let mut read_bytes = requested_read.min(COMPATIBLE_READ_BYTES);
@@ -811,6 +1046,7 @@ impl TransferChannel {
             read_bytes,
             write_bytes,
             max_packet_len,
+            supports_posix_rename,
         })
     }
 
@@ -894,7 +1130,11 @@ impl<'a> Progress<'a> {
 
     /// Counts `n` more bytes, telling the frontends when a tick is due.
     async fn advance(&mut self, n: usize) {
-        self.done += n as u64;
+        self.advance_u64(n as u64).await;
+    }
+
+    async fn advance_u64(&mut self, n: u64) {
+        self.done = self.done.saturating_add(n);
         let first_bytes = self.reported == 0 && self.done > 0;
         let reached_total = self.done >= self.total && self.reported < self.total;
         if first_bytes
@@ -962,7 +1202,7 @@ async fn plan_local_tree(
     let mut plan = TreePlan::default();
     let mut stack = vec![(PathBuf::from(root), dst_root.to_string(), mode, 0)];
     while let Some((src, dst, mode, depth)) = stack.pop() {
-        cancel.check()?;
+        cancel.wait_if_paused().await?;
         // Every name on the way is UTF-8, so the path converts losslessly.
         let src_str = src.to_string_lossy().into_owned();
         let mut read_dir = match tokio::fs::read_dir(&src).await {
@@ -1043,7 +1283,7 @@ where
     let mut plan = TreePlan::default();
     let mut stack = vec![(root.to_string(), dst_root.to_path_buf(), mode, 0)];
     while let Some((src, dst, mode, depth)) = stack.pop() {
-        cancel.check()?;
+        cancel.wait_if_paused().await?;
         // A server can answer one listing for ever.
         let listing = tokio::select! {
             listing = list(src.clone()) => listing,
@@ -1101,7 +1341,7 @@ async fn do_download(
 ) -> anyhow::Result<()> {
     check_paths(local, remote)?;
     check_download_name(remote, local)?;
-    cancel.check()?;
+    cancel.wait_if_paused().await?;
 
     // Size, mode and type best-effort: a failed stat downloads as a file, and the open
     // below reports why. Without permissions the type is unknown too.
@@ -1147,7 +1387,7 @@ async fn do_download(
     let plan = plan_remote_tree(list, remote, mode, Path::new(local), cancel, &mut skipped).await?;
     let mut progress = Progress::start(transfer_id, plan.total(), event_tx).await;
     for dir in &plan.dirs {
-        cancel.check()?;
+        cancel.wait_if_paused().await?;
         if let Err(e) = create_local_dir(&dir.dst, dir.mode).await {
             skipped.add(&dir.src, format_args!("create local dir: {e}"));
         }
@@ -1182,7 +1422,7 @@ async fn download_file(
     channel_cache: &mut TransferChannelCache,
     skip_parallel: &mut bool,
 ) -> anyhow::Result<()> {
-    cancel.check()?;
+    cancel.wait_if_paused().await?;
     if !*skip_parallel && file.size > u64::from(COMPATIBLE_READ_BYTES) {
         if let Some(channel) = channel_cache.acquire(options, cancel, "download").await? {
             let result =
@@ -1306,7 +1546,7 @@ async fn write_local(
     let copied = async {
         let mut buf = vec![0u8; COMPATIBLE_READ_BYTES as usize];
         loop {
-            cancel.check()?;
+            cancel.wait_if_paused().await?;
             let n = tokio::select! {
                 n = source.read(&mut buf) => n.context("read remote file")?,
                 () = cancel.cancelled() => return Err(Cancelled.into()),
@@ -1331,7 +1571,7 @@ async fn open_download_destination(
     cancel: &Cancel<'_>,
 ) -> anyhow::Result<tokio::fs::File> {
     // A cancel during the remote open leaves a file already there as it was.
-    cancel.check()?;
+    cancel.wait_if_paused().await?;
     create_local_file(local, mode)
         .await
         .context("create local file")
@@ -1394,7 +1634,7 @@ async fn do_upload(
     channel_cache: &mut TransferChannelCache,
 ) -> anyhow::Result<()> {
     check_paths(local, remote)?;
-    cancel.check()?;
+    cancel.wait_if_paused().await?;
 
     // Follows a symlink: a linked folder the user picked is uploaded as a folder.
     let meta = tokio::fs::metadata(local)
@@ -1429,7 +1669,7 @@ async fn do_upload(
     let plan = plan_local_tree(local, mode, remote, cancel, &mut skipped).await?;
     let mut progress = Progress::start(transfer_id, plan.total(), event_tx).await;
     for dir in &plan.dirs {
-        cancel.check()?;
+        cancel.wait_if_paused().await?;
         if let Err(e) = create_remote_dir(sftp, &dir.dst, dir.mode).await {
             skipped.add(&dir.src, format_args!("{e:#}"));
         }
@@ -1501,40 +1741,237 @@ async fn read_full_chunk(file: &mut tokio::fs::File, max_len: usize) -> std::io:
     Ok(buf)
 }
 
+/// Deterministic temporary upload filename in the same directory as `remote`.
+/// Keeps the destination untouched until transfer completes and lays the groundwork
+/// for resuming interrupted transfers from the `.filepart` offset.
+fn staged_upload_path(remote: &str) -> String {
+    format!("{remote}.filepart")
+}
+
+/// Sends an OpenSSH `posix-rename@openssh.com` request over a `RawSftpSession` for
+/// atomic file replacement on POSIX SFTP servers.
+async fn posix_rename(raw: &RawSftpSession, from: &str, to: &str) -> anyhow::Result<()> {
+    let mut payload = Vec::new();
+    for path in [from, to] {
+        let len = u32::try_from(path.len()).context("remote path is too long")?;
+        payload.extend(len.to_be_bytes());
+        payload.extend(path.as_bytes());
+    }
+    let reply = raw
+        .extended(POSIX_RENAME, payload)
+        .await
+        .context("replace remote file")?;
+    match reply {
+        Packet::Status(status) if status.status_code == StatusCode::Ok => Ok(()),
+        Packet::Status(status) => Err(SftpError::from(status)).context("replace remote file"),
+        _ => anyhow::bail!("Unexpected response to remote file replacement"),
+    }
+}
+
+/// Atomically replaces `remote` with the completed `staged` (`.filepart`) file.
+/// Uses `posix-rename@openssh.com` when supported, direct `rename` for new files,
+/// and a safe backup-and-swap fallback on legacy SFTP servers without `posix-rename`.
+async fn replace_remote_file(
+    sftp: &SftpSession,
+    channel: Option<&TransferChannel>,
+    staged: &str,
+    remote: &str,
+    existed: bool,
+) -> anyhow::Result<()> {
+    if let Some(ch) = channel.filter(|ch| ch.supports_posix_rename) {
+        return posix_rename(&ch.client, staged, remote).await;
+    }
+    if !existed {
+        sftp.rename(staged, remote)
+            .await
+            .context("rename uploaded file")?;
+        return Ok(());
+    }
+    // Some SFTP servers accept standard rename over an existing destination.
+    if sftp.rename(staged, remote).await.is_ok() {
+        return Ok(());
+    }
+    // Fallback for strict SFTP v3 servers without `posix-rename`: move old file aside,
+    // swap staged into place, restore backup if the second rename fails.
+    let backup = format!("{remote}.myssh-bak");
+    let _ = sftp.remove_file(&backup).await;
+    sftp.rename(remote, &backup)
+        .await
+        .context("back up existing remote file before replacement")?;
+    if let Err(err) = sftp.rename(staged, remote).await {
+        let _ = sftp.rename(&backup, remote).await;
+        return Err(err).context("rename uploaded file into place");
+    }
+    let _ = sftp.remove_file(&backup).await;
+    Ok(())
+}
+
+async fn verify_staged_upload_size(
+    sftp: &SftpSession,
+    staged: &str,
+    expected_bytes: u64,
+) -> anyhow::Result<()> {
+    let meta = sftp
+        .metadata(staged)
+        .await
+        .context("verify uploaded temporary file size")?;
+    if let Some(actual) = meta.size {
+        anyhow::ensure!(
+            actual == expected_bytes,
+            "Uploaded file size mismatch: expected {expected_bytes} bytes, server has {actual} bytes"
+        );
+    }
+    Ok(())
+}
+
+fn is_cancelled_err(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Cancelled>().is_some()
+}
+
+async fn read_remote_slice(
+    sftp: &SftpSession,
+    path: &str,
+    offset: u64,
+    len: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let mut file = sftp.open(path).await.context("open remote .filepart")?;
+    file.seek(SeekFrom::Start(offset))
+        .await
+        .context("seek remote .filepart")?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)
+        .await
+        .context("read remote .filepart sample")?;
+    Ok(buf)
+}
+
+async fn read_local_slice(path: &str, offset: u64, len: usize) -> anyhow::Result<Vec<u8>> {
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .context("open local file for resume check")?;
+    file.seek(SeekFrom::Start(offset))
+        .await
+        .context("seek local file for resume check")?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)
+        .await
+        .context("read local file sample")?;
+    Ok(buf)
+}
+
+/// Checks whether a remote `<remote>.filepart` can be safely resumed for `local`.
+/// Applies a tail safety backoff (covering any out-of-order in-flight parallel window)
+/// and verifies both head and tail 64 KiB SHA-256 digests against the local file.
+/// Returns the verified resume byte offset, or `0` to start fresh.
+async fn probe_resumable_upload(
+    sftp: &SftpSession,
+    local: &str,
+    staged: &str,
+    local_size: u64,
+    safety_backoff: u64,
+) -> u64 {
+    if local_size <= u64::from(COMPATIBLE_WRITE_BYTES) {
+        return 0;
+    }
+    let Ok(meta) = sftp.metadata(staged).await else {
+        return 0;
+    };
+    let Some(part_size) = meta.size else {
+        return 0;
+    };
+    if part_size == 0 || part_size >= local_size {
+        return 0;
+    }
+    let candidate = part_size.saturating_sub(safety_backoff);
+    if candidate == 0 {
+        return 0;
+    }
+
+    let head_len = candidate.min(RESUME_VERIFY_SAMPLE_BYTES) as usize;
+    let Ok(remote_head) = read_remote_slice(sftp, staged, 0, head_len).await else {
+        return 0;
+    };
+    let Ok(local_head) = read_local_slice(local, 0, head_len).await else {
+        return 0;
+    };
+    if sha256_hex(&remote_head) != sha256_hex(&local_head) {
+        return 0;
+    }
+
+    if candidate > RESUME_VERIFY_SAMPLE_BYTES {
+        let tail_len = RESUME_VERIFY_SAMPLE_BYTES as usize;
+        let tail_start = candidate - RESUME_VERIFY_SAMPLE_BYTES;
+        let Ok(remote_tail) = read_remote_slice(sftp, staged, tail_start, tail_len).await else {
+            return 0;
+        };
+        let Ok(local_tail) = read_local_slice(local, tail_start, tail_len).await else {
+            return 0;
+        };
+        if sha256_hex(&remote_tail) != sha256_hex(&local_tail) {
+            return 0;
+        }
+    }
+
+    tracing::info!(
+        remote = staged,
+        resume_offset = candidate,
+        part_size,
+        total = local_size,
+        "Resuming interrupted SFTP upload from verified .filepart"
+    );
+    candidate
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload_in_parallel(
     channel: &TransferChannel,
     local: &str,
-    remote: &str,
+    staged: &str,
     mode: Option<u32>,
+    start_offset: u64,
     progress: &mut Progress<'_>,
     cancel: &Cancel<'_>,
     settings: SftpConfig,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     let mut local_file = tokio::fs::File::open(local)
         .await
         .context("open local file for upload")?;
+    if start_offset > 0 {
+        local_file
+            .seek(SeekFrom::Start(start_offset))
+            .await
+            .context("seek local file for resumed upload")?;
+    }
     let attrs = FileAttributes {
         permissions: mode.map(|mode| mode | 0o200),
         ..FileAttributes::empty()
     };
-    let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
+    let flags = if start_offset > 0 {
+        OpenFlags::CREATE | OpenFlags::WRITE
+    } else {
+        OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE
+    };
     let handle = tokio::select! {
-        result = channel.client.open(remote, flags, attrs) =>
-            result.context("create remote file for upload")?.handle,
+        result = channel.client.open(staged, flags, attrs) =>
+            result.context("create temporary remote file for upload")?.handle,
         () = cancel.cancelled() => return Err(Cancelled.into()),
     };
     let chunk_size = channel.write_chunk_size(&handle)?;
     let max_inflight = settings.upload_requests();
 
-    let copied = async {
+    // Contiguous watermark tracks the highest hole-free byte offset confirmed by the server.
+    let mut contiguous_offset = start_offset;
+    let mut max_acked_end = start_offset;
+
+    let copied: anyhow::Result<u64> = async {
         let mut inflight = FuturesUnordered::new();
-        let mut offset = 0u64;
+        let mut acked_ranges: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut offset = start_offset;
         let mut eof = false;
 
         loop {
             while !eof && inflight.len() < max_inflight {
-                cancel.check()?;
+                cancel.wait_if_paused().await?;
                 let data = read_full_chunk(&mut local_file, chunk_size)
                     .await
                     .context("read local file")?;
@@ -1552,12 +1989,12 @@ async fn upload_in_parallel(
                         .write(handle_ref, write_offset, data)
                         .await
                         .context("write remote file")?;
-                    anyhow::Ok(len)
+                    anyhow::Ok((write_offset, len))
                 });
             }
 
             if inflight.is_empty() {
-                return Ok(());
+                return Ok(offset);
             }
 
             let done = tokio::select! {
@@ -1566,27 +2003,44 @@ async fn upload_in_parallel(
                 done = inflight.next() => done,
             };
             if let Some(res) = done {
-                let written = res?;
+                let (write_offset, written) = res?;
+                max_acked_end = max_acked_end.max(write_offset.saturating_add(written as u64));
+                acked_ranges.insert(write_offset, written as u64);
+                while let Some(seg_len) = acked_ranges.remove(&contiguous_offset) {
+                    contiguous_offset = contiguous_offset.saturating_add(seg_len);
+                }
                 progress.advance(written).await;
             }
         }
     }
     .await;
 
-    if copied.is_ok() {
+    if let Ok(written_total) = copied {
         tokio::select! {
             result = channel.client.close(handle) => {
-                result.context("close remote file after upload")?;
+                result.context("close temporary remote file after upload")?;
             }
             () = cancel.cancelled() => return Err(Cancelled.into()),
         }
-        return Ok(());
+        return Ok(written_total);
     }
 
+    let remove_part = copied.as_ref().is_err_and(is_cancelled_err);
     // Bounded: a server that stalled the copy may not answer these either.
+    // On user cancel: remove `.filepart`. On network/I/O error: keep `.filepart`
+    // (best-effort truncating any out-of-order tail past `contiguous_offset`) so
+    // retrying can resume from the verified offset. Never touch `remote`.
     let _ = time::timeout(Duration::from_secs(5), async {
         let _ = channel.client.close(handle).await;
-        let _ = channel.client.remove(remote).await;
+        if remove_part {
+            let _ = channel.client.remove(staged).await;
+        } else if contiguous_offset < max_acked_end {
+            let attrs = FileAttributes {
+                size: Some(contiguous_offset),
+                ..FileAttributes::empty()
+            };
+            let _ = channel.client.setstat(staged, attrs).await;
+        }
     })
     .await;
     copied
@@ -1605,23 +2059,57 @@ async fn upload_file(
     channel_cache: &mut TransferChannelCache,
     skip_parallel: &mut bool,
 ) -> anyhow::Result<()> {
-    cancel.check()?;
+    cancel.wait_if_paused().await?;
+    let staged = staged_upload_path(remote);
+    let existing_meta = sftp.metadata(remote).await.ok();
+    let existed = existing_meta.is_some();
+    // Preserve the existing remote file's mode when overwriting; for new files, use
+    // the local mode with owner write enabled.
+    let effective_mode = existing_meta
+        .as_ref()
+        .and_then(|meta| meta.permissions.map(|m| m & 0o7777))
+        .or_else(|| mode.map(|m| m | 0o200));
+
+    // Back off by one in-flight parallel window so even if a sudden disconnect left
+    // out-of-order tail chunks un-truncated, resume starts strictly before any hole.
+    let safety_backoff = (options.settings.upload_requests() as u64)
+        .saturating_mul(u64::from(options.settings.upload_chunk_bytes()));
+    let start_offset = probe_resumable_upload(sftp, local, &staged, size, safety_backoff).await;
+    if start_offset > 0 {
+        progress.advance_u64(start_offset).await;
+    }
+
     if !*skip_parallel && size > u64::from(COMPATIBLE_WRITE_BYTES) {
         if let Some(channel) = channel_cache.acquire(options, cancel, "upload").await? {
-            let result = upload_in_parallel(
+            let written = upload_in_parallel(
                 channel,
                 local,
-                remote,
-                mode,
+                &staged,
+                effective_mode,
+                start_offset,
                 progress,
                 cancel,
                 options.settings,
             )
             .await;
-            if result.is_err() {
+            let final_result = match written {
+                Ok(written_bytes) => {
+                    let commit = async {
+                        verify_staged_upload_size(sftp, &staged, written_bytes).await?;
+                        replace_remote_file(sftp, Some(channel), &staged, remote, existed).await
+                    }
+                    .await;
+                    if commit.is_err() {
+                        let _ = sftp.remove_file(&staged).await;
+                    }
+                    commit
+                }
+                Err(err) => Err(err),
+            };
+            if final_result.is_err() {
                 channel_cache.invalidate();
             }
-            return result;
+            return final_result;
         }
         *skip_parallel = true;
     }
@@ -1629,25 +2117,40 @@ async fn upload_file(
     let mut local_file = tokio::fs::File::open(local)
         .await
         .context("open local file for upload")?;
-    // A new file gets the source's mode less the server's umask, owner write included
-    // so the next upload can replace it; an existing one keeps its own.
+    if start_offset > 0 {
+        local_file
+            .seek(SeekFrom::Start(start_offset))
+            .await
+            .context("seek local file for resumed upload")?;
+    }
     let attrs = FileAttributes {
-        permissions: mode.map(|mode| mode | 0o200),
+        permissions: effective_mode,
         ..FileAttributes::empty()
     };
-    let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
+    let flags = if start_offset > 0 {
+        OpenFlags::CREATE | OpenFlags::WRITE
+    } else {
+        OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE
+    };
     let mut remote_file = sftp
-        .open_with_flags_and_attributes(remote, flags, attrs)
+        .open_with_flags_and_attributes(&staged, flags, attrs)
         .await
-        .context("create remote file for upload")?;
+        .context("create temporary remote file for upload")?;
+    if start_offset > 0 {
+        remote_file
+            .seek(SeekFrom::Start(start_offset))
+            .await
+            .context("seek temporary remote file for resumed upload")?;
+    }
 
     let mut buf = vec![0u8; COMPATIBLE_WRITE_BYTES as usize];
-    let copied = async {
+    let copied: anyhow::Result<u64> = async {
+        let mut written_total = start_offset;
         loop {
-            cancel.check()?;
+            cancel.wait_if_paused().await?;
             let n = local_file.read(&mut buf).await.context("read local file")?;
             if n == 0 {
-                return Ok(());
+                return Ok(written_total);
             }
             // A stalled server would otherwise hold a cancel until its request times out.
             tokio::select! {
@@ -1656,21 +2159,66 @@ async fn upload_file(
                 }
                 () = cancel.cancelled() => return Err(Cancelled.into()),
             }
+            written_total = written_total.saturating_add(n as u64);
             progress.advance(n).await;
         }
     }
     .await;
 
-    if copied.is_err() {
-        // Bounded: a server that stalled the copy may not answer these either.
-        let _ = time::timeout(Duration::from_secs(5), async {
-            // Closed first, or the handle would close only after the removal.
-            let _ = remote_file.shutdown().await;
-            let _ = sftp.remove_file(remote).await;
-        })
-        .await;
+    let written_bytes = match copied {
+        Ok(total) => total,
+        Err(err) => {
+            let remove_part = is_cancelled_err(&err);
+            // Bounded: a server that stalled the copy may not answer these either.
+            // User cancel removes `.filepart`; network/I/O error keeps `.filepart` for resume.
+            let _ = time::timeout(Duration::from_secs(5), async {
+                let _ = remote_file.shutdown().await;
+                if remove_part {
+                    let _ = sftp.remove_file(&staged).await;
+                }
+            })
+            .await;
+            return Err(err);
+        }
+    };
+
+    remote_file
+        .shutdown()
+        .await
+        .context("close temporary remote file after upload")?;
+
+    let commit = async {
+        verify_staged_upload_size(sftp, &staged, written_bytes).await?;
+        replace_remote_file(
+            sftp,
+            channel_cache.channel.as_ref(),
+            &staged,
+            remote,
+            existed,
+        )
+        .await
     }
-    copied
+    .await;
+    if commit.is_err() {
+        let _ = sftp.remove_file(&staged).await;
+    }
+    commit
+}
+
+fn decode_preview_bytes(mut bytes: Vec<u8>) -> String {
+    if bytes.len() > MAX_PREVIEW_FILE_BYTES {
+        bytes.truncate(MAX_PREVIEW_FILE_BYTES);
+        // Trim any trailing incomplete UTF-8 multi-byte sequence caused by hard byte cut.
+        while !bytes.is_empty() && (bytes[bytes.len() - 1] & 0b1100_0000) == 0b1000_0000 {
+            bytes.pop();
+        }
+        if let Some(&last) = bytes.last() {
+            if last >= 0b1100_0000 {
+                bytes.pop();
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 async fn do_read_preview(
@@ -1678,10 +2226,21 @@ async fn do_read_preview(
     path: &str,
 ) -> anyhow::Result<String> {
     let mut file = sftp.open(path).await.context("open for preview")?;
-    let mut buf = vec![0u8; 4_096];
-    let n = file.read(&mut buf).await.context("read preview bytes")?;
-    buf.truncate(n);
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 32 * 1024];
+    while buf.len() < MAX_PREVIEW_FILE_BYTES {
+        let remaining = MAX_PREVIEW_FILE_BYTES - buf.len();
+        let to_read = remaining.min(chunk.len());
+        let n = file
+            .read(&mut chunk[..to_read])
+            .await
+            .context("read preview bytes")?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(decode_preview_bytes(buf))
 }
 
 fn decode_editable_text(bytes: Vec<u8>) -> anyhow::Result<String> {
@@ -1695,14 +2254,19 @@ fn decode_editable_text(bytes: Vec<u8>) -> anyhow::Result<String> {
         .map_err(|_| anyhow::anyhow!("File is not valid UTF-8 and cannot be edited online"))
 }
 
-async fn do_read_text(
+async fn read_remote_editable_bytes(
     sftp: &russh_sftp::client::SftpSession,
     path: &str,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(Vec<u8>, Option<i64>)> {
     let mut file = sftp
         .open(path)
         .await
         .context("open remote file for editing")?;
+    let mtime = file
+        .metadata()
+        .await
+        .ok()
+        .and_then(|meta| meta.mtime.map(i64::from));
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 32 * 1024];
     loop {
@@ -1715,36 +2279,56 @@ async fn do_read_text(
             anyhow::bail!("File exceeds the 1 MiB online editing limit");
         }
     }
-    decode_editable_text(buf)
+    Ok((buf, mtime))
+}
+
+async fn do_read_text(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+) -> anyhow::Result<EditableTextFile> {
+    let (buf, mtime) = read_remote_editable_bytes(sftp, path).await?;
+    let size = buf.len() as u64;
+    let digest = sha256_hex(&buf);
+    let content = decode_editable_text(buf)?;
+    Ok(EditableTextFile {
+        content,
+        version: EditableFileVersion {
+            size,
+            mtime,
+            digest,
+        },
+    })
 }
 
 async fn do_write_text(
     sftp: &SftpSession,
-    ssh: Option<&SshSession>,
+    transfer_options: TransferOptions<'_>,
+    transfer_channel: &mut TransferChannelCache,
     path: &str,
     content: &str,
-) -> anyhow::Result<()> {
+    expected_version: Option<&EditableFileVersion>,
+) -> Result<(), WriteTextError> {
     let bytes = content.as_bytes();
-    anyhow::ensure!(
-        bytes.len() <= MAX_EDIT_FILE_BYTES,
-        "File exceeds the 1 MiB online editing limit"
-    );
-    let ssh = ssh.context("Atomic remote saving requires an SSH connection")?;
-    let raw = time::timeout(OPEN_TIMEOUT, async {
-        let raw = RawSftpSession::new(ssh.open_sftp_channel().await?);
-        let version = raw.init().await.context("initialize SFTP for saving")?;
-        anyhow::ensure!(
-            version
-                .extensions
-                .get(POSIX_RENAME)
-                .is_some_and(|v| v == "1"),
-            "This SFTP server does not support atomic file replacement"
-        );
-        Ok::<_, anyhow::Error>(raw)
-    })
-    .await
-    .context("open SFTP save channel timed out")??;
-    write_remote_text_atomically(sftp, &raw, path, bytes).await
+    if bytes.len() > MAX_EDIT_FILE_BYTES {
+        return Err(WriteTextError::Other(
+            "File exceeds the 1 MiB online editing limit".to_string(),
+        ));
+    }
+    let ch = transfer_channel
+        .acquire_for_save(transfer_options)
+        .await
+        .map_err(|e| WriteTextError::Other(format!("{e:#}")))?;
+    if !ch.supports_posix_rename {
+        return Err(WriteTextError::Other(
+            "This SFTP server does not support atomic file replacement".to_string(),
+        ));
+    }
+    let result =
+        write_remote_text_atomically(sftp, &ch.client, path, bytes, expected_version).await;
+    if matches!(result, Err(WriteTextError::Other(_))) {
+        transfer_channel.invalidate();
+    }
+    result
 }
 
 async fn write_remote_text_atomically(
@@ -1752,27 +2336,53 @@ async fn write_remote_text_atomically(
     raw: &RawSftpSession,
     path: &str,
     bytes: &[u8],
-) -> anyhow::Result<()> {
+    expected_version: Option<&EditableFileVersion>,
+) -> Result<(), WriteTextError> {
+    let map_err = |e: anyhow::Error| WriteTextError::Other(format!("{e:#}"));
     // Resolve symlinks so replacing the target keeps the link itself in place.
     let target = sftp
         .canonicalize(path)
         .await
-        .context("resolve remote file")?;
-    let original = sftp.metadata(&target).await.context("stat remote file")?;
-    anyhow::ensure!(
-        original.is_regular(),
-        "Only regular files can be edited online"
-    );
+        .context("resolve remote file")
+        .map_err(map_err)?;
+    let original = sftp
+        .metadata(&target)
+        .await
+        .context("stat remote file")
+        .map_err(map_err)?;
+    if !original.is_regular() {
+        return Err(WriteTextError::Other(
+            "Only regular files can be edited online".to_string(),
+        ));
+    }
+    if let Some(expected) = expected_version {
+        let current_size = original.size.unwrap_or(0);
+        let current_mtime = original.mtime.map(i64::from);
+        if version_meta_changed(expected, current_size, current_mtime) {
+            return Err(WriteTextError::Conflict);
+        }
+        if needs_digest_verification(expected, current_mtime) {
+            let (live_bytes, _) = read_remote_editable_bytes(sftp, &target)
+                .await
+                .map_err(map_err)?;
+            if sha256_hex(&live_bytes) != expected.digest {
+                return Err(WriteTextError::Conflict);
+            }
+        }
+    }
     // Require the same permission to modify the file as an in-place write.
     sftp.open_with_flags(&target, OpenFlags::WRITE)
         .await
-        .context("check remote file is writable")?
+        .context("check remote file is writable")
+        .map_err(map_err)?
         .shutdown()
         .await
-        .context("close remote file")?;
+        .context("close remote file")
+        .map_err(map_err)?;
     let (directory, _) = target
         .rsplit_once('/')
-        .context("remote file has no parent")?;
+        .context("remote file has no parent")
+        .map_err(map_err)?;
     let sequence = EDIT_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1791,8 +2401,9 @@ async fn write_remote_text_atomically(
             attributes,
         )
         .await
-        .context("create temporary remote file")?;
-    let result = async {
+        .context("create temporary remote file")
+        .map_err(map_err)?;
+    let result: anyhow::Result<()> = async {
         file.write_all(bytes)
             .await
             .context("write temporary remote file")?;
@@ -1813,28 +2424,14 @@ async fn write_remote_text_atomically(
         file.shutdown()
             .await
             .context("close temporary remote file")?;
-        let mut payload = Vec::new();
-        for path in [&staged, &target] {
-            let len = u32::try_from(path.len()).context("remote path is too long")?;
-            payload.extend(len.to_be_bytes());
-            payload.extend(path.as_bytes());
-        }
-        let reply = raw
-            .extended(POSIX_RENAME, payload)
-            .await
-            .context("replace remote file")?;
-        match reply {
-            Packet::Status(status) if status.status_code == StatusCode::Ok => Ok(()),
-            Packet::Status(status) => Err(SftpError::from(status)).context("replace remote file"),
-            _ => anyhow::bail!("Unexpected response to remote file replacement"),
-        }
+        posix_rename(raw, &staged, &target).await
     }
     .await;
     if result.is_err() {
         drop(file);
         let _ = sftp.remove_file(staged).await;
     }
-    result
+    result.map_err(map_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -1940,24 +2537,38 @@ pub async fn preview_local_file(path: &str) -> anyhow::Result<String> {
     let mut file = tokio::fs::File::open(path)
         .await
         .context("open local file for preview")?;
-    let mut buf = vec![0u8; 4_096];
-    let n = file
-        .read(&mut buf)
-        .await
-        .context("read local preview bytes")?;
-    buf.truncate(n);
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 32 * 1024];
+    while buf.len() < MAX_PREVIEW_FILE_BYTES {
+        let remaining = MAX_PREVIEW_FILE_BYTES - buf.len();
+        let to_read = remaining.min(chunk.len());
+        let n = file
+            .read(&mut chunk[..to_read])
+            .await
+            .context("read local preview bytes")?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(decode_preview_bytes(buf))
 }
 
-/// Reads a full local UTF-8 text file (up to `MAX_EDIT_FILE_BYTES`) for inline editing.
+/// Reads a full local UTF-8 text file (up to `MAX_EDIT_FILE_BYTES`) for inline editing,
+/// returning both the text and its version fingerprint for optimistic conflict detection.
 ///
 /// # Errors
 /// Returns an error if the file cannot be read, exceeds 1 MiB, contains NUL bytes,
 /// or is not valid UTF-8.
-pub async fn read_local_text_file(path: &str) -> anyhow::Result<String> {
+pub async fn read_local_text_file(path: &str) -> anyhow::Result<EditableTextFile> {
     let mut file = tokio::fs::File::open(path)
         .await
         .context("open local file for editing")?;
+    let mtime = file
+        .metadata()
+        .await
+        .ok()
+        .and_then(|meta| unix_secs(meta.modified()));
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 32 * 1024];
     loop {
@@ -1970,63 +2581,115 @@ pub async fn read_local_text_file(path: &str) -> anyhow::Result<String> {
             anyhow::bail!("File exceeds the 1 MiB online editing limit");
         }
     }
-    decode_editable_text(buf)
+    let size = buf.len() as u64;
+    let digest = sha256_hex(&buf);
+    let content = decode_editable_text(buf)?;
+    Ok(EditableTextFile {
+        content,
+        version: EditableFileVersion {
+            size,
+            mtime,
+            digest,
+        },
+    })
 }
 
 /// Overwrites a local UTF-8 text file from inline editing (up to `MAX_EDIT_FILE_BYTES`).
-///
-/// # Errors
-/// Returns an error if `content` exceeds 1 MiB or cannot be written.
-pub async fn write_local_text_file(path: &str, content: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        content.len() <= MAX_EDIT_FILE_BYTES,
-        "File exceeds the 1 MiB online editing limit"
-    );
+/// When `expected_version` is `Some`, fails with [`WriteTextError::Conflict`] if the
+/// file changed on disk since it was loaded.
+pub async fn write_local_text_file(
+    path: &str,
+    content: &str,
+    expected_version: Option<EditableFileVersion>,
+) -> Result<(), WriteTextError> {
+    if content.len() > MAX_EDIT_FILE_BYTES {
+        return Err(WriteTextError::Other(
+            "File exceeds the 1 MiB online editing limit".to_string(),
+        ));
+    }
     let path = PathBuf::from(path);
     let content = content.to_owned();
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> Result<(), WriteTextError> {
         use std::io::Write;
+        let map_err = |e: anyhow::Error| WriteTextError::Other(format!("{e:#}"));
 
         let (target, permissions) = match std::fs::canonicalize(&path) {
             Ok(target) => {
-                let metadata = target.metadata().context("stat local file")?;
-                anyhow::ensure!(
-                    metadata.is_file(),
-                    "Only regular files can be edited online"
-                );
+                let metadata = target
+                    .metadata()
+                    .context("stat local file")
+                    .map_err(map_err)?;
+                if !metadata.is_file() {
+                    return Err(WriteTextError::Other(
+                        "Only regular files can be edited online".to_string(),
+                    ));
+                }
+                if let Some(expected) = expected_version.as_ref() {
+                    let current_size = metadata.len();
+                    let current_mtime = unix_secs(metadata.modified());
+                    if version_meta_changed(expected, current_size, current_mtime) {
+                        return Err(WriteTextError::Conflict);
+                    }
+                    if needs_digest_verification(expected, current_mtime) {
+                        let live = std::fs::read(&target)
+                            .context("verify local file contents")
+                            .map_err(map_err)?;
+                        if sha256_hex(&live) != expected.digest {
+                            return Err(WriteTextError::Conflict);
+                        }
+                    }
+                }
                 std::fs::OpenOptions::new()
                     .write(true)
                     .open(&target)
-                    .context("check local file is writable")?;
+                    .context("check local file is writable")
+                    .map_err(map_err)?;
                 (target, Some(metadata.permissions()))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (path, None),
-            Err(error) => return Err(error).context("resolve local file"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if expected_version.is_some() {
+                    return Err(WriteTextError::Conflict);
+                }
+                (path, None)
+            }
+            Err(error) => {
+                return Err(WriteTextError::Other(format!(
+                    "{:#}",
+                    anyhow::Error::from(error).context("resolve local file")
+                )));
+            }
         };
         let directory = target
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let mut staged =
-            tempfile::NamedTempFile::new_in(directory).context("create temporary local file")?;
+        let mut staged = tempfile::NamedTempFile::new_in(directory)
+            .context("create temporary local file")
+            .map_err(map_err)?;
         staged
             .write_all(content.as_bytes())
-            .context("write temporary local file")?;
+            .context("write temporary local file")
+            .map_err(map_err)?;
         if let Some(permissions) = permissions {
             staged
                 .as_file()
                 .set_permissions(permissions)
-                .context("preserve local file permissions")?;
+                .context("preserve local file permissions")
+                .map_err(map_err)?;
         }
         staged
             .as_file()
             .sync_all()
-            .context("flush temporary local file")?;
-        staged.persist(target).context("replace local file")?;
+            .context("flush temporary local file")
+            .map_err(map_err)?;
+        staged
+            .persist(target)
+            .context("replace local file")
+            .map_err(map_err)?;
         Ok(())
     })
     .await
-    .context("local file save task failed")?
+    .map_err(|e| WriteTextError::Other(format!("local file save task failed: {e}")))?
 }
 
 #[cfg(test)]
@@ -2063,7 +2726,11 @@ mod tests {
     }
 
     fn no_cancel(cancels: &Cancels) -> Cancel<'_> {
-        Cancel { cancels, sent: 0 }
+        Cancel {
+            cancels,
+            sent: 0,
+            transfer_id: None,
+        }
     }
 
     fn attrs(permissions: u32, size: u64) -> FileAttributes {
@@ -2389,6 +3056,7 @@ mod tests {
             Cancel {
                 cancels: &cancels,
                 sent,
+                transfer_id: None,
             }
             .check()
             .is_err_and(|e| e.is::<Cancelled>())
@@ -2932,7 +3600,7 @@ mod tests {
         std::fs::write(&target, "old").expect("write target");
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o751))
             .expect("set target mode");
-        write_remote_text_atomically(&sftp, &raw, target.to_str().unwrap(), b"new")
+        write_remote_text_atomically(&sftp, &raw, target.to_str().unwrap(), b"new", None)
             .await
             .expect("save edited text");
         assert_eq!(std::fs::read(&target).expect("read target"), b"new");
@@ -2956,11 +3624,11 @@ mod tests {
         let target = dir.path().join("app.yml");
         std::fs::write(&target, "old").expect("write target");
         let result =
-            write_remote_text_atomically(&sftp, &raw, target.to_str().unwrap(), b"new").await;
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("replace remote file"));
+            write_remote_text_atomically(&sftp, &raw, target.to_str().unwrap(), b"new", None).await;
+        match result.unwrap_err() {
+            WriteTextError::Other(msg) => assert!(msg.contains("replace remote file"), "{msg}"),
+            WriteTextError::Conflict => panic!("unexpected conflict"),
+        }
         assert_eq!(std::fs::read(&target).expect("read target"), b"old");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -3356,11 +4024,11 @@ mod tests {
         let path = dir.path().join("app.yml");
         let path_str = path.to_string_lossy().into_owned();
 
-        write_local_text_file(&path_str, "server:\n  port: 8080\n")
+        write_local_text_file(&path_str, "server:\n  port: 8080\n", None)
             .await
             .expect("write");
         assert_eq!(
-            read_local_text_file(&path_str).await.expect("read"),
+            read_local_text_file(&path_str).await.expect("read").content,
             "server:\n  port: 8080\n"
         );
 

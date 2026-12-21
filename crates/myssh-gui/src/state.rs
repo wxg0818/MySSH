@@ -640,7 +640,7 @@ impl GuiState {
         manager.try_send(cmd).map_err(|e| e.to_string())
     }
 
-    /// Cancel the transfer a live SFTP session is running; unknown ids are a no-op.
+    /// Cancel every transfer a live SFTP session is running; unknown ids are a no-op.
     pub fn cancel_sftp(&self, session_id: SessionId) {
         if let Some(manager) = self
             .sftp
@@ -649,6 +649,42 @@ impl GuiState {
             .get(&session_id)
         {
             manager.cancel();
+        }
+    }
+
+    /// Cancel a single transfer without affecting other queued transfers in this session.
+    pub fn cancel_sftp_transfer(&self, session_id: SessionId, transfer_id: TransferId) {
+        if let Some(manager) = self
+            .sftp
+            .lock()
+            .expect("sftp lock poisoned")
+            .get(&session_id)
+        {
+            manager.cancel_transfer(transfer_id);
+        }
+    }
+
+    /// Pause a single transfer at its next chunk/file boundary.
+    pub fn pause_sftp_transfer(&self, session_id: SessionId, transfer_id: TransferId) {
+        if let Some(manager) = self
+            .sftp
+            .lock()
+            .expect("sftp lock poisoned")
+            .get(&session_id)
+        {
+            manager.pause_transfer(transfer_id);
+        }
+    }
+
+    /// Resume a previously paused transfer.
+    pub fn resume_sftp_transfer(&self, session_id: SessionId, transfer_id: TransferId) {
+        if let Some(manager) = self
+            .sftp
+            .lock()
+            .expect("sftp lock poisoned")
+            .get(&session_id)
+        {
+            manager.resume_transfer(transfer_id);
         }
     }
 

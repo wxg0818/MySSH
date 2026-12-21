@@ -32,6 +32,7 @@
   import { displayHostname, streamerMode } from '$lib/stores/streamer';
   import { Icon, StatusDot } from '$lib/theme';
   import { contentFullscreen } from '$lib/stores/ui';
+  import { terminalSync } from '$lib/stores/terminalSync';
   import { availableTrackWidthPx, shouldUseCompactTabs } from './sessionBarLayout';
   import GlobalFullscreenToggle from './GlobalFullscreenToggle.svelte';
   import { shellCopy } from './shellCopy';
@@ -230,6 +231,18 @@
       if (!liveIds.has(id)) delete tabElements[id];
     }
   });
+
+  /** How many panes in this tab participate in the active terminal sync group. */
+  function syncedPaneCount(id: number): number {
+    if ($terminalSync.phase === 'idle') return 0;
+    const layout = $paneLayouts.get(String(id));
+    if (!layout) return $terminalSync.memberIds.has(id) ? 1 : 0;
+    let count = 0;
+    for (const leaf of listLeaves(layout.root)) {
+      if ($terminalSync.memberIds.has(leaf.sessionId)) count += 1;
+    }
+    return count;
+  }
 
   /** How many panes the tab at `id` holds: its split group's leaves, or 1. */
   function paneCount(id: number): number {
@@ -437,7 +450,7 @@
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     bind:clientWidth={barWidth}
-    class="relative z-30 flex h-[var(--sessionbar-h)] min-h-6 shrink-0 items-stretch bg-bg
+    class="relative z-[45] flex h-[var(--sessionbar-h)] min-h-6 shrink-0 items-stretch bg-bg
       {$contentFullscreen ? 'justify-end' : ''}
       {$sessions.length > 0 && !$contentFullscreen ? 'border-b border-default' : ''}"
     style:width={sidePanelOpen ? `calc(100% - ${sidePanelWidth}%)` : undefined}
@@ -519,6 +532,17 @@
                 {#if panes > 1}
                   <span class="shrink-0 rounded-full px-1 py-0.5 text-[10px] font-semibold leading-none bg-primary-soft text-primary" title="分屏 {panes} 个窗格">{panes}</span>
                 {/if}
+                {@const syncCount = syncedPaneCount(s.id)}
+                {#if syncCount > 0}
+                  <span
+                    class="shrink-0 rounded-full px-1 py-0.5 font-mono text-[10px] font-semibold leading-none {$terminalSync.phase === 'paused'
+                      ? 'bg-surface-inset text-muted'
+                      : 'bg-status-warn/15 text-status-warn'}"
+                    title={$shellCopy.terminalSync.title}
+                  >
+                    🔗{syncCount > 1 ? syncCount : ''}
+                  </span>
+                {/if}
               {:else}
                 <!-- Normal mode: the host name alone, the tab as wide as it needs
                      (up to its cap); the hover tooltip below still escalates to
@@ -529,6 +553,17 @@
                 {#if panes > 1}
                   <!-- 分屏 N (2026-12-11): this tab holds a split of N panes. -->
                   <span class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none bg-primary-soft text-primary">分屏 {panes}</span>
+                {/if}
+                {@const syncCount = syncedPaneCount(s.id)}
+                {#if syncCount > 0}
+                  <span
+                    class="shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none {$terminalSync.phase === 'paused'
+                      ? 'bg-surface-inset text-muted'
+                      : 'bg-status-warn/15 text-status-warn'}"
+                    title={$shellCopy.terminalSync.title}
+                  >
+                    🔗{syncCount > 1 ? syncCount : ''}
+                  </span>
                 {/if}
               {/if}
             </button>

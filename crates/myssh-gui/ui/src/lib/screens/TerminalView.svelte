@@ -5,13 +5,13 @@
   // bytes use a per-session WebSocket. Resizes use a terminal command, and the
   // theme follows the live theme store (§5.1).
   import '@xterm/xterm/css/xterm.css';
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
   import { fade } from 'svelte/transition';
   import { get } from 'svelte/store';
   import type { Terminal } from '@xterm/xterm';
   import type { FitAddon } from '@xterm/addon-fit';
   import { theme } from '$lib/stores/theme';
-  import { xtermTheme } from '$lib/theme/terminalTheme';
+  import { searchDecorations, xtermTheme } from '$lib/theme/terminalTheme';
   import { sessions, type Session } from '$lib/stores/sessions';
   import { hosts } from '$lib/stores/hosts';
   import { canCyclePanes, closeSession, reconnectSession } from '$lib/stores/navigation';
@@ -25,8 +25,8 @@
   import { lastError } from '$lib/stores/notifications';
   import { dialogs } from '$lib/stores/dialogs';
   import { palette } from '$lib/stores/palette';
-  import { isStreamerChord, paneCycleStep } from '$lib/stores/ui';
-  import { outputHighlight } from '$lib/stores/settings';
+  import { isStreamerChord, isSyncChord, paneCycleStep } from '$lib/stores/ui';
+  import { outputHighlight, terminalScrollback } from '$lib/stores/settings';
   import { compiledHighlightRules } from '$lib/stores/highlightRules';
   import { OutputHighlighter } from './terminalHighlight';
   import { shellCopy } from '$lib/components/shellCopy';
@@ -37,7 +37,10 @@
     wouldRunLines
   } from '$lib/stores/terminalInput';
   import { activeEntity } from '$lib/stores/activeEntity';
-  import { maskText } from '$lib/stores/streamer';
+  import { maskText, streamerMode } from '$lib/stores/streamer';
+  import { terminalSync } from '$lib/stores/terminalSync';
+  import { isSensitivePrompt, looksLikeShellPrompt } from './terminalSensitive';
+  import { wrapForTerminalPaste } from './terminalSyncInput';
   import { Icon } from '$lib/theme';
   import {
     terminalOpen,
@@ -48,6 +51,30 @@
   } from '$lib/ipc/commands';
   import { shouldFadeTop } from './terminalFade';
   import { DEFAULT_PANEL_WIDTH } from './sftpPanel';
+  import {
+    defaultHomeDir,
+    isCdErrorOutput,
+    parseCdCommand,
+    parseOsc633Cwd,
+    parseOsc7Path,
+    parsePromptCwd,
+    resolveCdTarget
+  } from './terminalCwd';
+  import TerminalSearchBar from '$lib/components/TerminalSearchBar.svelte';
+  import {
+    isSearchChord,
+    loadSearchOptions,
+    registerTerminalSearchOpener,
+    saveSearchOptions,
+    searchStep,
+    seedFromSelection,
+    type SearchOptionsState
+  } from './terminalSearch';
+  import {
+    TerminalSearchController,
+    type SearchErrorCode
+  } from './terminalSearchController';
+  import type { AltHighlightSegment } from './terminalSearchBuffer';
   import { chunkBytes, closesEndedTab, isCopyShortcut, layoutFallback } from './terminalInput';
   import { isMac } from '$lib/platform';
   import {
@@ -268,6 +295,12 @@
 
   let terminalFrame: HTMLDivElement;
   let historyKey = '';
+  let terminalHomeDir = '/';
+  let currentCwd = '/';
+  let prevCwd: string | null = null;
+  let cwdBaselineSet = false;
+  let pendingCdTarget: string | null = null;
+  let pendingCdTimer: ReturnType<typeof setTimeout> | undefined;
   let lineState: CommandLineState = emptyCommandLine();
   let shellPrompt = true;
   let outputTail = '';
@@ -310,6 +343,7 @@
       !active ||
       !frontendReady ||
       !keyboardFree() ||
+      searchOpen ||
       !shellPrompt ||
       lineState.sensitive ||
       !lineState.known ||
@@ -356,6 +390,32 @@
     };
   }
 
+  function clearPendingCd(): void {
+    pendingCdTarget = null;
+    if (pendingCdTimer !== undefined) {
+      clearTimeout(pendingCdTimer);
+      pendingCdTimer = undefined;
+    }
+  }
+
+  function commitCwd(next: string, notify = true): void {
+    cwdBaselineSet = true;
+    if (next === currentCwd) return;
+    prevCwd = currentCwd;
+    currentCwd = next;
+    if (notify) {
+      sessions.setTerminalCwd(session.id, next);
+    }
+  }
+
+  function clearSyncSensitive(): void {
+    awaitingSensitiveExit = false;
+    if (syncSensitive) {
+      syncSensitive = false;
+      terminalSync.setSensitive(session.id, false);
+    }
+  }
+
   function observeOutput(bytes: Uint8Array): void {
     // Only the trailing bytes can match PASSWORD_PROMPT (last 80 chars of outputTail).
     // Skipping the rest avoids decoding/regex-scanning 32KB+ log bursts on the UI thread.
@@ -363,9 +423,38 @@
     const text = outputDecoder.decode(tailBytes, { stream: bytes.length <= 512 });
     const plain = text.replace(ANSI_OSC, '').replace(ANSI_CSI, '').replace(/[\r\n]+/g, '\n');
     outputTail = `${outputTail}${plain}`.slice(-512);
-    if (PASSWORD_PROMPT.test(outputTail)) {
+    if (PASSWORD_PROMPT.test(outputTail) || isSensitivePrompt(outputTail)) {
       lineState = { ...lineState, sensitive: true };
+      syncSensitive = true;
+      awaitingSensitiveExit = false;
+      terminalSync.setSensitive(session.id, true);
       resetSuggestions();
+      return;
+    }
+    if (syncSensitive && awaitingSensitiveExit && plain.trim().length > 0) {
+      clearSyncSensitive();
+    }
+    if (pendingCdTarget && isCdErrorOutput(plain)) {
+      clearPendingCd();
+      return;
+    }
+    if (!inAlternateScreen()) {
+      const lastLine = outputTail.split('\n').at(-1) ?? '';
+      const promptPath = parsePromptCwd(lastLine, terminalHomeDir);
+      if (syncSensitive && (promptPath || looksLikeShellPrompt(lastLine))) {
+        clearSyncSensitive();
+      }
+      if (promptPath) {
+        if (pendingCdTarget) {
+          clearPendingCd();
+          commitCwd(promptPath, true);
+        } else if (!cwdBaselineSet) {
+          // Record the initial login prompt as baseline without jumping SFTP on connect.
+          commitCwd(promptPath, false);
+        } else if (promptPath !== currentCwd) {
+          commitCwd(promptPath, true);
+        }
+      }
     }
   }
 
@@ -378,9 +467,29 @@
     if (historyKey) {
       for (const command of result.submitted) recordCommand(historyKey, command);
     }
-    if (result.submitted.length || result.cancelled) {
+    if (result.submitted.length > 0 && !lineState.sensitive && !inAlternateScreen()) {
+      for (const command of result.submitted) {
+        const target = parseCdCommand(command);
+        if (!target) continue;
+        const resolved = resolveCdTarget(currentCwd, target, terminalHomeDir, prevCwd);
+        if (!resolved) continue;
+        clearPendingCd();
+        pendingCdTarget = resolved;
+        pendingCdTimer = setTimeout(() => {
+          const next = pendingCdTarget;
+          clearPendingCd();
+          if (!destroyed && next && !isCdErrorOutput(outputTail)) {
+            commitCwd(next, true);
+          }
+        }, 250);
+      }
+    }
+    if (result.submitted.length || result.cancelled || data.includes('\r') || data.includes('\n')) {
       outputTail = '';
       shellPrompt = true;
+      if (syncSensitive) {
+        awaitingSensitiveExit = true;
+      }
     }
     if (suggestionSuppressed) {
       suggestionSuppressed = false;
@@ -391,6 +500,13 @@
   }
 
   function observeShellMarker(data: string): boolean {
+    const osc633Cwd = parseOsc633Cwd(data);
+    if (osc633Cwd) {
+      const hadPendingCd = pendingCdTarget !== null;
+      clearPendingCd();
+      commitCwd(osc633Cwd, cwdBaselineSet || hadPendingCd);
+      return true;
+    }
     const marker = data.split(';', 1)[0];
     if (marker === 'E') {
       const encoded = data.slice(2).split(';', 1)[0] ?? '';
@@ -403,6 +519,7 @@
         known: true,
         sensitive: false
       };
+      clearSyncSensitive();
       return true;
     }
     if (marker === 'C' && exactShellCommand) {
@@ -413,6 +530,7 @@
       shellPrompt = true;
       exactShellCommand = undefined;
       lineState = emptyCommandLine();
+      clearSyncSensitive();
       resetSuggestions();
     } else if (marker === 'C') {
       shellPrompt = false;
@@ -524,7 +642,9 @@
    *  or fail to suppress -- `term.focus()` here is simply the last word. No
    *  `preventDefault()` needed for that same reason. */
   function focusOnBlankPaneClick(e: MouseEvent): void {
-    if (e.target instanceof Element && e.target.closest('.xterm')) return;
+    if (e.target instanceof Element && e.target.closest('.xterm, [data-terminal-search]')) {
+      return;
+    }
     if (!focused || !keyboardFree() || ended()) return;
     term?.focus();
   }
@@ -539,18 +659,183 @@
   let container: HTMLDivElement;
   let term: Terminal | undefined;
   let fitAddon: FitAddon | undefined;
+  let searchController: TerminalSearchController | undefined;
   let termId: number | undefined;
   let ws: WebSocket | undefined;
   let destroyed = false;
   let pendingOutputChunks: Uint8Array[] = [];
   let pendingOutputBytes = 0;
   let outputFlushTimer: ReturnType<typeof setTimeout> | undefined;
+  let searchOpen = $state(false);
+  let searchQuery = $state('');
+  let searchOptions = $state<SearchOptionsState>(loadSearchOptions());
+  let searchPending = $state(false);
+  let searchResultIndex = $state(-1);
+  let searchResultCount = $state(0);
+  let searchError = $state<SearchErrorCode | null>(null);
+  let searchAltScreen = $state(false);
+  let searchMatchLost = $state(false);
+  let searchAltHighlights = $state<AltHighlightSegment[]>([]);
+  let searchAltOverlayRect = $state<{
+    left: number;
+    top: number;
+    cellWidth: number;
+    cellHeight: number;
+  } | null>(null);
+  let searchHighlightUnavailable = $state(false);
+  let searchBarFocused = false;
+  let searchInput: HTMLInputElement | undefined;
+  let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+  let unregisterSearchOpener: (() => void) | undefined;
+  let streamerUnsub: (() => void) | undefined;
+
+  function measureAltOverlay(): void {
+    if (!term || !terminalFrame || !container) {
+      searchAltOverlayRect = null;
+      searchHighlightUnavailable = searchAltScreen && searchAltHighlights.length > 0;
+      return;
+    }
+    const screen = container.querySelector('.xterm-screen') as HTMLElement | null;
+    if (!screen) {
+      searchAltOverlayRect = null;
+      searchHighlightUnavailable = searchAltScreen && searchAltHighlights.length > 0;
+      return;
+    }
+    const frameRect = terminalFrame.getBoundingClientRect();
+    const screenRect = screen.getBoundingClientRect();
+    if (screenRect.width <= 0 || screenRect.height <= 0 || term.cols <= 0 || term.rows <= 0) {
+      searchAltOverlayRect = null;
+      searchHighlightUnavailable = searchAltScreen && searchAltHighlights.length > 0;
+      return;
+    }
+    searchAltOverlayRect = {
+      left: screenRect.left - frameRect.left,
+      top: screenRect.top - frameRect.top,
+      cellWidth: screenRect.width / term.cols,
+      cellHeight: screenRect.height / term.rows
+    };
+    searchHighlightUnavailable = false;
+  }
+
+  function clearSearchTimers(): void {
+    if (searchDebounceTimer !== undefined) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = undefined;
+    }
+  }
+
+  function ensureSearchController(): TerminalSearchController | undefined {
+    if (!term || destroyed) return undefined;
+    if (!searchController) {
+      searchController = new TerminalSearchController(
+        term,
+        () => searchDecorations(get(theme)),
+        (next) => {
+          searchPending = next.searching;
+          searchResultIndex = next.resultIndex;
+          searchResultCount = next.resultCount;
+          searchError = next.error;
+          searchMatchLost = next.matchLost;
+          searchAltHighlights = next.altHighlights;
+          if (next.altHighlights.length > 0) {
+            measureAltOverlay();
+          } else {
+            searchHighlightUnavailable = false;
+          }
+        }
+      );
+    }
+    return searchController;
+  }
+
+  function runSearch(mode: 'initial' | 'refresh' = 'initial', pendingStep: -1 | 0 | 1 = 0): void {
+    clearSearchTimers();
+    if (!searchOpen) return;
+    const ctrl = ensureSearchController();
+    ctrl?.search(searchQuery, searchOptions, mode, pendingStep);
+  }
+
+  function scheduleSearch(query: string): void {
+    searchQuery = query;
+    clearSearchTimers();
+    if (!query) {
+      runSearch('initial');
+      return;
+    }
+    // Show "Searching…" during debounce so typing never flashes stale "No results".
+    searchPending = true;
+    searchError = null;
+    const delay = searchOptions.regex ? 300 : 120;
+    searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = undefined;
+      runSearch('initial');
+    }, delay);
+  }
+
+  function stepSearch(direction: -1 | 1): void {
+    if (searchDebounceTimer !== undefined) {
+      runSearch('initial', direction);
+      return;
+    }
+    searchController?.step(direction);
+  }
+
+  function toggleSearchOption(key: keyof SearchOptionsState): void {
+    searchOptions = { ...searchOptions, [key]: !searchOptions[key] };
+    saveSearchOptions(searchOptions);
+    if (searchQuery) runSearch('initial');
+  }
+
+  function openSearch(): void {
+    if (!term || !active || !terminalExposed || session.status === 'failed' || !keyboardFree()) {
+      return;
+    }
+    resetSuggestions();
+    searchAltScreen = inAlternateScreen();
+    if (!searchOpen) {
+      const seeded = get(streamerMode) ? null : seedFromSelection(term.getSelection(), searchOptions.regex);
+      if (seeded !== null) searchQuery = seeded;
+      searchPending = Boolean(searchQuery);
+      searchError = null;
+      searchOpen = true;
+      void tick().then(() => {
+        if (destroyed || !searchOpen) return;
+        searchInput?.focus();
+        searchInput?.select();
+        if (searchQuery) runSearch('initial');
+      });
+    } else {
+      searchInput?.focus();
+      searchInput?.select();
+    }
+  }
+
+  function closeSearch(restoreFocus = true): void {
+    clearSearchTimers();
+    if (!searchOpen) return;
+    searchOpen = false;
+    searchBarFocused = false;
+    searchPending = false;
+    searchError = null;
+    searchMatchLost = false;
+    searchAltHighlights = [];
+    searchHighlightUnavailable = false;
+    searchResultIndex = -1;
+    searchResultCount = 0;
+    searchController?.clear();
+    if (restoreFocus) {
+      void tick().then(() => {
+        if (!destroyed && active && focused && keyboardFree()) term?.focus();
+      });
+    }
+  }
   // Frontend xterm initialization complete — NOT the same thing as the backend's
   // SSH `Ready` stage (session.connectStage === 'ready'). Renamed from the old
   // `ready` (2026-12-04, 方案一) so the two can never be confused again; see
   // `terminalExposed` below for the flag that actually gates on SSH readiness.
   let frontendReady = $state(false);
   let themeUnsub: (() => void) | undefined;
+  let scrollbackUnsub: (() => void) | undefined;
   let resizeObserver: ResizeObserver | undefined;
   // Output highlighting (2026-12-11): remote bytes are decoded as a stream — a
   // character split across two chunks stays whole — and plain log lines coloured
@@ -562,6 +847,54 @@
   let highlightRuleSet = get(compiledHighlightRules);
   const unsubscribeHighlightRules = compiledHighlightRules.subscribe((rules) => (highlightRuleSet = rules));
   let unregisterSink: (() => void) | undefined;
+  let unregisterSyncEndpoint: (() => void) | undefined;
+  let syncSensitive = false;
+  let awaitingSensitiveExit = false;
+
+  function readLiveCommandLine(): string {
+    if (!term || inAlternateScreen()) return '';
+    try {
+      const buf = term.buffer.active;
+      const MAX_ROWS = 64;
+      let row = buf.baseY + buf.cursorY;
+      let back = 0;
+      while (row > 0 && back < MAX_ROWS && buf.getLine(row)?.isWrapped) {
+        row -= 1;
+        back += 1;
+      }
+      const parts: string[] = [];
+      let count = 0;
+      while (row < buf.length && count < MAX_ROWS) {
+        const line = buf.getLine(row);
+        if (!line) break;
+        const next = row + 1 < buf.length ? buf.getLine(row + 1) : undefined;
+        const wrappedNext = Boolean(next && next.isWrapped);
+        parts.push(line.translateToString(!wrappedNext));
+        row += 1;
+        count += 1;
+        if (!wrappedNext) break;
+      }
+      const fullLine = parts.join('').trim();
+      if (!fullLine) return '';
+      // Strip standard shell prompt prefixes (`user@host:~$ `, `[root@host dir]# `, `❯ `, etc.).
+      const promptMatch = fullLine.match(/^.*?[#$%>❯]\s+(.*)$/);
+      return (promptMatch ? promptMatch[1] : fullLine).trim();
+    } catch {
+      return '';
+    }
+  }
+
+  const isSyncMember = $derived(
+    $terminalSync.phase !== 'idle' && $terminalSync.memberIds.has(session.id)
+  );
+
+  // Remove this session from the sync group immediately on disconnect (even when the
+  // tab stays open with retained output rather than unmounting).
+  $effect(() => {
+    if (session.status !== 'connected' && $terminalSync.memberIds.has(session.id)) {
+      terminalSync.removeMember(session.id);
+    }
+  });
   let fitScheduled = false;
   // The top-edge fade dissolves scrolled output into the top edge, but never the live
   // prompt: after `clear`/Ctrl+L the cursor homes to the top, so the fade must lift
@@ -577,12 +910,22 @@
    *  a hidden (display:none) container measures 0, so it refits when shown instead. */
   function safeFit(): void {
     if (!term || !fitAddon || !active) return;
+    const prevCols = term.cols;
+    const prevRows = term.rows;
     try {
       fitAddon.fit();
     } catch {
       return;
     }
     if (termId != null && !ended()) void terminalResize(termId, term.cols, term.rows).catch(() => {});
+    if (searchOpen) {
+      if (term.cols !== prevCols || (searchAltScreen && term.rows !== prevRows)) {
+        searchController?.handleResize(term.cols);
+      }
+      if (searchAltScreen && searchAltHighlights.length > 0) {
+        measureAltOverlay();
+      }
+    }
   }
 
   function scheduleFit(): void {
@@ -596,6 +939,9 @@
 
   onMount(() => {
     historyKey = sessionHistoryKey();
+    const hostEntry = get(hosts).find((entry) => entry.name === session.hostName);
+    terminalHomeDir = defaultHomeDir(hostEntry?.user);
+    currentCwd = terminalHomeDir;
     void hydrateCommandHistory();
     void (async () => {
       const [{ Terminal }, { FitAddon }, { WebglAddon }] = await Promise.all([
@@ -613,10 +959,23 @@
         // split the pane that will take the next keystroke is plain to see.
         cursorStyle: 'block',
         cursorInactiveStyle: 'outline',
-        scrollback: 5000
+        scrollback: get(terminalScrollback),
+        allowProposedApi: true
+      });
+      scrollbackUnsub = terminalScrollback.subscribe((lines) => {
+        if (term) term.options.scrollback = lines;
       });
       fitAddon = new FitAddon();
       term.loadAddon(fitAddon);
+      unregisterSearchOpener = registerTerminalSearchOpener(session.id, openSearch);
+      let prevStreamer = get(streamerMode);
+      streamerUnsub = streamerMode.subscribe((on) => {
+        if (on && !prevStreamer && searchOpen) {
+          searchQuery = '';
+          closeSearch(false);
+        }
+        prevStreamer = on;
+      });
       term.open(container);
       try {
         const webgl = new WebglAddon();
@@ -627,13 +986,144 @@
       } catch {
         // Fallback to xterm's default renderer when WebGL is unavailable.
       }
-      term.onScroll(syncScrolled);
+      term.onScroll(() => {
+        syncScrolled();
+        searchController?.scheduleScrollRedraw();
+      });
+      suggestionDisposables.push(
+        term.onWriteParsed(() => {
+          searchController?.markOutputDirty(active && focused);
+        })
+      );
 
       // The #1 theme-regression guard (§5.1): push the matching xterm theme to this
       // terminal — including already-open ones — whenever the store flips. Its
       // synchronous first call (pre-paint) also sets the initial theme.
       themeUnsub = theme.subscribe((t) => {
         if (term) term.options.theme = xtermTheme(t);
+        if (searchOpen) searchController?.redrawDecorations();
+      });
+
+      // Attach local keyboard handling right after `term.open` so even a session that
+      // exits before `terminalOpen` settles (fast-fail / ended-with-output) still
+      // supports search, copy, and Esc/Enter tab closing.
+      term.attachCustomKeyEventHandler((e) => {
+        // The streamer and sync-toggle chords belong to the window (AppShell), never
+        // to the shell.
+        if (isStreamerChord(e) || isSyncChord(e)) return false;
+        // The pane-cycle chord (⌘[ / ⌘], Ctrl+Alt+←/→) also belongs to the window
+        // (AppShell) while the tab is split; outside a split it is the shell's.
+        if (paneCycleStep(e) !== 0 && canCyclePanes()) {
+          e.preventDefault();
+          return false;
+        }
+        if (isSearchChord(e, isMac)) {
+          e.preventDefault();
+          e.stopPropagation();
+          openSearch();
+          return false;
+        }
+        if (searchOpen) {
+          const step = searchStep(e, isMac);
+          if (step !== 0) {
+            e.preventDefault();
+            e.stopPropagation();
+            stepSearch(step);
+            return false;
+          }
+          if (e.type === 'keydown' && e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
+            e.preventDefault();
+            e.stopPropagation();
+            closeSearch(true);
+            return false;
+          }
+        }
+        if (isCopyShortcut(e, isMac)) {
+          e.preventDefault();
+          if (term?.hasSelection()) {
+            navigator.clipboard.writeText(term.getSelection()).catch((err) => {
+              lastError.set(`Copy failed: ${err instanceof Error ? err.message : String(err)}`);
+            });
+          }
+          return false;
+        }
+        // An ended session takes no input: Enter or Esc closes the tab, and xterm gets
+        // no other key (`sendInput` drops anything that still gets through).
+        if (ended()) {
+          if (closesEndedTab(e)) {
+            e.preventDefault();
+            closeSession(session.id);
+          } else if (e.type === 'keydown' && e.key === 'Tab') {
+            // xterm no longer takes Tab here, and moving focus off the terminal
+            // would hand the Enter that closes the tab to a button.
+            e.preventDefault();
+          }
+          return false;
+        }
+        if (
+          e.type === 'keydown' &&
+          keyboardFree() &&
+          suggestions.length > 0 &&
+          lineState.known &&
+          !lineState.sensitive &&
+          !inAlternateScreen()
+        ) {
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            e.stopPropagation();
+            cycleSuggestion(-1);
+            return false;
+          }
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            e.stopPropagation();
+            cycleSuggestion(1);
+            return false;
+          }
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            resetSuggestions();
+            return false;
+          }
+          if (e.key === 'Tab' && lineState.cursor === lineState.text.length) {
+            if (historyNavigationActive && suggestionIndex >= 0) {
+              e.preventDefault();
+              e.stopPropagation();
+              acceptSuggestion();
+              return false;
+            }
+            // No history suggestion was explicitly selected: dismiss the popup and let
+            // Tab pass through to the remote shell for native file/directory completion.
+            resetSuggestions();
+          }
+          if (
+            e.key === 'Enter' &&
+            historyNavigationActive &&
+            lineState.cursor === lineState.text.length
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            // Enter completes only after the user has entered history navigation with
+            // an arrow key. A subsequent Enter reaches xterm and submits the line.
+            acceptSuggestion();
+            return false;
+          }
+        }
+        // Under a non-Latin layout WebKitGTK names no key; the physical one stands in.
+        const fallback = layoutFallback(e);
+        if (!fallback) return true;
+        // As xterm does with a key it handles: nothing else acts on it.
+        e.preventDefault();
+        e.stopPropagation();
+        if (fallback.kind === 'control') {
+          term?.input(fallback.data);
+        } else {
+          terminalPaste().catch((err) => {
+            lastError.set(`Paste failed: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        }
+        return false;
       });
 
       function flushOutput(): void {
@@ -742,106 +1232,17 @@
         return;
       }
 
-      // Copy takes Ctrl+Shift+C whether or not anything is selected, so the chord never
-      // reaches the shell. Returning false only keeps xterm out of it; the default is
-      // ours to stop. The write happens inside the keydown, which WebKit requires.
-      term.attachCustomKeyEventHandler((e) => {
-        // The streamer chord belongs to the window (AppShell), never to the shell, where
-        // a ^S would stop its output.
-        if (isStreamerChord(e)) return false;
-        // The pane-cycle chord (⌘[ / ⌘], Ctrl+Alt+←/→) also belongs to the window
-        // (AppShell) while the tab is split; outside a split it is the shell's.
-        if (paneCycleStep(e) !== 0 && canCyclePanes()) {
-          e.preventDefault();
-          return false;
-        }
-        if (isCopyShortcut(e, isMac)) {
-          e.preventDefault();
-          if (term?.hasSelection()) {
-            navigator.clipboard.writeText(term.getSelection()).catch((err) => {
-              lastError.set(`Copy failed: ${err instanceof Error ? err.message : String(err)}`);
-            });
+      suggestionDisposables.push(
+        term.parser.registerOscHandler(7, (data) => {
+          const next = parseOsc7Path(data);
+          if (next) {
+            const hadPendingCd = pendingCdTarget !== null;
+            clearPendingCd();
+            commitCwd(next, cwdBaselineSet || hadPendingCd);
           }
-          return false;
-        }
-        // An ended session takes no input: Enter or Esc closes the tab, and xterm gets
-        // no other key (`sendInput` drops anything that still gets through).
-        if (ended()) {
-          if (closesEndedTab(e)) {
-            e.preventDefault();
-            closeSession(session.id);
-          } else if (e.type === 'keydown' && e.key === 'Tab') {
-            // xterm no longer takes Tab here, and moving focus off the terminal
-            // would hand the Enter that closes the tab to a button.
-            e.preventDefault();
-          }
-          return false;
-        }
-        if (
-          e.type === 'keydown' &&
-          keyboardFree() &&
-          suggestions.length > 0 &&
-          lineState.known &&
-          !lineState.sensitive &&
-          !inAlternateScreen()
-        ) {
-          if (e.key === 'ArrowUp') {
-            e.preventDefault();
-            e.stopPropagation();
-            cycleSuggestion(-1);
-            return false;
-          }
-          if (e.key === 'ArrowDown') {
-            e.preventDefault();
-            e.stopPropagation();
-            cycleSuggestion(1);
-            return false;
-          }
-          if (e.key === 'Escape') {
-            e.preventDefault();
-            e.stopPropagation();
-            resetSuggestions();
-            return false;
-          }
-          if (e.key === 'Tab' && lineState.cursor === lineState.text.length) {
-            if (historyNavigationActive && suggestionIndex >= 0) {
-              e.preventDefault();
-              e.stopPropagation();
-              acceptSuggestion();
-              return false;
-            }
-            // No history suggestion was explicitly selected: dismiss the popup and let
-            // Tab pass through to the remote shell for native file/directory completion.
-            resetSuggestions();
-          }
-          if (
-            e.key === 'Enter' &&
-            historyNavigationActive &&
-            lineState.cursor === lineState.text.length
-          ) {
-            e.preventDefault();
-            e.stopPropagation();
-            // Enter completes only after the user has entered history navigation with
-            // an arrow key. A subsequent Enter reaches xterm and submits the line.
-            acceptSuggestion();
-            return false;
-          }
-        }
-        // Under a non-Latin layout WebKitGTK names no key; the physical one stands in.
-        const fallback = layoutFallback(e);
-        if (!fallback) return true;
-        // As xterm does with a key it handles: nothing else acts on it.
-        e.preventDefault();
-        e.stopPropagation();
-        if (fallback.kind === 'control') {
-          term?.input(fallback.data);
-        } else {
-          terminalPaste().catch((err) => {
-            lastError.set(`Paste failed: ${err instanceof Error ? err.message : String(err)}`);
-          });
-        }
-        return false;
-      });
+          return true;
+        })
+      );
       suggestionDisposables.push(term.parser.registerOscHandler(133, observeShellMarker));
       suggestionDisposables.push(term.parser.registerOscHandler(633, observeShellMarker));
       suggestionDisposables.push(term.onCursorMove(scheduleSuggestionPosition));
@@ -849,6 +1250,10 @@
       // Text keystrokes/paste are UTF-8; onBinary carries raw 8-bit sequences
       // (e.g. legacy mouse reporting) that must go byte-for-byte, not re-encoded.
       term.onData((data) => {
+        const outcome = terminalSync.dispatch(session.id, data);
+        if (outcome === 'broadcast' || outcome === 'intercepted' || outcome === 'blocked') {
+          return;
+        }
         observeInput(data);
         sendInput(ENCODER.encode(data));
       });
@@ -860,13 +1265,60 @@
       // while a full-screen program owns the screen, or when a multi-line command
       // would run line by line without bracketed paste.
       suggestionDisposables.push(
-        term.buffer.onBufferChange((buf) => setAlternateScreen(session.id, buf.type === 'alternate'))
+        term.buffer.onBufferChange((buf) => {
+          const alt = buf.type === 'alternate';
+          setAlternateScreen(session.id, alt);
+          terminalSync.setAlternateScreen(session.id, alt);
+          searchAltScreen = alt;
+          if (searchOpen) {
+            searchController?.clear();
+            if (searchQuery) runSearch('initial');
+          }
+        })
       );
+      unregisterSyncEndpoint = terminalSync.registerEndpoint(session.id, {
+        getStatus: () => ({
+          available:
+            !destroyed &&
+            Boolean(term) &&
+            termId != null &&
+            !ended() &&
+            session.status === 'connected',
+          sensitive: syncSensitive || lineState.sensitive,
+          altScreen: inAlternateScreen()
+        }),
+        getSnapshot: () => ({
+          available:
+            !destroyed &&
+            Boolean(term) &&
+            termId != null &&
+            !ended() &&
+            session.status === 'connected',
+          sensitive: syncSensitive || lineState.sensitive,
+          altScreen: inAlternateScreen(),
+          bracketedPaste: Boolean(term?.modes.bracketedPasteMode),
+          lineState: { ...lineState },
+          liveCommandLine: readLiveCommandLine(),
+          cwd: currentCwd
+        }),
+        writeInput: (data) => {
+          if (destroyed || ended()) return;
+          observeInput(data);
+          sendInput(ENCODER.encode(data));
+        },
+        pasteText: (text) => {
+          if (destroyed || ended()) return;
+          const wrapped = wrapForTerminalPaste(text, Boolean(term?.modes.bracketedPasteMode));
+          observeInput(text);
+          sendInput(ENCODER.encode(wrapped));
+        }
+      });
       unregisterSink = registerTerminalSink(session.id, (text) => {
         const t = term;
         if (!t || ended() || inAlternateScreen()) return 'unavailable';
         const filled = prepareFill(text);
         if (wouldRunLines(filled, t.modes.bracketedPasteMode)) return 'multiline';
+        if (searchOpen) closeSearch(false);
         t.paste(filled);
         requestAnimationFrame(() => t.focus());
         return 'ok';
@@ -892,6 +1344,8 @@
 
   onDestroy(() => {
     destroyed = true;
+    clearSearchTimers();
+    clearPendingCd();
     if (stageAdvanceTimer) clearTimeout(stageAdvanceTimer);
     if (overlayGraceTimer) clearTimeout(overlayGraceTimer);
     if (suggestionFrame) cancelAnimationFrame(suggestionFrame);
@@ -904,8 +1358,12 @@
     suggestionDisposables.forEach((disposable) => disposable.dispose());
     suggestionDisposables = [];
     themeUnsub?.();
+    scrollbackUnsub?.();
+    streamerUnsub?.();
     resizeObserver?.disconnect();
     unregisterSink?.();
+    unregisterSyncEndpoint?.();
+    unregisterSearchOpener?.();
     unsubscribeHighlightRules();
     setAlternateScreen(session.id, false);
     // Idempotent: a remote-exit teardown already dropped this id backend-side (§3.4).
@@ -914,10 +1372,20 @@
     } else {
       socket?.close();
     }
+    searchController?.dispose();
+    searchController = undefined;
     term?.dispose();
     // Null it so a byte still in flight (destroyed-before-open race) can't write to
     // a disposed terminal.
     term = undefined;
+  });
+
+  // Hidden tab resource reclamation (#9): release worker, snapshot, and decorations
+  // while keeping query/options and a lightweight normal-buffer anchor for resume.
+  $effect(() => {
+    if (!active && searchOpen) {
+      searchController?.suspend();
+    }
   });
 
   // Becoming visible: a hidden container measured 0, so refit (every visible pane
@@ -929,7 +1397,8 @@
       void [$dialogs, $palette, $activeEntity];
       requestAnimationFrame(() => {
         safeFit();
-        if (focused && keyboardFree()) term?.focus();
+        if (searchOpen) searchController?.resume();
+        if (focused && keyboardFree() && !searchBarFocused) term?.focus();
         syncScrolled();
         refreshSuggestions();
       });
@@ -955,6 +1424,20 @@
 >
   {@render header?.()}
 
+  {#if isSyncMember}
+    <div
+      aria-hidden="true"
+      data-sync-border={$terminalSync.phase}
+      class="pointer-events-none absolute inset-0 z-20 rounded-[inherit] transition-colors {$terminalSync.phase === 'confirming'
+        ? 'ring-2 ring-inset ring-status-crit/85'
+        : $terminalSync.phase === 'paused'
+          ? 'border-2 border-dashed border-status-warn/65'
+          : focused
+            ? 'ring-2 ring-inset ring-status-warn'
+            : 'ring-1 ring-inset ring-status-warn/70'}"
+    ></div>
+  {/if}
+
   <!-- Inset via this wrapper, not the xterm host: padding on the element xterm mounts
        into makes FitAddon over-size, sliding the last row under the status bar. The top
        inset clears the macOS traffic-light strip; the bottom gap clears the footer. -->
@@ -968,10 +1451,50 @@
       <div
         bind:this={container}
         class="h-full w-full transition-opacity duration-150"
-        class:term-fade={scrolled}
+        class:term-fade={scrolled && !searchOpen}
         class:opacity-0={!terminalExposed}
         class:pointer-events-none={!terminalExposed}
       ></div>
+      {#if active && searchOpen && searchAltScreen && searchAltHighlights.length > 0 && searchAltOverlayRect}
+        {@const colors = searchDecorations($theme)}
+        <div
+          class="pointer-events-none absolute inset-0 z-10 overflow-hidden"
+          aria-hidden="true"
+          data-search-alt-overlay
+        >
+          {#each searchAltHighlights as seg, i (i)}
+            <div
+              class="absolute box-border"
+              style:left="{searchAltOverlayRect.left + seg.col * searchAltOverlayRect.cellWidth}px"
+              style:top="{searchAltOverlayRect.top + seg.row * searchAltOverlayRect.cellHeight}px"
+              style:width="{seg.width * searchAltOverlayRect.cellWidth}px"
+              style:height="{searchAltOverlayRect.cellHeight}px"
+              style:background-color={seg.active ? colors.activeMatchBackground : colors.matchBackground}
+              style:outline="1px solid {seg.active ? colors.activeMatchBorder : colors.matchBorder}"
+              style:opacity={seg.active ? '0.65' : '0.45'}
+            ></div>
+          {/each}
+        </div>
+      {/if}
+      {#if active && searchOpen && terminalExposed}
+        <TerminalSearchBar
+          bind:query={searchQuery}
+          options={searchOptions}
+          searching={searchPending}
+          resultIndex={searchResultIndex}
+          resultCount={searchResultCount}
+          error={searchError}
+          altScreen={searchAltScreen}
+          matchLost={searchMatchLost}
+          highlightUnavailable={searchHighlightUnavailable}
+          onQuery={scheduleSearch}
+          onToggle={toggleSearchOption}
+          onStep={stepSearch}
+          onClose={() => closeSearch(true)}
+          onFocusChange={(isFocused) => (searchBarFocused = isFocused)}
+          onReady={(el) => (searchInput = el)}
+        />
+      {/if}
       <!-- `sessions.ts`'s setConnectProgress flips `status` to 'connected' in the very
            same update that sets `connectStage` to 'ready' — the two are atomic. Gating
            this overlay on `status === 'connecting'` alone meant it vanished the instant

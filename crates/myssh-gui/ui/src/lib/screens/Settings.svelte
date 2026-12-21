@@ -4,12 +4,16 @@
   // and the update preferences (`check_on_startup`) + a manual update check. Update prefs
   // persist to the shared config via `save_update_config`; the rest are frontend prefs.
   import { onMount } from 'svelte';
+  import { get } from 'svelte/store';
   import type { UpdateConfigDto } from '$lib/bindings';
   import { Surface, Icon } from '$lib/theme';
+  import DangerConfirmModal from '$lib/components/DangerConfirmModal.svelte';
   import { theme } from '$lib/stores/theme';
   import { language } from '$lib/stores/language';
   import { streamerMode } from '$lib/stores/streamer';
-  import { refreshInterval, REFRESH_OPTIONS, maxSplits, MAX_SPLITS_MIN, MAX_SPLITS_MAX, showHiddenFiles, outputHighlight, hiddenAccess } from '$lib/stores/settings';
+  import { refreshInterval, REFRESH_OPTIONS, maxSplits, MAX_SPLITS_MIN, MAX_SPLITS_MAX, showHiddenFiles, syncTerminalCwd, terminalScrollback, SCROLLBACK_OPTIONS, SCROLLBACK_MIN, SCROLLBACK_MAX, outputHighlight, hiddenAccess, syncSplitOnly } from '$lib/stores/settings';
+  import { terminalSync } from '$lib/stores/terminalSync';
+  import { findGroupContainingSession, listLeaves, paneLayouts } from '$lib/stores/paneLayout';
   import { hiddenHosts } from '$lib/stores/hiddenHosts';
   import WheelPicker from '$lib/components/WheelPicker.svelte';
   import HighlightRules from '$lib/components/HighlightRules.svelte';
@@ -40,7 +44,46 @@
   // match ONE cell, not the five-button row) to a hidden measuring element
   // sized exactly like one of those buttons (see the template below) — see
   // the template comment there for why it tracks the selected cell specifically.
+  const SCROLLBACK_CUSTOM = -1;
+  const isPresetScrollback = (lines: number): boolean =>
+    (SCROLLBACK_OPTIONS as readonly number[]).includes(lines);
+
   let refreshCellWidth = $state(0);
+  let confirmDisableSplitOnly = $state(false);
+  let customScrollbackSelected = $state(false);
+  let customScrollbackInput = $state<HTMLInputElement>();
+
+  function isSameSplitGroup(memberIds: ReadonlySet<number>): boolean {
+    if (memberIds.size < 2) return false;
+    const layouts = get(paneLayouts);
+    const firstId = memberIds.values().next().value;
+    if (firstId == null) return false;
+    const found = findGroupContainingSession(layouts, firstId);
+    const layout = found ? layouts.get(found.groupId) : undefined;
+    if (!layout) return false;
+    const leafIds = new Set(listLeaves(layout.root).map((leaf) => leaf.sessionId));
+    for (const id of memberIds) {
+      if (!leafIds.has(id)) return false;
+    }
+    return true;
+  }
+
+  function handleToggleSyncSplitOnly(): void {
+    if ($syncSplitOnly) {
+      confirmDisableSplitOnly = true;
+      return;
+    }
+    syncSplitOnly.set(true);
+    const syncState = get(terminalSync);
+    if (syncState.phase !== 'idle' && !isSameSplitGroup(syncState.memberIds)) {
+      terminalSync.stop();
+    }
+  }
+
+  function confirmAllowBackgroundSync(): void {
+    confirmDisableSplitOnly = false;
+    syncSplitOnly.set(false);
+  }
 
   onMount(async () => {
     // Not awaited, so the update prefs never wait on it; a failed read leaves the row out.
@@ -117,12 +160,20 @@
       splitting: 'Terminal panes',
       maxSplits: 'Max splits per tab',
       maxSplitsHint: 'Once a tab reaches this many splits — row or column combined — its split buttons disable automatically.',
+      syncSplitOnly: 'Restrict sync input to split panes',
+      syncSplitOnlyHint: 'Only allow synchronized input within the current split tab to prevent accidental broadcasts to background tabs. On by default.',
+      syncSplitOnlyConfirmBody: 'Turning off the split-pane sync restriction allows keystrokes to be broadcast to hidden background tabs, which may cause irreversible impact on systems or data. Continue?',
       terminal: 'Terminal',
+      scrollback: 'Scrollback lines',
+      scrollbackHint: 'Maximum history lines kept in each terminal buffer (500 – 100,000). Higher values use more memory; applies immediately.',
+      scrollbackCustom: 'Custom',
       outputHighlight: 'Highlight output',
       outputHighlightHint: 'Colours log levels, times, IDs, addresses and errors in plain output. The remote output is not changed, and copies come out as sent.',
     fileBrowser: 'File browser',
       showHiddenFiles: 'Show hidden files',
       showHiddenFilesHint: 'Names starting with a dot (.bashrc, .ssh) in SFTP listings. Off by default.',
+      syncTerminalCwd: 'Sync terminal directory with SFTP',
+      syncTerminalCwdHint: 'Automatically follow terminal directory changes in the SFTP panel when expanded.',
       window: 'Window',
       minimizeTray: 'Minimize to tray',
       waylandHint: 'Not on Wayland, which never tells an app its window was minimized.',
@@ -170,12 +221,20 @@
       splitting: '终端分屏',
       maxSplits: '最多分屏次数',
       maxSplitsHint: '同一个标签的分屏次数（横向、纵向合并计算）达到此上限后，分屏按钮会自动禁用。',
+      syncSplitOnly: '仅在分屏状态下支持同步输入',
+      syncSplitOnlyHint: '开启后仅允许在当前分屏内使用同步输入，避免误将键盘输入发送到后台标签页。默认开启。',
+      syncSplitOnlyConfirmBody: '关闭分屏同步限制后，键盘输入可能会同步发送到后台不可见的标签页终端，可能会对系统或数据造成不可逆的影响，请确认是否继续？',
       terminal: '终端',
+      scrollback: '历史滚动行数',
+      scrollbackHint: '每个终端缓冲区保留的最大历史行数（500 – 100,000）。行数越大内存占用越高，修改后立即对所有终端生效。',
+      scrollbackCustom: '自定义',
       outputHighlight: '输出高亮',
       outputHighlightHint: '按规则给日志级别、时间、ID、IP 和错误着色，不修改远端输出，复制出来仍是原文。默认开启。',
     fileBrowser: '文件浏览',
       showHiddenFiles: '显示隐藏文件',
       showHiddenFilesHint: 'SFTP 文件列表中以点开头的文件（.bashrc、.ssh 等）。默认关闭。',
+      syncTerminalCwd: '终端与 SFTP 目录联动',
+      syncTerminalCwdHint: '在终端切换目录时，SFTP 面板自动跟随跳转（仅在面板展开时生效）。',
       window: '窗口',
       minimizeTray: '最小化到托盘',
       waylandHint: 'Wayland 无法通知应用窗口已最小化。',
@@ -202,6 +261,32 @@
   } as const;
   const copy = $derived($language === 'zh-CN' ? COPY.zh : COPY.en);
   const currentLanguage = $derived($language === 'zh-CN' ? '简体中文' : 'English');
+  const scrollbackOptions = $derived([
+    ...SCROLLBACK_OPTIONS.map((lines) => ({
+      value: lines,
+      label: lines >= 1000 ? `${lines / 1000}k` : String(lines)
+    })),
+    { value: SCROLLBACK_CUSTOM, label: copy.scrollbackCustom }
+  ]);
+  const scrollbackCustomOpen = $derived(
+    customScrollbackSelected || !isPresetScrollback($terminalScrollback)
+  );
+  const scrollbackWheelValue = $derived(
+    scrollbackCustomOpen ? SCROLLBACK_CUSTOM : $terminalScrollback
+  );
+
+  function onScrollbackWheelChange(value: number): void {
+    if (value === SCROLLBACK_CUSTOM) {
+      customScrollbackSelected = true;
+      requestAnimationFrame(() => {
+        customScrollbackInput?.focus();
+        customScrollbackInput?.select();
+      });
+      return;
+    }
+    customScrollbackSelected = false;
+    terminalScrollback.set(value);
+  }
 </script>
 
 <section class="mx-auto min-h-full max-w-2xl p-6">
@@ -342,23 +427,34 @@
          immediately on the already-open toolbar. -->
     <Surface class="p-5">
       <h2 class="mb-3 text-sm font-semibold">{copy.splitting}</h2>
-      <div class="flex items-center justify-between gap-4">
-        <div>
-          <p class="text-sm">{copy.maxSplits}</p>
-          <p class="text-xs text-muted">{copy.maxSplitsHint}</p>
+      <div class="space-y-4">
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <p class="text-sm">{copy.maxSplits}</p>
+            <p class="text-xs text-muted">{copy.maxSplitsHint}</p>
+          </div>
+          <!-- Renamed from `width` to `itemWidth` (2026-12-02 follow-up #9, the
+               switch back to a horizontal 3-column strip): `refreshCellWidth` is
+               still the measured width of ONE refresh-interval cell — now it sizes
+               one column of the strip, not the whole control. -->
+          <WheelPicker
+            value={$maxSplits}
+            min={MAX_SPLITS_MIN}
+            max={MAX_SPLITS_MAX}
+            onChange={(n) => maxSplits.set(n)}
+            itemWidth={refreshCellWidth || undefined}
+            label={copy.maxSplits}
+          />
         </div>
-        <!-- Renamed from `width` to `itemWidth` (2026-12-02 follow-up #9, the
-             switch back to a horizontal 3-column strip): `refreshCellWidth` is
-             still the measured width of ONE refresh-interval cell — now it sizes
-             one column of the strip, not the whole control. -->
-        <WheelPicker
-          value={$maxSplits}
-          min={MAX_SPLITS_MIN}
-          max={MAX_SPLITS_MAX}
-          onChange={(n) => maxSplits.set(n)}
-          itemWidth={refreshCellWidth || undefined}
-          label={copy.maxSplits}
-        />
+        <div class="border-t border-default pt-4">
+          {@render traySwitch(
+            copy.syncSplitOnly,
+            copy.syncSplitOnlyHint,
+            $syncSplitOnly,
+            true,
+            handleToggleSyncSplitOnly
+          )}
+        </div>
       </div>
     </Surface>
 
@@ -366,28 +462,69 @@
          (myssh-core's do_list_dir/list_local_dir) never filters dotfiles itself;
          this toggle just decides whether SftpPane.svelte shows them (2026-12-02,
          "默认就会显示隐藏文件 在系统设置增加开关 默认关闭"). -->
-    <!-- Terminal (2026-12-11): local highlighting of plain log lines. -->
+    <!-- Terminal (2026-12-11): local highlighting of plain log lines + scrollback buffer size. -->
     <Surface class="p-5">
       <h2 class="mb-3 text-sm font-semibold">{copy.terminal}</h2>
-      {@render traySwitch(
-        copy.outputHighlight,
-        copy.outputHighlightHint,
-        $outputHighlight,
-        true,
-        () => outputHighlight.toggle()
-      )}
-      <HighlightRules active={$outputHighlight} />
+      <div class="space-y-4">
+        <div class="flex items-center justify-between gap-4">
+          <div class="min-w-0 flex-1">
+            <p class="text-sm">{copy.scrollback}</p>
+            <p class="mt-0.5 text-xs text-muted">{copy.scrollbackHint}</p>
+          </div>
+          <div class="flex shrink-0 items-center gap-2">
+            <WheelPicker
+              value={scrollbackWheelValue}
+              options={scrollbackOptions}
+              onChange={onScrollbackWheelChange}
+              itemWidth={refreshCellWidth || undefined}
+              label={copy.scrollback}
+            />
+            {#if scrollbackCustomOpen}
+              <input
+                bind:this={customScrollbackInput}
+                type="number"
+                min={SCROLLBACK_MIN}
+                max={SCROLLBACK_MAX}
+                step="500"
+                value={$terminalScrollback}
+                aria-label={copy.scrollback}
+                onchange={(e) => terminalScrollback.set(Number(e.currentTarget.value))}
+                class="h-8 w-24 rounded-xl border border-primary bg-surface px-2.5 text-right font-mono text-xs tabular-nums text-fg outline-none focus:ring-2 focus:ring-focus"
+              />
+            {/if}
+          </div>
+        </div>
+        <div class="border-t border-default pt-4">
+          {@render traySwitch(
+            copy.outputHighlight,
+            copy.outputHighlightHint,
+            $outputHighlight,
+            true,
+            () => outputHighlight.toggle()
+          )}
+          <HighlightRules active={$outputHighlight} />
+        </div>
+      </div>
     </Surface>
 
     <Surface class="p-5">
       <h2 class="mb-3 text-sm font-semibold">{copy.fileBrowser}</h2>
-      {@render traySwitch(
-        copy.showHiddenFiles,
-        copy.showHiddenFilesHint,
-        $showHiddenFiles,
-        true,
-        () => showHiddenFiles.toggle()
-      )}
+      <div class="space-y-4">
+        {@render traySwitch(
+          copy.showHiddenFiles,
+          copy.showHiddenFilesHint,
+          $showHiddenFiles,
+          true,
+          () => showHiddenFiles.toggle()
+        )}
+        {@render traySwitch(
+          copy.syncTerminalCwd,
+          copy.syncTerminalCwdHint,
+          $syncTerminalCwd,
+          true,
+          () => syncTerminalCwd.toggle()
+        )}
+      </div>
     </Surface>
 
     <!-- Window: the tray keeps sessions and tunnels up with no window on screen. macOS
@@ -495,6 +632,14 @@
     {/if}
   </div>
 </section>
+
+{#if confirmDisableSplitOnly}
+  <DangerConfirmModal
+    description={copy.syncSplitOnlyConfirmBody}
+    onCancel={() => (confirmDisableSplitOnly = false)}
+    onConfirm={confirmAllowBackgroundSync}
+  />
+{/if}
 
 {#snippet traySwitch(
   label: string,

@@ -7,8 +7,10 @@ cask "myssh" do
          intel: "c84da7d841f33d5deef0fb6d90eb62aed2979b84a6ca8b254c00f9fdc3dfc825"
 
   # Include the rebuild in the cache key so Homebrew fetches the updated DMG.
+  # Releases from v1.0.0 onward include `-v<version>` in the DMG filename.
   revision_query = version.csv.second ? "?revision=#{version.csv.second}" : ""
-  url "https://github.com/wxg0818/MySSH/releases/download/v#{version.csv.first}/MySSH-#{arch}-apple-darwin.dmg#{revision_query}"
+  asset_suffix = version.csv.first == "0.9.0" ? "" : "-v#{version.csv.first}"
+  url "https://github.com/wxg0818/MySSH/releases/download/v#{version.csv.first}/MySSH-#{arch}-apple-darwin#{asset_suffix}.dmg#{revision_query}"
   name "MySSH"
   desc "SSH and SFTP desktop client"
   homepage "https://github.com/wxg0818/MySSH"

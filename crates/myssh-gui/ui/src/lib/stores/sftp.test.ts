@@ -302,12 +302,20 @@ describe('sftp reducers', () => {
       sftp.opDone(backend, false, CANCELLED);
       expect(get(sftp).get(backend)?.error).toBeUndefined();
       expect(filterHistory(records(), 'failed')).toMatchObject([
-        { name: 'b.txt', status: 'cancelled', error: CANCELLED },
         { name: 'a.txt', status: 'failed', error: denied }
+      ]);
+      expect(filterHistory(records(), 'cancelled')).toMatchObject([
+        { name: 'b.txt', status: 'cancelled', error: CANCELLED }
       ]);
       upload('b.txt', retryId);
       sftp.opDone(backend, true);
-      expect(summarizeHistory(records())).toEqual({ total: 2, success: 1, failed: 1, active: false });
+      expect(summarizeHistory(records())).toEqual({
+        total: 2,
+        success: 1,
+        failed: 1,
+        cancelled: 0,
+        active: false
+      });
       transferHistory.clearCompleted(session);
       expect(records()).toMatchObject([{ name: 'a.txt', status: 'failed', error: denied }]);
     } finally {
