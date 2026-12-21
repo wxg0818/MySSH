@@ -76,8 +76,8 @@ describe('searchStep', () => {
 });
 
 describe('seedFromSelection', () => {
-  it('takes a short single-line selection, trimmed', () => {
-    expect(seedFromSelection('  OutOfMemory ', false)).toBe('OutOfMemory');
+  it('takes a short single-line selection, preserving leading/trailing spaces', () => {
+    expect(seedFromSelection('  OutOfMemory ', false)).toBe('  OutOfMemory ');
   });
 
   it('refuses empty, multi-line and over-long selections', () => {
@@ -122,9 +122,10 @@ describe('formatSearchCount', () => {
     expect(formatSearchCount('x', false, 2, 128)).toBe('3 / 128');
   });
 
-  it('caps the total at the highlight limit and supports custom no-results label', () => {
-    expect(formatSearchCount('x', false, 0, SEARCH_HIGHLIGHT_LIMIT)).toBe('1 / 1000+');
-    expect(formatSearchCount('x', false, -1, SEARCH_HIGHLIGHT_LIMIT)).toBe('1000+');
+  it('caps the total above the highlight limit and supports custom no-results label', () => {
+    expect(formatSearchCount('x', false, 0, SEARCH_HIGHLIGHT_LIMIT)).toBe('1 / 1000');
+    expect(formatSearchCount('x', false, 0, SEARCH_HIGHLIGHT_LIMIT + 1)).toBe('1 / 1000+');
+    expect(formatSearchCount('x', false, -1, SEARCH_HIGHLIGHT_LIMIT + 1)).toBe('1000+');
     expect(formatSearchCount('x', false, -1, 0, '无结果')).toBe('无结果');
   });
 });
