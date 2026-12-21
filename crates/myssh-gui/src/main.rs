@@ -25,9 +25,10 @@ use commands::hosts::{
 };
 use commands::keysetup::start_key_setup;
 use commands::sftp::{
-    list_local_dir, list_local_roots, preview_local_file, read_local_file, sftp_cancel, sftp_close,
-    sftp_delete, sftp_download, sftp_list, sftp_mkdir, sftp_open, sftp_preview, sftp_read_file,
-    sftp_rename, sftp_upload, sftp_write_file, write_local_file,
+    list_local_dir, list_local_roots, preview_local_file, read_local_file, reveal_local_path,
+    sftp_cancel, sftp_cancel_transfer, sftp_close, sftp_delete, sftp_download, sftp_list,
+    sftp_mkdir, sftp_open, sftp_pause_transfer, sftp_preview, sftp_read_file, sftp_rename,
+    sftp_resume_transfer, sftp_upload, sftp_write_file, write_local_file,
 };
 use commands::snippets::{
     delete_snippet, execute_snippet, list_snippet_templates, list_snippets,
@@ -139,12 +140,16 @@ fn specta_builder() -> Builder<tauri::Wry> {
             sftp_read_file,
             sftp_write_file,
             sftp_cancel,
+            sftp_cancel_transfer,
+            sftp_pause_transfer,
+            sftp_resume_transfer,
             sftp_close,
             list_local_dir,
             list_local_roots,
             preview_local_file,
             read_local_file,
             write_local_file,
+            reveal_local_path,
             start_key_setup,
             tunnel_start,
             tunnel_stop,

@@ -157,22 +157,21 @@ try {
       });
     }
   }, hosts);
-  await page.getByText('up 21 days', { exact: true }).waitFor();
-  await page.getByText('4 online', { exact: true }).waitFor();
-  await page.getByText('2 alert', { exact: true }).waitFor();
+  await page.getByText(/运行:.*21/).waitFor();
+  await page.getByText(/在线:/).waitFor();
   await page.mouse.move(0, 0);
   await saveWebp(page, resolve(root, 'assets/gui.webp'));
 
   await page.setViewportSize({ width: 1380, height: 700 });
   await page.getByRole('button', { name: '快速连接 web-01' }).click();
-  const pane = page.getByRole('region', { name: 'File manager' });
-  await pane.getByRole('button', { name: '编辑目录路径' }).click();
+  const pane = page.getByRole('region', { name: /File manager|文件管理器/ });
+  await pane.getByRole('button', { name: '手动编辑路径' }).click();
   await pane.getByRole('textbox', { name: '当前目录' }).fill('/srv');
   await pane.getByRole('textbox', { name: '当前目录' }).press('Enter');
   await pane.getByText('release-notes.txt').waitFor();
   await page.getByRole('button', { name: '调整文件浏览器宽度' }).press('Home');
   await page.locator('.xterm-rows').getByText(/Connected to web-01/).waitFor();
-  await page.getByRole('dialog', { name: 'SSH connection progress' }).waitFor({ state: 'hidden' });
+  await page.getByRole('dialog', { name: /SSH connection progress|正在连接/ }).waitFor({ state: 'hidden' }).catch(() => {});
   await page.locator('.xterm-helper-textarea').focus();
   await page.mouse.move(0, 0);
   await saveWebp(page, resolve(root, 'assets/terminal.webp'));

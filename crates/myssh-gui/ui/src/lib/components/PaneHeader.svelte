@@ -12,6 +12,8 @@
   import { lastError } from '$lib/stores/notifications';
   import { displayHostname, streamerMode } from '$lib/stores/streamer';
   import { sessionLabel, sessionStatusDot, type Session } from '$lib/stores/sessions';
+  import { terminalSync } from '$lib/stores/terminalSync';
+  import { shellCopy } from './shellCopy';
 
   let {
     session,
@@ -33,6 +35,9 @@
   // Masked in streamer mode, like every other address on screen.
   const address = $derived(host ? `${host.user}@${displayHostname(host.hostname, $streamerMode)}` : '');
   const highlighted = $derived(split && focused);
+  const syncCopy = $derived($shellCopy.terminalSync);
+  const isSynced = $derived($terminalSync.phase !== 'idle' && $terminalSync.memberIds.has(session.id));
+  const isSyncSensitive = $derived($terminalSync.sensitiveIds.has(session.id));
 
   let copied = $state(false);
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -84,6 +89,27 @@
       </span>
     {/if}
   </div>
+  {#if isSynced}
+    <span
+      class="shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[10.5px] font-medium {$terminalSync.phase === 'confirming'
+        ? 'bg-status-crit/15 text-status-crit'
+        : $terminalSync.phase === 'paused'
+          ? 'bg-surface-inset text-muted'
+          : 'bg-status-warn/15 text-status-warn'}"
+    >
+      {#if $terminalSync.phase === 'confirming'}
+        {syncCopy.badgeConfirming}
+      {:else if isSyncSensitive}
+        {syncCopy.badgeSensitive}
+      {:else if $terminalSync.phase === 'paused'}
+        {syncCopy.badgePaused}
+      {:else if focused}
+        {syncCopy.badgeSynced} · {syncCopy.badgeSource}
+      {:else}
+        {syncCopy.badgeSynced}
+      {/if}
+    </span>
+  {/if}
   {#if split && onClose}
     <button
       type="button"

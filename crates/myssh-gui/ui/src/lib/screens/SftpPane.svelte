@@ -15,6 +15,12 @@
   import { showHiddenFiles } from '$lib/stores/settings';
   import { fileIconName, fileIconColorClass } from './fileTypeIcon';
   import { maskText } from '$lib/stores/streamer';
+  import {
+    pathBreadcrumbs,
+    sortFileEntries,
+    type SortDirection,
+    type SortField
+  } from './sftpPaneHelpers';
 
   let {
     title,
@@ -25,6 +31,7 @@
     dropDir,
     dropZone = false,
     onNavigate,
+    onDoubleClick,
     onToggleMark,
     onPathSubmit,
     onChooseUpload,
@@ -48,6 +55,7 @@
     /** Render the persistent native-file drop target below the listing. */
     dropZone?: boolean;
     onNavigate: (entry: FileEntryDto) => void;
+    onDoubleClick?: (entry: FileEntryDto) => void;
     onToggleMark: (path: string) => void;
     onPathSubmit: (path: string) => void;
     onChooseUpload?: (directory: boolean) => void;
@@ -67,6 +75,29 @@
   let pathDraft = $state('');
   let pathAtEditStart = $state('');
   let pathInput = $state<HTMLInputElement>();
+  let breadcrumbNav = $state<HTMLElement>();
+  let pathCopied = $state(false);
+  let pathCopiedTimer: ReturnType<typeof setTimeout> | undefined;
+
+  async function copyCurrentPath(): Promise<void> {
+    if (!pane.path) return;
+    try {
+      await navigator.clipboard.writeText(pane.path);
+      pathCopied = true;
+      clearTimeout(pathCopiedTimer);
+      pathCopiedTimer = setTimeout(() => (pathCopied = false), 1500);
+    } catch {
+      // Ignore clipboard denial in restricted webviews.
+    }
+  }
+
+  // Keep the deepest (current) directory visible on the right in narrow panes.
+  $effect(() => {
+    void pane.path;
+    if (!editingPath && breadcrumbNav) {
+      breadcrumbNav.scrollLeft = breadcrumbNav.scrollWidth;
+    }
+  });
 
   async function beginPathEdit(): Promise<void> {
     pathDraft = pane.path;
@@ -109,9 +140,26 @@
   // itself, so turning the toggle back on needs no re-fetch. `..` always survives the
   // filter even though its own name starts with a dot, since it is navigation chrome,
   // not a file the directory actually contains.
-  const visibleEntries = $derived(
-    $showHiddenFiles ? pane.entries : pane.entries.filter((e) => e.name === '..' || !e.name.startsWith('.'))
-  );
+  let sortField = $state<SortField | null>(null);
+  let sortDir = $state<SortDirection>('asc');
+
+  function toggleSort(field: SortField): void {
+    if (sortField === field) {
+      sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+    } else {
+      sortField = field;
+      sortDir = field === 'name' ? 'asc' : 'desc';
+    }
+  }
+
+  const breadcrumbs = $derived(pathBreadcrumbs(pane.path));
+
+  const visibleEntries = $derived.by(() => {
+    const filtered = $showHiddenFiles
+      ? pane.entries
+      : pane.entries.filter((e) => e.name === '..' || !e.name.startsWith('.'));
+    return sortField ? sortFileEntries(filtered, sortField, sortDir) : filtered;
+  });
 </script>
 
 <section
@@ -159,14 +207,63 @@
           }}
         />
       {:else}
-        <button
-          type="button"
-          class="min-w-0 flex-1 truncate rounded px-1.5 py-0.5 text-left font-mono text-xs text-faint transition hover:bg-surface-inset hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
-          title="点击编辑或复制目录路径"
+        <!-- Single-line merged breadcrumb bar: click ancestor segment to navigate,
+             click current segment or blank space to edit, or use dedicated copy/edit icons. -->
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+        <nav
+          bind:this={breadcrumbNav}
           aria-label="编辑目录路径"
+          data-sftp-breadcrumbs
+          title={pane.path || '点击路径段跳转，点击空白处编辑路径'}
+          class="sftp-breadcrumbs flex min-w-0 flex-1 cursor-text items-center gap-0.5 overflow-x-auto rounded px-1.5 py-0.5 font-mono text-xs text-faint transition hover:bg-surface-inset"
           onclick={() => void beginPathEdit()}
         >
-          {pane.path || '—'}
+          {#if breadcrumbs.length === 0}
+            <span>{pane.path || '—'}</span>
+          {:else}
+            {#each breadcrumbs as seg, idx (seg.path)}
+              {@const isCurrent = idx === breadcrumbs.length - 1}
+              {#if idx > 0 && !(idx === 1 && breadcrumbs[0].label === '/')}
+                <span class="select-none text-faint/60" aria-hidden="true">/</span>
+              {/if}
+              <button
+                type="button"
+                class="max-w-36 shrink-0 truncate rounded px-1 py-0.5 transition hover:bg-surface hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus
+                  {isCurrent ? 'font-medium text-fg' : ''}"
+                title={isCurrent ? '点击编辑路径' : seg.path}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  if (isCurrent) {
+                    void beginPathEdit();
+                  } else {
+                    onPathSubmit(seg.path);
+                  }
+                }}
+              >
+                {seg.label}
+              </button>
+            {/each}
+          {/if}
+        </nav>
+      {/if}
+      {#if !editingPath && pane.path}
+        <button
+          type="button"
+          class="grid h-6 w-6 shrink-0 place-items-center rounded text-faint transition hover:bg-surface-inset hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {pathCopied ? 'text-status-ok' : ''}"
+          title={pathCopied ? '已复制路径' : '复制当前路径'}
+          aria-label="复制当前路径"
+          onclick={() => void copyCurrentPath()}
+        >
+          <Icon name={pathCopied ? 'check' : 'copy'} size={12} />
+        </button>
+        <button
+          type="button"
+          class="grid h-6 w-6 shrink-0 place-items-center rounded text-faint transition hover:bg-surface-inset hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          title="编辑路径"
+          aria-label="手动编辑路径"
+          onclick={() => void beginPathEdit()}
+        >
+          <Icon name="fileEdit" size={12} />
         </button>
       {/if}
       {#if pane.error}
@@ -218,11 +315,41 @@
       <div
         class="flex items-center gap-2 px-2 pb-1 pl-[2.125rem] text-[0.7rem] font-semibold
           tracking-[0.06em] text-faint"
-        aria-hidden="true"
+        role="row"
       >
-        <span class="min-w-0 flex-1 pl-[1.4rem]">名称</span>
-        <span class="sftp-size shrink-0">大小</span>
-        <span class="sftp-modified {modifiedCol}">修改时间</span>
+        <button
+          type="button"
+          class="flex min-w-0 flex-1 items-center gap-1 pl-[1.4rem] text-left transition hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          aria-label="按名称排序"
+          onclick={() => toggleSort('name')}
+        >
+          <span>名称</span>
+          {#if sortField === 'name'}
+            <span class="text-[10px]" aria-hidden="true">{sortDir === 'asc' ? '↑' : '↓'}</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="sftp-size flex shrink-0 items-center gap-0.5 transition hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          aria-label="按大小排序"
+          onclick={() => toggleSort('size')}
+        >
+          <span>大小</span>
+          {#if sortField === 'size'}
+            <span class="text-[10px]" aria-hidden="true">{sortDir === 'asc' ? '↑' : '↓'}</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="sftp-modified {modifiedCol} flex items-center justify-end gap-0.5 transition hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          aria-label="按修改时间排序"
+          onclick={() => toggleSort('modified')}
+        >
+          <span>修改时间</span>
+          {#if sortField === 'modified'}
+            <span class="text-[10px]" aria-hidden="true">{sortDir === 'asc' ? '↑' : '↓'}</span>
+          {/if}
+        </button>
       </div>
       <ul class="space-y-0.5 transition-opacity {pane.loading ? 'opacity-50' : ''}">
         {#each visibleEntries as entry, i (i)}
@@ -255,6 +382,9 @@
               title={entry.name}
               onclick={() => {
                 if (entry.isDir) onNavigate(entry);
+              }}
+              ondblclick={() => {
+                if (!entry.isDir) onDoubleClick?.(entry);
               }}
               onpointerdown={(e) => onDragStart?.(entry, e)}
               oncontextmenu={(e) => {
@@ -306,6 +436,14 @@
 <style>
   .sftp-pane {
     container-type: inline-size;
+  }
+
+  .sftp-breadcrumbs {
+    scrollbar-width: none;
+  }
+
+  .sftp-breadcrumbs::-webkit-scrollbar {
+    display: none;
   }
 
   .sftp-modified {

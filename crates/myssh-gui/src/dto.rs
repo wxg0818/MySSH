@@ -19,7 +19,7 @@ use myssh_core::ssh::host_key_change::{
     InvalidatedReason, RegisteredChangeView, SavedHostKey, UpdateErrorCode, UpdateOutcome,
 };
 use myssh_core::ssh::key_setup::KeySetupStep;
-use myssh_core::ssh::sftp::FileEntry;
+use myssh_core::ssh::sftp::{EditableFileVersion, EditableTextFile, FileEntry};
 use myssh_core::ssh::tunnel::{LocalForward, TunnelStatus};
 use myssh_core::update::UpdateInfo;
 
@@ -347,6 +347,61 @@ pub struct FileEntryDto {
     pub size: u64,
     pub is_dir: bool,
     pub modified: Option<i64>,
+}
+
+/// Version fingerprint of an editable text file at load time, used for optimistic
+/// conflict detection when saving back.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EditableFileVersionDto {
+    pub size: u64,
+    pub mtime: Option<i64>,
+    pub digest: String,
+}
+
+impl From<EditableFileVersion> for EditableFileVersionDto {
+    fn from(v: EditableFileVersion) -> Self {
+        Self {
+            size: v.size,
+            mtime: v.mtime,
+            digest: v.digest,
+        }
+    }
+}
+
+impl From<EditableFileVersionDto> for EditableFileVersion {
+    fn from(v: EditableFileVersionDto) -> Self {
+        Self {
+            size: v.size,
+            mtime: v.mtime,
+            digest: v.digest,
+        }
+    }
+}
+
+/// Editable UTF-8 text file content paired with its version fingerprint.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EditableTextFileDto {
+    pub content: String,
+    pub version: EditableFileVersionDto,
+}
+
+impl From<EditableTextFile> for EditableTextFileDto {
+    fn from(file: EditableTextFile) -> Self {
+        Self {
+            content: file.content,
+            version: file.version.into(),
+        }
+    }
+}
+
+/// Outcome of saving an inline-edited text file.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteFileResultDto {
+    pub saved: bool,
+    pub conflict: bool,
 }
 
 /// Live progress for one SFTP upload/download (tech-gui.md §4.1). The GUI allocates

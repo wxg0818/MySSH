@@ -401,18 +401,31 @@ install_gui() {
     # first and reports failure on the second.
     GUI_UNAVAILABLE=0
 
-    # Public GUI asset names (match the release table): macOS keeps the full
-    # target triple, Linux/Windows are x86_64-only so they use the short arch.
+    # Public GUI asset names (v1.0.0+ append `-${VERSION}`, with fallback to
+    # unversioned names for older releases).
     case "$PLATFORM" in
-        apple-darwin)      GUI_ASSET="MySSH-${TARGET}.dmg" ;;
-        unknown-linux-gnu) GUI_ASSET="MySSH-${ARCH}.AppImage" ;;
-        pc-windows-msvc)   GUI_ASSET="MySSH-${ARCH}-setup.exe" ;;
+        apple-darwin)
+            GUI_ASSET="MySSH-${TARGET}-${VERSION}.dmg"
+            GUI_ASSET_LEGACY="MySSH-${TARGET}.dmg"
+            ;;
+        unknown-linux-gnu)
+            GUI_ASSET="MySSH-${ARCH}-${VERSION}.AppImage"
+            GUI_ASSET_LEGACY="MySSH-${ARCH}.AppImage"
+            ;;
+        pc-windows-msvc)
+            GUI_ASSET="MySSH-${ARCH}-setup-${VERSION}.exe"
+            GUI_ASSET_LEGACY="MySSH-${ARCH}-setup.exe"
+            ;;
         *)
             GUI_UNAVAILABLE=1
             print_warning "The desktop GUI is not available for $TARGET."
             return 1
             ;;
     esac
+
+    if [ -z "$(release_asset_digest "$GUI_ASSET")" ] && [ -n "$(release_asset_digest "$GUI_ASSET_LEGACY")" ]; then
+        GUI_ASSET="$GUI_ASSET_LEGACY"
+    fi
 
     case "$PLATFORM" in
         apple-darwin)      install_gui_macos ;;
@@ -494,7 +507,11 @@ install_gui_linux() {
     _rpm_host=0
     if command -v rpm >/dev/null 2>&1 && command -v dnf >/dev/null 2>&1; then
         _rpm_host=1
-        if download_release_asset "MySSH-${ARCH}.rpm"; then
+        _rpm_asset="MySSH-${ARCH}-${VERSION}.rpm"
+        if [ -z "$(release_asset_digest "$_rpm_asset")" ]; then
+            _rpm_asset="MySSH-${ARCH}.rpm"
+        fi
+        if download_release_asset "$_rpm_asset"; then
             print_info "Installing the .rpm package..."
             if sudo dnf install -y "$ASSET_PATH"; then
                 drop_appimage_install "$APPIMAGE_NAME"
@@ -513,7 +530,11 @@ install_gui_linux() {
     # Never on an RPM host, even one that happens to have dpkg: unpacking a .deb onto
     # an RPM-managed filesystem is worse than the portable AppImage.
     if [ "$_rpm_host" = 0 ] && command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-        if download_release_asset "MySSH-${ARCH}.deb"; then
+        _deb_asset="MySSH-${ARCH}-${VERSION}.deb"
+        if [ -z "$(release_asset_digest "$_deb_asset")" ]; then
+            _deb_asset="MySSH-${ARCH}.deb"
+        fi
+        if download_release_asset "$_deb_asset"; then
             print_info "Installing the .deb package..."
             sudo dpkg -i "$ASSET_PATH" || sudo apt-get install -f -y || true
             # `apt-get install -f` resolves an unsatisfiable dependency by removing the
