@@ -53,32 +53,31 @@ jobs:
   # Native Tauri bundles use stable `MySSH-<target>.<ext>` names for README and
   # install.sh. macOS bundles are ad-hoc signed. Linux bundles are x86_64 only.
   #
-  #   macos-latest   → aarch64-apple-darwin   (native)        → .dmg
-  #   macos-latest   → x86_64-apple-darwin    (cross)         → .dmg
-  #   ubuntu-22.04   → x86_64-unknown-linux-gnu                → .deb + .AppImage + .rpm
-  #   windows-latest → x86_64-pc-windows-msvc                  → NSIS -setup.exe
+  #   macos-15       → aarch64-apple-darwin + x86_64-apple-darwin → 2x .dmg (single runner)
+  #   ubuntu-22.04   → x86_64-unknown-linux-gnu                   → .deb + .AppImage + .rpm
+  #   windows-latest → x86_64-pc-windows-msvc                     → NSIS -setup.exe
   bundle-gui:
-    name: Bundle GUI · ${{ matrix.target }}
+    name: Bundle GUI · ${{ matrix.name }}
     needs: ci
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target:  aarch64-apple-darwin
-            runner:  macos-latest
+          - name:    macos
+            runner:  macos-15
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
             bundles: dmg
-            asset:   MySSH-aarch64-apple-darwin
-          - target:  x86_64-apple-darwin
-            runner:  macos-latest
-            bundles: dmg
-            asset:   MySSH-x86_64-apple-darwin
-          - target:  x86_64-unknown-linux-gnu
+            asset:   MySSH
+          - name:    x86_64-unknown-linux-gnu
             runner:  ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
             bundles: deb,appimage,rpm
             asset:   MySSH-x86_64
-          - target:  x86_64-pc-windows-msvc
+          - name:    x86_64-pc-windows-msvc
             runner:  windows-latest
+            targets: x86_64-pc-windows-msvc
             bundles: nsis
             asset:   MySSH-x86_64
 
@@ -87,7 +86,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with:
@@ -101,9 +100,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: gui-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: gui-${{ matrix.name }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            gui-${{ matrix.target }}-cargo-
+            gui-${{ matrix.name }}-cargo-
 
       # Tauri v2 build dependencies (webkit2gtk + appindicator; patchelf/file for
       # the AppImage, squashfs-tools to unpack it again below). Only Linux needs
@@ -139,16 +138,27 @@ jobs:
       # collect steps can see nothing but what this run produces.
       - name: Drop bundles left by an earlier run
         shell: bash
-        run: rm -rf "target/${{ matrix.target }}/release/bundle"
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          for target in ${TARGETS//,/ }; do
+            rm -rf "target/${target}/release/bundle"
+          done
 
       # `tauri build` runs the frontend build (beforeBuildCommand), compiles the
       # MySSH binary, and packages the requested bundles.
       - name: Build bundles
         working-directory: crates/myssh-gui
+        shell: bash
         env:
           # Run the AppImage tooling without FUSE, which CI runners lack.
           APPIMAGE_EXTRACT_AND_RUN: 1
-        run: tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+          TARGETS: ${{ matrix.targets }}
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          for target in ${TARGETS//,/ }; do
+            tauri build --target "$target" --bundles "$BUNDLES"
+          done
 
       # Rename each produced bundle to its public release name (matches the README
       # download table and the URLs install.sh builds). Those names carry no version, so
@@ -159,9 +169,9 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash   # `-o pipefail`, so a failed `grep` below cannot pass as an empty version
         env:
+          TARGETS: ${{ matrix.targets }}
           BUNDLES: ${{ matrix.bundles }}
         run: |
-          out="target/${{ matrix.target }}/release/bundle"
           version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
           # An empty version would make the check below match anything.
           [ -n "$version" ] || { echo "no version in Cargo.toml"; exit 1; }
@@ -180,26 +190,30 @@ jobs:
             return "$status"
           }
           collect() {
-            local files=("$out/$1"/*"$2")
-            [ -e "${files[0]}" ] || { echo "no $2 bundle"; exit 1; }
-            [ "${#files[@]}" -eq 1 ] || { echo "several $2 bundles: ${files[*]}"; exit 1; }
+            local out="$1" subdir="$2" ext="$3" dest="$4"
+            local files=("$out/$subdir"/*"$ext")
+            [ -e "${files[0]}" ] || { echo "no $ext bundle in $out/$subdir"; exit 1; }
+            [ "${#files[@]}" -eq 1 ] || { echo "several $ext bundles: ${files[*]}"; exit 1; }
             case "${files[0]}" in
-              *"$version"*) cp "${files[0]}" "$3" ;;
+              *"$version"*) cp "${files[0]}" "$dest" ;;
               *) echo "${files[0]} is not $version"; exit 1 ;;
             esac
           }
           # Driven by the formats this leg asked `tauri build` for, so a bundler that
           # stops emitting one fails the dry run instead of only the tag.
           tag="v${version}"
-          for format in ${BUNDLES//,/ }; do
-            case "$format" in
-              dmg)      collect dmg      .dmg      "${{ matrix.asset }}-${tag}.dmg"
-                        verify_dmg "${{ matrix.asset }}-${tag}.dmg" ;;
-              appimage) collect appimage .AppImage "${{ matrix.asset }}-${tag}.AppImage" ;;
-              deb)      collect deb      .deb      "${{ matrix.asset }}-${tag}.deb" ;;
-              rpm)      collect rpm      .rpm      "${{ matrix.asset }}-${tag}.rpm" ;;
-              *) echo "unknown bundle format: $format"; exit 1 ;;
-            esac
+          for target in ${TARGETS//,/ }; do
+            out="target/${target}/release/bundle"
+            for format in ${BUNDLES//,/ }; do
+              case "$format" in
+                dmg)      collect "$out" dmg      .dmg      "MySSH-${target}-${tag}.dmg"
+                          verify_dmg "MySSH-${target}-${tag}.dmg" ;;
+                appimage) collect "$out" appimage .AppImage "${{ matrix.asset }}-${tag}.AppImage" ;;
+                deb)      collect "$out" deb      .deb      "${{ matrix.asset }}-${tag}.deb" ;;
+                rpm)      collect "$out" rpm      .rpm      "${{ matrix.asset }}-${tag}.rpm" ;;
+                *) echo "unknown bundle format: $format"; exit 1 ;;
+              esac
+            done
           done
           ls -lh "${{ matrix.asset }}"-*.*
 
@@ -234,14 +248,14 @@ jobs:
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' |
                       Select-Object -First 1).Matches[0].Groups[1].Value
-          $setup = @(Get-ChildItem "target/${{ matrix.target }}/release/bundle/nsis/*-setup.exe")
+          $setup = @(Get-ChildItem "target/${{ matrix.targets }}/release/bundle/nsis/*-setup.exe")
           if ($setup.Count -ne 1) { throw "expected one installer, found $($setup.Count): $($setup.Name -join ', ')" }
           if ($setup[0].Name -notlike "*$version*") { throw "$($setup[0].Name) is not $version" }
 
           # Subsystem 3 (console) is what makes Windows open a terminal beside the
           # window. Offset: PE signature (4) + COFF header (20) + 68 into the optional
           # header, where the field sits in both PE32 and PE32+.
-          $exe = [IO.File]::ReadAllBytes("target/${{ matrix.target }}/release/MySSH.exe")
+          $exe = [IO.File]::ReadAllBytes("target/${{ matrix.targets }}/release/MySSH.exe")
           $subsystem = [BitConverter]::ToUInt16($exe, [BitConverter]::ToInt32($exe, 0x3C) + 92)
           if ($subsystem -ne 2) { throw "MySSH.exe links as subsystem $subsystem, expected 2 (Windows GUI)" }
 
@@ -251,8 +265,8 @@ jobs:
       - name: Upload GUI artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: gui-${{ matrix.target }}
-          path: ${{ matrix.asset }}*
+          name: gui-${{ matrix.name }}
+          path: ${{ matrix.asset }}-*.*
           retention-days: 1
           if-no-files-found: error
           overwrite: true
