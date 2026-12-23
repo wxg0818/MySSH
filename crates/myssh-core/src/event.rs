@@ -118,6 +118,27 @@ pub enum CoreEvent {
     },
 
     // -----------------------------------------------------------------------
+    // Session recording (asciicast v2 + GIF export)
+    // -----------------------------------------------------------------------
+    /// Recording started for a session; `path` is the `.cast` file being written.
+    RecordingStarted {
+        session_id: SessionId,
+        path: std::path::PathBuf,
+    },
+    /// Recording stopped (user action or the session ended); `path` is the
+    /// finished `.cast` file, or `Err` if it could not be flushed to disk.
+    RecordingStopped {
+        session_id: SessionId,
+        result: Result<std::path::PathBuf, String>,
+    },
+    /// A `.cast` recording finished exporting to a GIF, or failed to \u2014 e.g.
+    /// because `agg` is not installed (see [`crate::ssh::recording::export_gif`]).
+    RecordingGifExported {
+        cast_path: std::path::PathBuf,
+        result: Result<std::path::PathBuf, String>,
+    },
+
+    // -----------------------------------------------------------------------
     // File Manager events
     // -----------------------------------------------------------------------
     /// Remote directory listing completed.

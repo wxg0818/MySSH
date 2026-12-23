@@ -33,10 +33,10 @@ Download your desktop installer from [**Releases**](https://github.com/wxg0818/M
 
 | Platform | File |
 |----------|------|
-| macOS Apple Silicon | `MySSH-aarch64-apple-darwin-v1.0.0.dmg` |
-| macOS Intel | `MySSH-x86_64-apple-darwin-v1.0.0.dmg` |
-| Linux x86_64 | `MySSH-x86_64-v1.0.0.AppImage` / `.deb` / `.rpm` |
-| Windows x86_64 | `MySSH-x86_64-setup-v1.0.0.exe` |
+| macOS Apple Silicon | `MySSH-aarch64-apple-darwin-v1.0.1.dmg` |
+| macOS Intel | `MySSH-x86_64-apple-darwin-v1.0.1.dmg` |
+| Linux x86_64 | `MySSH-x86_64-v1.0.1.AppImage` / `.deb` / `.rpm` |
+| Windows x86_64 | `MySSH-x86_64-setup-v1.0.1.exe` |
 
 ### Homebrew on macOS
 
@@ -51,7 +51,7 @@ Run `brew update` and `brew upgrade --cask wxg0818/myssh/myssh` when the tap pub
 
 If the same copy of `MySSH.app` from the release is already in `/Applications`, add `--adopt` to the install command. If macOS blocks the first launch, follow [Apple's instructions for opening the app](https://support.apple.com/en-us/102445).
 
-MySSH itself runs without an account and reads your existing `~/.ssh/config`, including hosts behind a bastion (`ProxyJump`).
+MySSH itself runs without an account, reads your existing `~/.ssh/config` (including hosts behind a bastion via `ProxyJump`), and can bulk-import hosts from Xshell and external OpenSSH config files.
 
 ---
 
@@ -61,6 +61,9 @@ Add a server once and the dashboard shows whether it is up, how quickly it answe
 
 ### Live dashboard
 Host cards show connection status, a copyable address and latency, plus uptime and the operating system when available. The header counts all, online, alerting and offline hosts. Set a host's group and tags straight from its card, filter by group, group by tag, sort, or drag a name to set your own order. MySSH measures SSH latency on the monitoring connection it already holds. For a port check, it measures the TCP handshake.
+
+### Host import (Xshell & OpenSSH Config)
+Click **Import** next to **Add host** on the dashboard to migrate existing sessions in two steps — pick a source (**Auto-detect**, **Xshell**, or **OpenSSH Config**) and drop or browse `.xts` archives, `.xsh` files, folders of `.xsh` sessions, or standard SSH `config` files. Before writing to `hosts.toml`, MySSH previews detected sources, hosts, new groups (nested folders map to flat groups such as `Prod / East`, without creating empty groups), warnings and skipped entries. Name conflicts default to **Skip** (never overwriting existing hosts) with an optional **Auto-rename** mode. Encrypted Xshell passwords are never written in plaintext and are flagged as warnings; OpenSSH imports preserve `IdentityFile`, `ProxyJump`, `LocalForward` and `ForwardAgent`.
 
 ### Terminals and split panes
 Full PTY sessions in tabs, split side by side or top to bottom. Each pane has a header with its host and `user@address`. In a split, the pane that takes your keystrokes has a blue frame and a solid cursor; the others show a hollow one. Move between panes with ⌘[ / ⌘] (Ctrl+Alt+← / → on Windows and Linux); those keys never reach the shell. A second session to the same host is numbered `web-01 #2` and keeps its number. The sidebar counts connected terminals, and the status bar names the focused pane and its latency.
@@ -82,14 +85,14 @@ When history suggestions appear, press `Tab` for the remote shell's usual comple
 If a server or jump host changes its host key, MySSH stops the connection and shows the saved and new fingerprints. Verify the new fingerprint through a trusted server console or administrator. If it matches, choose **Update key and reconnect** to recover the affected sessions. MySSH backs up `known_hosts` before replacing a key.
 
 ### Output highlighting
-Logs that are plain text on the server get colour on your screen: log levels, timestamps, UUIDs, IP addresses, URLs, Java stack frames, exceptions and words such as `failed` or `ok`. Each built-in group can be switched off. Add your own rules in Settings — a regular expression, a colour, bold or underline, the matched text or the whole line — and try them on a log of your own before saving. Copying gives back the text exactly as the server sent it, and full-screen programs such as vim, top and less are left alone. Rules export and import as JSON, so they move between machines.
+Logs that are plain text on the server get colour on your screen: log levels, timestamps, UUIDs, IP addresses, URLs, Java stack frames, exceptions and words such as `failed` or `ok`. Each built-in group can be switched off, and toggling the master switch off collapses the rule editor while keeping your configuration intact. Add your own rules in Settings — a regular expression, a colour, bold or underline, the matched text or the whole line — and try them on a log of your own before saving. Copying gives back the text exactly as the server sent it, and full-screen programs such as vim, top and less are left alone. Rules export and import as JSON, so they move between machines.
 
 <img src="assets/highlight.webp" alt="Terminal output highlighting rules and preview in MySSH settings" width="900">
 
 ### Two panel SFTP
 Local on the left, remote on the right. Select files and folders to transfer them in batches, drag them from one side to the other, or drop files from your file manager onto the remote pane. The file list shows modification times, and a progress bar tracks transfers. Edit local or remote UTF-8 text files up to 1 MiB in place. When you delete remote files, MySSH lists the items for confirmation.
 
-Click a folder to open it, or jump via the clickable breadcrumb bar. Sort entries by name, size or modification time. Double-click a text file to edit it inline (with ⌘F / Ctrl+F in-file search and optimistic conflict detection on save), or double-click a binary file to inspect and download it. Remote uploads write to a `.filepart` temporary file before atomic replacement and verify digests when resuming interrupted transfers. Optionally mirror terminal `cd` changes into the expanded SFTP panel from Settings.
+Click a folder to open it, or jump via the clickable breadcrumb bar. Sort entries by name, size or modification time. Double-click a text file to edit it inline (with ⌘F / Ctrl+F in-file search and optimistic conflict detection on save), or double-click a binary file to inspect and download it. Remote uploads verify live target existence on the server before prompting to overwrite, write to a `.filepart` temporary file before atomic replacement, and verify digests when resuming interrupted transfers. In Settings you can configure a **Default download folder** (defaults to your OS Downloads folder, with **Save directly to default folder** enabled by default) and optionally mirror terminal `cd` changes into the expanded SFTP panel.
 
 <img src="assets/demo.gif" alt="MySSH demo opening a terminal from the dashboard, then editing a remote file in the docked SFTP browser" width="900">
 
@@ -174,6 +177,7 @@ The figures below are previously documented measurements on an M4 Mac with both 
 | Processes | 4 | 9 | 1 |
 | Live metrics dashboard | ✅ | ✅ | ❌ |
 | Two panel SFTP | ✅ | ✅ | ❌ |
+| Bulk host import (Xshell / OpenSSH) | ✅ | ✅ | ❌ |
 | Snippets on many hosts | ✅ | ✅ | ❌ |
 | One click key setup | ✅ | ❌ | ❌ |
 | Account required | ❌ | ✅ | ❌ |
@@ -191,7 +195,7 @@ Build the terminal version from this repository with Cargo or Nix.
 
 ![MySSH TUI dashboard with example hosts](assets/tui.webp)
 
-Same engine underneath: the repo is a cargo workspace where `crates/myssh-core` holds the logic and the frontends sit on top. Dashboard, SFTP, snippets, multi session tabs, fuzzy search, plus four themes (`default`, `dracula`, `nord`, `gruvbox`) and remappable keys in `config.toml`. Split panes, Quick commands, output highlighting and hidden hosts are in the desktop app only.
+Same engine underneath: the repo is a cargo workspace where `crates/myssh-core` holds the logic and the frontends sit on top. Dashboard, SFTP, snippets, multi session tabs, fuzzy search, plus four themes (`default`, `dracula`, `nord`, `gruvbox`) and remappable keys in `config.toml`. Split panes, synchronized input, terminal search, bulk host import, Quick commands, output highlighting and hidden hosts are in the desktop app only.
 
 ```bash
 # From a local checkout

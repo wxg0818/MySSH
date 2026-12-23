@@ -15,6 +15,7 @@ pub mod password;
 pub mod pool;
 pub mod probe;
 pub mod pty;
+pub mod recording;
 pub mod services;
 pub mod session;
 pub mod sftp;

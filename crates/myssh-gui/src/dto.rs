@@ -5,6 +5,10 @@
 use serde::{Deserialize, Serialize};
 
 use myssh_core::config::app_config::UpdateConfig;
+use myssh_core::config::import::{
+    ConflictKind, ConflictPolicy, ImportPreview, ImportResult, ImportSource, ImportWarning,
+    ImportedHostCandidate, SkippedEntry,
+};
 use myssh_core::config::snippet_templates::{
     RunMode, SnippetTemplate, TemplateCategory, TemplateParam, TEMPLATE_PREFIX,
 };
@@ -143,6 +147,199 @@ pub struct HostInputDto {
     pub local_forwards: Vec<LocalForwardDto>,
     pub tunnel_autostart: bool,
     pub forward_agent: bool,
+}
+
+/// Format selector for one-time host import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportSourceDto {
+    Auto,
+    Xshell,
+    SshConfig,
+}
+
+impl From<ImportSourceDto> for ImportSource {
+    fn from(value: ImportSourceDto) -> Self {
+        match value {
+            ImportSourceDto::Auto => Self::Auto,
+            ImportSourceDto::Xshell => Self::Xshell,
+            ImportSourceDto::SshConfig => Self::SshConfig,
+        }
+    }
+}
+
+impl From<ImportSource> for ImportSourceDto {
+    fn from(value: ImportSource) -> Self {
+        match value {
+            ImportSource::Auto => Self::Auto,
+            ImportSource::Xshell => Self::Xshell,
+            ImportSource::SshConfig => Self::SshConfig,
+        }
+    }
+}
+
+/// Non-destructive conflict resolution policy for host import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ConflictPolicyDto {
+    Skip,
+    Rename,
+}
+
+impl From<ConflictPolicyDto> for ConflictPolicy {
+    fn from(value: ConflictPolicyDto) -> Self {
+        match value {
+            ConflictPolicyDto::Skip => Self::Skip,
+            ConflictPolicyDto::Rename => Self::Rename,
+        }
+    }
+}
+
+/// Conflict classification for a previewed import candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ConflictKindDto {
+    None,
+    ExistingManual,
+    ExistingSshConfig,
+    DuplicateInBatch,
+}
+
+impl From<ConflictKind> for ConflictKindDto {
+    fn from(value: ConflictKind) -> Self {
+        match value {
+            ConflictKind::None => Self::None,
+            ConflictKind::ExistingManual => Self::ExistingManual,
+            ConflictKind::ExistingSshConfig => Self::ExistingSshConfig,
+            ConflictKind::DuplicateInBatch => Self::DuplicateInBatch,
+        }
+    }
+}
+
+/// Redacted preview row for one candidate host. Secrets (`password`, `identity_file`)
+/// never cross the IPC boundary; only boolean indicators are exposed.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportCandidateDto {
+    pub index: u32,
+    pub name: String,
+    pub hostname: String,
+    pub user: String,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    pub has_key: bool,
+    pub has_proxy_jump: bool,
+    pub conflict: ConflictKindDto,
+    pub origin: String,
+}
+
+impl ImportCandidateDto {
+    pub fn from_candidate(index: usize, candidate: &ImportedHostCandidate) -> Self {
+        Self {
+            index: index as u32,
+            name: candidate.host.name.clone(),
+            hostname: candidate.host.hostname.clone(),
+            user: candidate.host.user.clone(),
+            port: candidate.host.port,
+            group_name: candidate.group_name.clone(),
+            notes: candidate.host.notes.clone(),
+            has_key: candidate.host.identity_file.is_some(),
+            has_proxy_jump: candidate.host.proxy_jump.is_some(),
+            conflict: candidate.conflict.into(),
+            origin: candidate.origin.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportWarningDto {
+    pub origin: String,
+    pub message: String,
+}
+
+impl From<&ImportWarning> for ImportWarningDto {
+    fn from(value: &ImportWarning) -> Self {
+        Self {
+            origin: value.origin.clone(),
+            message: value.message.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedEntryDto {
+    pub origin: String,
+    pub reason: String,
+}
+
+impl From<&SkippedEntry> for SkippedEntryDto {
+    fn from(value: &SkippedEntry) -> Self {
+        Self {
+            origin: value.origin.clone(),
+            reason: value.reason.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPreviewDto {
+    pub preview_id: String,
+    pub detected_sources: Vec<ImportSourceDto>,
+    pub candidates: Vec<ImportCandidateDto>,
+    pub groups_to_create: Vec<String>,
+    pub warnings: Vec<ImportWarningDto>,
+    pub skipped: Vec<SkippedEntryDto>,
+}
+
+impl ImportPreviewDto {
+    pub fn from_preview(preview_id: String, preview: &ImportPreview) -> Self {
+        Self {
+            preview_id,
+            detected_sources: preview
+                .detected_sources
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect(),
+            candidates: preview
+                .candidates
+                .iter()
+                .enumerate()
+                .map(|(idx, c)| ImportCandidateDto::from_candidate(idx, c))
+                .collect(),
+            groups_to_create: preview.groups_to_create.clone(),
+            warnings: preview.warnings.iter().map(Into::into).collect(),
+            skipped: preview.skipped.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportResultDto {
+    pub added: u32,
+    pub renamed: u32,
+    pub skipped: u32,
+    pub created_groups: u32,
+    pub groups: Vec<HostGroupDto>,
+}
+
+impl ImportResultDto {
+    pub fn from_result(result: ImportResult, groups: Vec<HostGroup>) -> Self {
+        Self {
+            added: result.added as u32,
+            renamed: result.renamed as u32,
+            skipped: result.skipped as u32,
+            created_groups: result.created_groups as u32,
+            groups: groups.into_iter().map(Into::into).collect(),
+        }
+    }
 }
 
 /// A named host group shared by the dashboard and the host editor.
@@ -1737,5 +1934,40 @@ mod tests {
         };
         let ev = serde_json::to_value(&err).expect("serialize sftp err");
         assert_eq!(ev["hostKey"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn import_preview_dto_never_leaks_secrets() {
+        let candidate = ImportedHostCandidate {
+            host: Host {
+                name: "prod-1".into(),
+                hostname: "10.0.0.1".into(),
+                user: "deploy".into(),
+                port: 22,
+                password: Some("super-secret".into()),
+                identity_file: Some("/home/me/.ssh/id_ed25519".into()),
+                proxy_jump: Some("bastion".into()),
+                source: HostSource::Manual,
+                ..Host::default()
+            },
+            origin: "backup.xts".into(),
+            group_name: Some("生产 / 华东".into()),
+            conflict: ConflictKind::None,
+        };
+        let preview = ImportPreview {
+            detected_sources: vec![ImportSource::Xshell],
+            candidates: vec![candidate],
+            groups_to_create: vec!["生产 / 华东".into()],
+            warnings: vec![],
+            skipped: vec![],
+        };
+        let dto = ImportPreviewDto::from_preview("import-1".into(), &preview);
+        let serialized = serde_json::to_string(&dto).expect("serialize import preview");
+        assert!(!serialized.contains("super-secret"));
+        assert!(!serialized.contains("id_ed25519"));
+        assert!(!serialized.contains("password"));
+        assert!(!serialized.contains("identityFile"));
+        assert!(serialized.contains("\"hasKey\":true"));
+        assert!(serialized.contains("\"hasProxyJump\":true"));
     }
 }

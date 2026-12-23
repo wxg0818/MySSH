@@ -6,10 +6,12 @@
   // `sftp-*` events, §3.4). Local browsing uses list_local_dir (returns directly);
   // remote uses sftp_list (arrives as an event). Semantic tokens only (§5.1).
   import { onMount, onDestroy, tick } from 'svelte';
-  import { homeDir } from '@tauri-apps/api/path';
+  import { get } from 'svelte/store';
+  import { downloadDir, homeDir } from '@tauri-apps/api/path';
   import { getCurrentWebview } from '@tauri-apps/api/webview';
   import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
   import { Button, Icon } from '$lib/theme';
+  import { dialogs } from '$lib/stores/dialogs';
   import Modal from '$lib/components/Modal.svelte';
   import Select from '$lib/components/Select.svelte';
   import HostResources from './HostResources.svelte';
@@ -39,7 +41,7 @@
     type PaneSide
   } from '$lib/stores/sftp';
   import { transferHistory, type TransferRecord } from '$lib/stores/transferHistory';
-  import { syncTerminalCwd } from '$lib/stores/settings';
+  import { defaultDownloadDir, directDownload, syncTerminalCwd } from '$lib/stores/settings';
   import { lastError } from '$lib/stores/notifications';
   import { maskText } from '$lib/stores/streamer';
   import { dropPoint, isMac, isWindows } from '$lib/platform';
@@ -50,6 +52,7 @@
     sftpOpen,
     SftpOpenError,
     sftpList,
+    sftpExistingPaths,
     sftpClose,
     sftpUpload,
     sftpDownload,
@@ -795,11 +798,19 @@
   }
 
   // `dir` defaults to the other pane's current directory; a drop onto a folder row
-  // passes that folder instead.
+  // passes that folder instead. Checks live existence on the server first so files
+  // renamed/deleted in the terminal or externally never trigger stale overwrite prompts.
   function upload(files: Array<Pick<FileEntryDto, 'name' | 'path'>>, dir = view?.remote.path): void {
     const id = backendId;
-    if (id == null || !view || dir == null) return;
-    unlessClashing('remote', files.map((file) => file.name), dir, () =>
+    if (id == null || !view || dir == null || files.length === 0) return;
+    const names = files.map((file) => file.name);
+    const twice = repeatedName(names, false);
+    if (twice) {
+      lastError.set(`Two of the items would both be '${twice}' in ${dir}.`);
+      return;
+    }
+
+    const startUpload = (): void =>
       enqueue(
         files.map((file) => () => {
           const remotePath = joinRemote(dir, file.name);
@@ -815,8 +826,28 @@
             .catch(onDispatchError(id));
         }),
         true
-      )
-    );
+      );
+
+    const remotePaths = files.map((file) => joinRemote(dir, file.name));
+    void sftpExistingPaths(id, remotePaths)
+      .then((existing) => {
+        if (destroyed || backendId !== id) return;
+        const liveCount = existing.length;
+        // If our cached listing disagrees with the server (e.g. file renamed in terminal),
+        // silently refresh the remote directory so the pane catches up.
+        if (view?.remote.path === dir && !view.remote.loading) {
+          const cachedCount = clashCount(names, view.remote.entries, false);
+          if (cachedCount !== liveCount) {
+            refreshRemote(dir);
+          }
+        }
+        if (liveCount > 0) overwrite = { count: liveCount, dir, run: startUpload };
+        else startUpload();
+      })
+      .catch(() => {
+        if (destroyed || backendId !== id) return;
+        unlessClashing('remote', names, dir, startUpload);
+      });
   }
 
   // The local path is the listed name joined onto `dir`, so only a plain name goes.
@@ -899,23 +930,55 @@
     }
   }
 
-  // A context-menu download can target any local directory, including one not shown
-  // in the local pane. Read that directory so the existing replace prompt still works.
+  async function resolveDefaultDownloadDir(): Promise<string> {
+    const configured = get(defaultDownloadDir).trim();
+    if (configured) return configured;
+    try {
+      const osDownloads = await downloadDir();
+      if (osDownloads) return osDownloads;
+    } catch {
+      // Fallback below when OS downloads directory is unavailable.
+    }
+    try {
+      const home = await homeDir();
+      if (home) return home;
+    } catch {
+      // Fallback to current local pane directory.
+    }
+    return view?.local.path || '/';
+  }
+
+  // A context-menu or preview download uses the configured default download folder
+  // directly when `directDownload` is enabled (falling back to a folder picker if the
+  // configured folder is missing/unreadable), or opens the folder picker seeded there.
   async function chooseDownload(files: FileEntryDto[]): Promise<void> {
     const id = backendId;
-    const defaultPath = view?.local.path;
     if (!active || destroyed || id == null || !view || choosingDownload || files.length === 0) return;
     const generation = ++downloadSelectionGeneration;
     const stillActive = () =>
       active && !destroyed && backendId === id && generation === downloadSelectionGeneration;
     choosingDownload = true;
     try {
+      const defaultPath = await resolveDefaultDownloadDir();
+      if (!stillActive()) return;
+
+      if (get(directDownload)) {
+        try {
+          const entries = await listLocalDir(defaultPath);
+          if (stillActive()) download(files, defaultPath, entries);
+          return;
+        } catch (err) {
+          if (!stillActive()) return;
+          lastError.set(`默认下载目录不可用（${defaultPath}），请重新选择目录：${errMsg(err)}`);
+        }
+      }
+
       const directory = await openFileDialog({
         title: '选择下载目录',
         directory: true,
         multiple: false,
         recursive: true,
-        defaultPath: defaultPath || undefined
+        defaultPath: defaultPath || view.local.path || undefined
       });
       if (!directory || !stillActive()) return;
       const entries = await listLocalDir(directory);
@@ -1070,7 +1133,10 @@
     readScale();
     void webview
       .onDragDropEvent((event) => {
-        if (!active || !view) return;
+        if (!active || !view || get(dialogs).length > 0) {
+          osDrop = null;
+          return;
+        }
         const p = event.payload;
         if (p.type === 'leave') {
           osDrop = null;
@@ -1273,10 +1339,15 @@
       ]);
     } else if (prompt.target) {
       const from = prompt.target.path;
+      const to = joinRemote(dir, value);
       enqueue([
         () => {
-          sftp.pushOp(id, { kind: 'rename', refresh: 'remote' });
-          void sftpRename(id, from, joinRemote(dir, value)).catch(onDispatchError(id));
+          sftp.pushOp(id, {
+            kind: 'rename',
+            refresh: 'remote',
+            rename: { from, to, newName: value }
+          });
+          void sftpRename(id, from, to).catch(onDispatchError(id));
         }
       ]);
     }
@@ -1797,8 +1868,7 @@
           onclick={() => {
             const target = info.entry;
             binaryInfo = null;
-            if (compact) void chooseDownload([target]);
-            else download([target]);
+            void chooseDownload([target]);
           }}
         >
           {copy.download}

@@ -12,6 +12,8 @@
     maxSplits,
     showHiddenFiles,
     syncTerminalCwd,
+    defaultDownloadDir,
+    directDownload,
     terminalScrollback,
     outputHighlight,
     hiddenAccess,
@@ -39,6 +41,8 @@
     void maxSplits.hydrate();
     void showHiddenFiles.hydrate();
     void syncTerminalCwd.hydrate();
+    void defaultDownloadDir.hydrate();
+    void directDownload.hydrate();
     void terminalScrollback.hydrate();
     void outputHighlight.hydrate();
     void hiddenAccess.hydrate();

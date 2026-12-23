@@ -382,6 +382,27 @@ describe('sftp reducers', () => {
     });
   });
 
+  it('optimistically updates remote entries when rename completes so old name stops clashing', () => {
+    const base = newSession('prod');
+    const withFile: SftpSession = {
+      ...base,
+      remote: applyListing(base.remote, '/srv', [
+        { name: 'app.jar', path: '/srv/app.jar', isDir: false, size: 128, modified: null }
+      ]),
+      pending: [
+        {
+          kind: 'rename',
+          refresh: 'remote',
+          rename: { from: '/srv/app.jar', to: '/srv/app.jar.bak', newName: 'app.jar.bak' }
+        }
+      ]
+    };
+    const after = applyOpDone(withFile, true);
+    expect(after.remote.entries[0]).toMatchObject({ name: 'app.jar.bak', path: '/srv/app.jar.bak' });
+    expect(clashCount(['app.jar'], after.remote.entries, false)).toBe(0);
+    expect(clashCount(['app.jar.bak'], after.remote.entries, false)).toBe(1);
+  });
+
   it('formatBytes is human readable', () => {
     expect(formatBytes(512)).toBe('512 B');
     expect(formatBytes(2048)).toBe('2.0 KB');

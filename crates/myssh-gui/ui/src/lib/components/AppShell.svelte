@@ -153,7 +153,7 @@
 <svelte:window onkeydown={onKeydown} oncontextmenu={onContextMenu} />
 
 <div
-  class="relative grid h-screen grid-rows-[1fr_auto] overflow-hidden bg-bg text-fg transition-[grid-template-columns] duration-200 ease-out {$contentFullscreen
+  class="relative grid h-screen grid-rows-[1fr_auto] overflow-hidden bg-bg text-fg transition-[grid-template-columns] duration-[320ms] ease-[cubic-bezier(0.34,1.24,0.64,1)] motion-reduce:transition-none {$contentFullscreen
     ? 'grid-cols-[0px_1fr]'
     : $sidebarCollapsed
       ? 'grid-cols-[var(--rail-w)_1fr]'

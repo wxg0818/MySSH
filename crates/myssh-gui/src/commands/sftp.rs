@@ -100,6 +100,29 @@ pub fn sftp_list(
     Ok(())
 }
 
+/// Check which of the given remote paths currently exist on the server. Runs on
+/// the browse channel so live overwrite checks never wait on active transfers.
+#[tauri::command]
+#[specta::specta]
+pub async fn sftp_existing_paths(
+    state: State<'_, GuiState>,
+    session_id: u64,
+    paths: Vec<String>,
+) -> Result<Vec<String>, CommandError> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (reply, rx) = oneshot::channel();
+    state
+        .try_send_sftp(session_id, SftpCommand::CheckExisting { paths, reply })
+        .map_err(|message| CommandError { message })?;
+    rx.await
+        .map_err(|_| CommandError {
+            message: "SFTP session closed before checking existing paths".to_string(),
+        })?
+        .map_err(|message| CommandError { message })
+}
+
 /// Upload a local file or folder to a remote path (tech-gui.md §4.2). Allocates and
 /// returns the transfer id owned by this session so `transfer-progress` and per-task
 /// cancel/pause/resume controls route back to the exact task (§3.4).

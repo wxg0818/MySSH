@@ -52,6 +52,17 @@ const RESUME_VERIFY_SAMPLE_BYTES: u64 = 64 * 1024;
 /// Close the auxiliary parallel/save SFTP channel after this much idle time so it
 /// does not hold a remote `MaxSessions` slot indefinitely.
 const TRANSFER_CHANNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// After the main SFTP SSH session has been alive this long, its TCP congestion /
+/// send window may have degraded (e.g. after sleep, route change, or gateway QoS).
+/// Large transfers (>= `FRESH_TRANSFER_MIN_BYTES`) will open a fresh dedicated
+/// SSH/TCP session for the auxiliary transfer channel and release it after idle.
+const STALE_SSH_SESSION_AGE: Duration = Duration::from_secs(30 * 60);
+/// Minimum transfer size (1 MiB) before spinning up a fresh dedicated SSH/TCP
+/// connection on a long-lived SFTP session.
+const FRESH_TRANSFER_MIN_BYTES: u64 = 1024 * 1024;
+/// Emit a `warn` diagnostic log when a large (>= 1 MiB) parallel transfer finishes
+/// slower than this throughput so slow transfers are visible under default logging.
+const SLOW_TRANSFER_WARN_MIB_PER_SEC: f64 = 5.0;
 static EDIT_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Version fingerprint of an editable text file at load time, used for optimistic
@@ -197,12 +208,19 @@ pub enum SftpCommand {
         expected_version: Option<EditableFileVersion>,
         reply: oneshot::Sender<Result<(), WriteTextError>>,
     },
+    /// Check which of the given remote paths currently exist on the server.
+    /// Handled on the browse channel so it never blocks behind an active transfer.
+    CheckExisting {
+        paths: Vec<String>,
+        reply: oneshot::Sender<Result<Vec<String>, String>>,
+    },
     /// Shut down the task gracefully.
     Disconnect,
 }
 
 /// A command and the cancel count it was sent under (see [`SftpManager::cancel`]).
 type Queued = (u64, SftpCommand);
+type ExistingPathsRequest = (Vec<String>, oneshot::Sender<Result<Vec<String>, String>>);
 
 // ---------------------------------------------------------------------------
 // SftpManager — handle held by App to communicate with the background task
@@ -216,6 +234,7 @@ type Queued = (u64, SftpCommand);
 pub struct SftpManager {
     cmd_tx: mpsc::Sender<Queued>,
     list_tx: watch::Sender<Option<String>>,
+    stat_tx: mpsc::Sender<ExistingPathsRequest>,
     /// Shared with the task rather than queued: the transfer to stop holds the queue
     /// until it ends.
     cancels: Arc<Cancels>,
@@ -248,6 +267,7 @@ impl SftpManager {
         let session = SshSession::connect_with(host, Passwords::Ask(&mut prompter))
             .await
             .context("SFTP SSH connect")?;
+        let connected_at = time::Instant::now();
         // The login is bounded step by step; the channel must not hang either.
         let sftp = time::timeout(OPEN_TIMEOUT, async {
             let stream = session
@@ -269,6 +289,8 @@ impl SftpManager {
 
         Ok(Self::start(
             Some(session),
+            Some(host.clone()),
+            Some(connected_at),
             sftp,
             event_tx,
             host.name.clone(),
@@ -278,6 +300,8 @@ impl SftpManager {
 
     fn start(
         ssh: Option<SshSession>,
+        host: Option<Host>,
+        connected_at: Option<time::Instant>,
         sftp: SftpSession,
         event_tx: mpsc::Sender<CoreEvent>,
         host_name: String,
@@ -285,6 +309,7 @@ impl SftpManager {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<Queued>(64);
         let (list_tx, list_rx) = watch::channel(None);
+        let (stat_tx, stat_rx) = mpsc::channel(16);
         let cancels = Arc::new(Cancels::default());
 
         // `session` and `sftp` are owned by this async block.  If the task
@@ -302,10 +327,12 @@ impl SftpManager {
             let browse_session = Arc::clone(&sftp);
             let browse_events = event_tx.clone();
             let listings = tokio::spawn(async move {
-                sftp_list_loop(&browse_session, list_rx, &browse_events).await;
+                sftp_list_loop(&browse_session, list_rx, stat_rx, &browse_events).await;
             });
             let options = TransferOptions {
                 ssh: ssh.as_ref(),
+                host: host.as_ref(),
+                connected_at,
                 settings,
             };
             sftp_task_loop(&sftp, cmd_rx, &event_tx, &task_cancels, options).await;
@@ -317,6 +344,7 @@ impl SftpManager {
         Self {
             cmd_tx,
             list_tx,
+            stat_tx,
             cancels,
         }
     }
@@ -326,6 +354,9 @@ impl SftpManager {
         match cmd {
             SftpCommand::ListDir(path) => {
                 let _ = self.list_tx.send(Some(path));
+            }
+            SftpCommand::CheckExisting { paths, reply } => {
+                let _ = self.stat_tx.try_send((paths, reply));
             }
             cmd => {
                 let _ = self.cmd_tx.try_send((self.cancels.count(), cmd));
@@ -340,6 +371,13 @@ impl SftpManager {
                 .list_tx
                 .send(Some(path))
                 .map_err(|_| "SFTP session is closed"),
+            SftpCommand::CheckExisting { paths, reply } => self
+                .stat_tx
+                .try_send((paths, reply))
+                .map_err(|err| match err {
+                    mpsc::error::TrySendError::Full(_) => "SFTP browse queue is busy",
+                    mpsc::error::TrySendError::Closed(_) => "SFTP session is closed",
+                }),
             cmd => self
                 .cmd_tx
                 .try_send((self.cancels.count(), cmd))
@@ -394,27 +432,54 @@ impl Drop for SftpManager {
 async fn sftp_list_loop(
     sftp: &SftpSession,
     mut requests: watch::Receiver<Option<String>>,
+    mut stat_rx: mpsc::Receiver<ExistingPathsRequest>,
     event_tx: &mpsc::Sender<CoreEvent>,
 ) {
-    while requests.changed().await.is_ok() {
-        let Some(path) = requests.borrow_and_update().clone() else {
-            continue;
-        };
-        let result = do_list_dir(sftp, &path).await;
-        // Keep one directory read in flight. A newer navigation supersedes its result.
-        if !matches!(requests.has_changed(), Ok(false)) {
-            continue;
-        }
-        let event = match result {
-            Ok(entries) => CoreEvent::FileDirListed { path, entries },
-            Err(err) => CoreEvent::SftpDirListFailed {
-                reason: format!("ListDir failed: {err:#}"),
-            },
-        };
-        if event_tx.send(event).await.is_err() {
-            break;
+    loop {
+        tokio::select! {
+            changed = requests.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let Some(path) = requests.borrow_and_update().clone() else {
+                    continue;
+                };
+                let result = do_list_dir(sftp, &path).await;
+                // Keep one directory read in flight. A newer navigation supersedes its result.
+                if !matches!(requests.has_changed(), Ok(false)) {
+                    continue;
+                }
+                let event = match result {
+                    Ok(entries) => CoreEvent::FileDirListed { path, entries },
+                    Err(err) => CoreEvent::SftpDirListFailed {
+                        reason: format!("ListDir failed: {err:#}"),
+                    },
+                };
+                if event_tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+            req = stat_rx.recv() => {
+                let Some((paths, reply)) = req else {
+                    break;
+                };
+                let result = do_check_existing(sftp, paths).await;
+                let _ = reply.send(result);
+            }
         }
     }
+}
+
+async fn do_check_existing(sftp: &SftpSession, paths: Vec<String>) -> Result<Vec<String>, String> {
+    let mut existing = Vec::new();
+    for path in paths {
+        match sftp.try_exists(&path).await {
+            Ok(true) => existing.push(path),
+            Ok(false) => {}
+            Err(err) => return Err(format!("Failed to check '{path}': {err}")),
+        }
+    }
+    Ok(existing)
 }
 
 async fn sftp_task_loop(
@@ -552,6 +617,11 @@ async fn sftp_task_loop(
                     expected_version.as_ref(),
                 )
                 .await;
+                let _ = reply.send(result);
+            }
+
+            SftpCommand::CheckExisting { paths, reply } => {
+                let result = do_check_existing(sftp, paths).await;
                 let _ = reply.send(result);
             }
 
@@ -885,7 +955,74 @@ impl TreePlan {
 #[derive(Clone, Copy, Default)]
 struct TransferOptions<'a> {
     ssh: Option<&'a SshSession>,
+    host: Option<&'a Host>,
+    connected_at: Option<time::Instant>,
     settings: SftpConfig,
+}
+
+impl TransferOptions<'_> {
+    fn session_age(&self) -> Duration {
+        self.connected_at
+            .map(|started| started.elapsed())
+            .unwrap_or_default()
+    }
+}
+
+fn should_open_fresh_transfer_session(
+    session_age: Duration,
+    transfer_bytes: u64,
+    has_host: bool,
+) -> bool {
+    has_host && session_age >= STALE_SSH_SESSION_AGE && transfer_bytes >= FRESH_TRANSFER_MIN_BYTES
+}
+
+fn transfer_throughput_mib_per_sec(bytes: u64, elapsed: Duration) -> Option<f64> {
+    let secs = elapsed.as_secs_f64();
+    if bytes == 0 || secs <= 0.0 {
+        return None;
+    }
+    Some((bytes as f64 / (1024.0 * 1024.0)) / secs)
+}
+
+fn log_transfer_metrics(
+    kind: &str,
+    bytes: u64,
+    elapsed: Duration,
+    chunk_bytes: u32,
+    concurrency: usize,
+    dedicated_session: bool,
+    session_age: Duration,
+) {
+    let Some(mib_per_sec) = transfer_throughput_mib_per_sec(bytes, elapsed) else {
+        return;
+    };
+    let elapsed_ms = elapsed.as_millis();
+    let session_age_secs = session_age.as_secs();
+    if bytes >= FRESH_TRANSFER_MIN_BYTES && mib_per_sec < SLOW_TRANSFER_WARN_MIB_PER_SEC {
+        tracing::warn!(
+            kind,
+            bytes,
+            elapsed_ms,
+            throughput_mib_s = format_args!("{mib_per_sec:.2}"),
+            chunk_bytes,
+            concurrency,
+            dedicated_session,
+            session_age_secs,
+            "Slow parallel SFTP transfer completed"
+        );
+    } else {
+        tracing::info!(
+            kind,
+            bytes,
+            elapsed_ms,
+            throughput_mib_s = format_args!("{mib_per_sec:.2}"),
+            chunk_bytes,
+            concurrency,
+            dedicated_session,
+            session_age_secs,
+            "Parallel SFTP transfer completed"
+        );
+    }
 }
 
 /// Session-scoped reusable auxiliary SFTP channel (shared by parallel transfers and
@@ -914,41 +1051,102 @@ impl TransferChannelCache {
         options: TransferOptions<'_>,
         cancel: &Cancel<'_>,
         kind: &str,
+        transfer_bytes: u64,
     ) -> anyhow::Result<Option<&TransferChannel>> {
+        let session_age = options.session_age();
+        let wants_fresh =
+            should_open_fresh_transfer_session(session_age, transfer_bytes, options.host.is_some());
+
+        // Upgrade a cached channel backed by a stale main SSH session when a large
+        // transfer starts, so it gets a fresh TCP congestion / send window.
+        if wants_fresh && self.channel.as_ref().is_some_and(|ch| !ch.is_dedicated()) {
+            tracing::info!(
+                kind,
+                transfer_bytes,
+                session_age_secs = session_age.as_secs(),
+                "Refreshing auxiliary SFTP channel onto a dedicated SSH connection for large transfer"
+            );
+            self.invalidate();
+        }
+
         if self.channel.is_none() {
             let Some(ssh) = options.ssh else {
                 return Ok(None);
             };
-            let opened = tokio::select! {
-                result = time::timeout(OPEN_TIMEOUT, TransferChannel::open(ssh, options.settings)) => result,
-                () = cancel.cancelled() => return Err(Cancelled.into()),
-            };
-            match opened {
-                Ok(Ok(ch)) => {
-                    tracing::info!(
-                        kind,
-                        read_bytes = ch.read_bytes,
-                        write_bytes = ch.write_bytes,
-                        download_concurrency = options.settings.download_requests(),
-                        upload_concurrency = options.settings.upload_requests(),
-                        "Opened reusable parallel SFTP transfer channel"
-                    );
-                    self.channel = Some(ch);
+            if wants_fresh {
+                if let Some(host) = options.host {
+                    let fresh = tokio::select! {
+                        result = time::timeout(OPEN_TIMEOUT, TransferChannel::open_fresh(host, options.settings)) => result,
+                        () = cancel.cancelled() => return Err(Cancelled.into()),
+                    };
+                    match fresh {
+                        Ok(Ok(ch)) => {
+                            tracing::info!(
+                                kind,
+                                dedicated_session = true,
+                                session_age_secs = session_age.as_secs(),
+                                read_bytes = ch.read_bytes,
+                                write_bytes = ch.write_bytes,
+                                download_concurrency = options.settings.download_requests(),
+                                upload_concurrency = options.settings.upload_requests(),
+                                "Opened dedicated fresh SFTP transfer channel"
+                            );
+                            self.channel = Some(ch);
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                kind,
+                                session_age_secs = session_age.as_secs(),
+                                timeout_secs = OPEN_TIMEOUT.as_secs(),
+                                "Dedicated fresh SFTP transfer connection timed out; falling back to existing SSH session"
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                kind,
+                                session_age_secs = session_age.as_secs(),
+                                %err,
+                                "Dedicated fresh SFTP transfer connection unavailable; falling back to existing SSH session"
+                            );
+                        }
+                    }
                 }
-                Err(_) => {
-                    tracing::warn!(
-                        kind,
-                        timeout_secs = OPEN_TIMEOUT.as_secs(),
-                        "Parallel SFTP transfer channel timed out; falling back to shared serial channel"
-                    );
-                }
-                Ok(Err(err)) => {
-                    // Some SSH servers allow only one subsystem channel per connection.
-                    tracing::warn!(
-                        kind,
-                        %err,
-                        "Parallel SFTP transfer channel unavailable; falling back to shared serial channel"
-                    );
+            }
+
+            if self.channel.is_none() {
+                let opened = tokio::select! {
+                    result = time::timeout(OPEN_TIMEOUT, TransferChannel::open(ssh, options.settings)) => result,
+                    () = cancel.cancelled() => return Err(Cancelled.into()),
+                };
+                match opened {
+                    Ok(Ok(ch)) => {
+                        tracing::info!(
+                            kind,
+                            dedicated_session = false,
+                            session_age_secs = session_age.as_secs(),
+                            read_bytes = ch.read_bytes,
+                            write_bytes = ch.write_bytes,
+                            download_concurrency = options.settings.download_requests(),
+                            upload_concurrency = options.settings.upload_requests(),
+                            "Opened reusable parallel SFTP transfer channel"
+                        );
+                        self.channel = Some(ch);
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            kind,
+                            timeout_secs = OPEN_TIMEOUT.as_secs(),
+                            "Parallel SFTP transfer channel timed out; falling back to shared serial channel"
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        // Some SSH servers allow only one subsystem channel per connection.
+                        tracing::warn!(
+                            kind,
+                            %err,
+                            "Parallel SFTP transfer channel unavailable; falling back to shared serial channel"
+                        );
+                    }
                 }
             }
         }
@@ -981,8 +1179,9 @@ impl TransferChannelCache {
     }
 }
 
-/// A transfer-only channel on the existing SSH connection. The high-level client
-/// handles directory browsing, while this channel can issue offset reads/writes in parallel
+/// A transfer-only channel on either the existing SSH connection or a fresh dedicated
+/// SSH connection (when the main session is old). The high-level client handles
+/// directory browsing, while this channel can issue offset reads/writes in parallel
 /// and send `posix-rename@openssh.com` for atomic inline saves.
 struct TransferChannel {
     client: RawSftpSession,
@@ -990,12 +1189,29 @@ struct TransferChannel {
     write_bytes: u32,
     max_packet_len: Option<u64>,
     supports_posix_rename: bool,
+    /// Declared after `client` so the SFTP stream shuts down before the dedicated
+    /// SSH/TCP connection is dropped.
+    _dedicated_ssh: Option<SshSession>,
 }
 
 impl TransferChannel {
+    fn is_dedicated(&self) -> bool {
+        self._dedicated_ssh.is_some()
+    }
+
     async fn open(ssh: &SshSession, settings: SftpConfig) -> anyhow::Result<Self> {
         let stream = ssh.open_sftp_channel().await?;
         Self::new(stream, settings).await
+    }
+
+    async fn open_fresh(host: &Host, settings: SftpConfig) -> anyhow::Result<Self> {
+        let ssh = SshSession::connect(host)
+            .await
+            .context("open dedicated SFTP transfer SSH session")?;
+        let stream = ssh.open_sftp_channel().await?;
+        let mut channel = Self::new(stream, settings).await?;
+        channel._dedicated_ssh = Some(ssh);
+        Ok(channel)
     }
 
     async fn new(
@@ -1047,6 +1263,7 @@ impl TransferChannel {
             write_bytes,
             max_packet_len,
             supports_posix_rename,
+            _dedicated_ssh: None,
         })
     }
 
@@ -1424,10 +1641,24 @@ async fn download_file(
 ) -> anyhow::Result<()> {
     cancel.wait_if_paused().await?;
     if !*skip_parallel && file.size > u64::from(COMPATIBLE_READ_BYTES) {
-        if let Some(channel) = channel_cache.acquire(options, cancel, "download").await? {
+        if let Some(channel) = channel_cache
+            .acquire(options, cancel, "download", file.size)
+            .await?
+        {
+            let started_at = time::Instant::now();
             let result =
                 download_in_parallel(channel, file, progress, cancel, options.settings).await;
-            if result.is_err() {
+            if result.is_ok() {
+                log_transfer_metrics(
+                    "download",
+                    file.size,
+                    started_at.elapsed(),
+                    channel.read_bytes,
+                    options.settings.download_requests(),
+                    channel.is_dedicated(),
+                    options.session_age(),
+                );
+            } else {
                 channel_cache.invalidate();
             }
             return result;
@@ -2080,7 +2311,11 @@ async fn upload_file(
     }
 
     if !*skip_parallel && size > u64::from(COMPATIBLE_WRITE_BYTES) {
-        if let Some(channel) = channel_cache.acquire(options, cancel, "upload").await? {
+        if let Some(channel) = channel_cache
+            .acquire(options, cancel, "upload", size.saturating_sub(start_offset))
+            .await?
+        {
+            let started_at = time::Instant::now();
             let written = upload_in_parallel(
                 channel,
                 local,
@@ -2099,7 +2334,17 @@ async fn upload_file(
                         replace_remote_file(sftp, Some(channel), &staged, remote, existed).await
                     }
                     .await;
-                    if commit.is_err() {
+                    if commit.is_ok() {
+                        log_transfer_metrics(
+                            "upload",
+                            written_bytes.saturating_sub(start_offset),
+                            started_at.elapsed(),
+                            channel.write_bytes,
+                            options.settings.upload_requests(),
+                            channel.is_dedicated(),
+                            options.session_age(),
+                        );
+                    } else {
                         let _ = sftp.remove_file(&staged).await;
                     }
                     commit
@@ -3046,9 +3291,11 @@ mod tests {
     fn a_cancel_stops_what_was_sent_before_it_and_a_closed_manager_stops_all() {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
         let (list_tx, mut list_rx) = watch::channel(None);
+        let (stat_tx, _stat_rx) = mpsc::channel(8);
         let manager = SftpManager {
             cmd_tx,
             list_tx,
+            stat_tx,
             cancels: Arc::default(),
         };
         let cancels = Arc::clone(&manager.cancels);
@@ -3237,7 +3484,15 @@ mod tests {
 
         let session = async {
             let sftp = SftpSession::new(client).await.expect("open SFTP");
-            let manager = SftpManager::start(None, sftp, tx, "test".into(), SftpConfig::default());
+            let manager = SftpManager::start(
+                None,
+                None,
+                None,
+                sftp,
+                tx,
+                "test".into(),
+                SftpConfig::default(),
+            );
             assert!(matches!(
                 rx.recv().await,
                 Some(CoreEvent::SftpConnected { .. })
@@ -4039,5 +4294,38 @@ mod tests {
         let huge = dir.path().join("huge.txt");
         std::fs::write(&huge, vec![b'x'; MAX_EDIT_FILE_BYTES + 1]).expect("write huge");
         assert!(read_local_text_file(&huge.to_string_lossy()).await.is_err());
+    }
+
+    #[test]
+    fn fresh_transfer_session_triggers_only_for_stale_large_transfers_with_host() {
+        let fresh_age = STALE_SSH_SESSION_AGE.saturating_sub(Duration::from_secs(1));
+        let stale_age = STALE_SSH_SESSION_AGE;
+        let small = FRESH_TRANSFER_MIN_BYTES - 1;
+        let large = FRESH_TRANSFER_MIN_BYTES;
+
+        assert!(!should_open_fresh_transfer_session(fresh_age, large, true));
+        assert!(!should_open_fresh_transfer_session(stale_age, small, true));
+        assert!(!should_open_fresh_transfer_session(stale_age, large, false));
+        assert!(should_open_fresh_transfer_session(stale_age, large, true));
+        assert!(should_open_fresh_transfer_session(
+            Duration::from_secs(24 * 3600),
+            210 * 1024 * 1024,
+            true
+        ));
+    }
+
+    #[test]
+    fn transfer_throughput_reports_mib_per_sec() {
+        assert_eq!(
+            transfer_throughput_mib_per_sec(0, Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            transfer_throughput_mib_per_sec(1024 * 1024, Duration::ZERO),
+            None
+        );
+        let speed = transfer_throughput_mib_per_sec(10 * 1024 * 1024, Duration::from_secs(2))
+            .expect("positive throughput");
+        assert!((speed - 5.0).abs() < 1e-6);
     }
 }

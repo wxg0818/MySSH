@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use myssh_core::config::import::ImportPreview;
 use myssh_core::event::{CoreEvent, SessionId, TerminalConnectStage, TransferId};
 use myssh_core::ssh::client::Host;
 use myssh_core::ssh::host_key_change::{ChangeSourceKind, HostKeyChange, HostKeyChangeStore};
@@ -80,6 +81,11 @@ struct TerminalProgressState {
     host_key: Option<HostKeyChangeDto>,
 }
 
+struct PendingHostImport {
+    preview_id: String,
+    preview: ImportPreview,
+}
+
 pub struct GuiState {
     /// Cached host list, mapped to `HostDto` on demand for `list_hosts`.
     hosts: RwLock<Vec<Host>>,
@@ -119,6 +125,10 @@ pub struct GuiState {
     /// The last status of every tunnel that has not stopped, replayed to a
     /// frontend that reloads while its tunnels keep running.
     tunnel_statuses: Mutex<HashMap<String, TunnelStatusDto>>,
+    /// One-shot staged host import preview kept backend-side so secrets/paths never
+    /// round-trip across IPC.
+    pending_import: Mutex<Option<PendingHostImport>>,
+    next_import_id: AtomicU64,
     /// Shared engine channel the bridge drains; cloned to `PollManager`/`PtyManager`.
     engine_tx: mpsc::Sender<CoreEvent>,
 }
@@ -142,6 +152,8 @@ impl GuiState {
             tunnels: Mutex::new(TunnelManager::new(engine_tx.clone())),
             tunnels_autostarted: AtomicBool::new(false),
             tunnel_statuses: Mutex::new(HashMap::new()),
+            pending_import: Mutex::new(None),
+            next_import_id: AtomicU64::new(0),
             engine_tx,
         }
     }
@@ -157,6 +169,56 @@ impl GuiState {
             .collect();
         *self.hosts.write().expect("hosts lock poisoned") = hosts;
         invalidated
+    }
+
+    /// Snapshot of all cached hosts (Manual + SshConfig).
+    pub fn cached_hosts(&self) -> Vec<Host> {
+        self.hosts.read().expect("hosts lock poisoned").clone()
+    }
+
+    /// Stage a parsed import preview and return its unique `preview_id`.
+    /// Replaces any older unconfirmed preview.
+    pub fn store_pending_import(&self, preview: ImportPreview) -> String {
+        let id = self.next_import_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let preview_id = format!("import-{id}");
+        *self
+            .pending_import
+            .lock()
+            .expect("pending_import lock poisoned") = Some(PendingHostImport {
+            preview_id: preview_id.clone(),
+            preview,
+        });
+        preview_id
+    }
+
+    /// Consume and return the staged preview matching `preview_id`.
+    pub fn take_pending_import(&self, preview_id: &str) -> Option<ImportPreview> {
+        let mut guard = self
+            .pending_import
+            .lock()
+            .expect("pending_import lock poisoned");
+        if guard
+            .as_ref()
+            .is_some_and(|pending| pending.preview_id == preview_id)
+        {
+            guard.take().map(|pending| pending.preview)
+        } else {
+            None
+        }
+    }
+
+    /// Drop the staged preview if it matches `preview_id`.
+    pub fn clear_pending_import(&self, preview_id: &str) {
+        let mut guard = self
+            .pending_import
+            .lock()
+            .expect("pending_import lock poisoned");
+        if guard
+            .as_ref()
+            .is_some_and(|pending| pending.preview_id == preview_id)
+        {
+            *guard = None;
+        }
     }
 
     /// Access the shared host-key change store for blocking confirmation tasks.
@@ -847,12 +909,13 @@ mod tests {
             .pty_inner(public)
             .expect("registered");
 
-        // Live session: `parser_for` is Some only while the manager holds the slot.
-        assert!(state.pty.lock().unwrap().parser_for(inner).is_some());
+        // Live session: `has_session` is true only while the manager holds the slot.
+        assert!(state.pty.lock().unwrap().has_session(inner));
+        assert!(state.pty.lock().unwrap().parser_for(inner).is_none());
 
         assert_eq!(state.terminal_exited(inner), Some((public, None, None)));
         // Pruned — no leaked PtyManager.sessions entry.
-        assert!(state.pty.lock().unwrap().parser_for(inner).is_none());
+        assert!(!state.pty.lock().unwrap().has_session(inner));
     }
 
     #[test]

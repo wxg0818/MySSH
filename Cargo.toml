@@ -6,7 +6,7 @@ members = ["crates/myssh-core", "crates/myssh-tui", "crates/myssh-gui"]
 default-members = ["crates/myssh-core", "crates/myssh-tui"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"

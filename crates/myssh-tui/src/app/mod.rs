@@ -1216,6 +1216,9 @@ impl App {
                     }
                 }
             }
+            CoreEvent::RecordingStarted { .. }
+            | CoreEvent::RecordingStopped { .. }
+            | CoreEvent::RecordingGifExported { .. } => {}
         }
         Ok(())
     }

@@ -592,3 +592,127 @@ function createSyncSplitOnly() {
 }
 
 export const syncSplitOnly = createSyncSplitOnly();
+
+// Default local directory for SFTP downloads. Empty string means "follow the OS
+// Downloads folder" (`@tauri-apps/api/path` `downloadDir()`).
+const DOWNLOAD_DIR_LOCAL_KEY = 'myssh-default-download-dir';
+const DOWNLOAD_DIR_STORE_KEY = 'defaultDownloadDir';
+
+function mirroredDefaultDownloadDir(): string {
+  try {
+    return (readLocalPreference(DOWNLOAD_DIR_LOCAL_KEY) ?? '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function createDefaultDownloadDir() {
+  const initial = mirroredDefaultDownloadDir();
+  const { subscribe, set: setStore } = writable<string>(initial);
+  let interacted = false;
+
+  function apply(dir: string, user: boolean): void {
+    const clean = dir.trim();
+    setStore(clean);
+    try {
+      if (clean) localStorage.setItem(DOWNLOAD_DIR_LOCAL_KEY, clean);
+      else localStorage.removeItem(DOWNLOAD_DIR_LOCAL_KEY);
+    } catch {
+      // localStorage unavailable (hardened webview): the store copy is canonical.
+    }
+    if (user) {
+      interacted = true;
+      void (async () => {
+        try {
+          const { load } = await import('@tauri-apps/plugin-store');
+          const store = await load(STORE_FILE);
+          await store.set(DOWNLOAD_DIR_STORE_KEY, clean);
+          await store.save();
+        } catch {
+          // Not under Tauri (tests, vite preview): the localStorage mirror suffices.
+        }
+      })();
+    }
+  }
+
+  return {
+    subscribe,
+    set: (dir: string) => apply(dir, true),
+    reset: () => apply('', true),
+    /** Reconcile with the canonical tauri-plugin-store value once Tauri is reachable. */
+    async hydrate(): Promise<void> {
+      try {
+        const { load } = await import('@tauri-apps/plugin-store');
+        const store = await load(STORE_FILE);
+        const saved = await store.get<string>(DOWNLOAD_DIR_STORE_KEY);
+        if (!interacted && typeof saved === 'string') apply(saved, false);
+      } catch {
+        // Store unreachable: keep the mirrored value.
+      }
+    }
+  };
+}
+
+export const defaultDownloadDir = createDefaultDownloadDir();
+
+// Save SFTP context-menu / preview downloads straight into `defaultDownloadDir`
+// without popping a folder picker each time. Default ON.
+const DIRECT_DOWNLOAD_LOCAL_KEY = 'myssh-direct-download';
+const DIRECT_DOWNLOAD_STORE_KEY = 'directDownload';
+
+function mirroredDirectDownload(): boolean {
+  try {
+    return readLocalPreference(DIRECT_DOWNLOAD_LOCAL_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+function createDirectDownload() {
+  const initial = mirroredDirectDownload();
+  const { subscribe, set: setStore } = writable<boolean>(initial);
+  let current = initial;
+  let interacted = false;
+
+  function apply(on: boolean, user: boolean): void {
+    current = on;
+    setStore(on);
+    try {
+      localStorage.setItem(DIRECT_DOWNLOAD_LOCAL_KEY, String(on));
+    } catch {
+      // localStorage unavailable (hardened webview): the store copy is canonical.
+    }
+    if (user) {
+      interacted = true;
+      void (async () => {
+        try {
+          const { load } = await import('@tauri-apps/plugin-store');
+          const store = await load(STORE_FILE);
+          await store.set(DIRECT_DOWNLOAD_STORE_KEY, on);
+          await store.save();
+        } catch {
+          // Not under Tauri (tests, vite preview): the localStorage mirror suffices.
+        }
+      })();
+    }
+  }
+
+  return {
+    subscribe,
+    set: (on: boolean) => apply(on, true),
+    toggle: () => apply(!current, true),
+    /** Reconcile with the canonical tauri-plugin-store value once Tauri is reachable. */
+    async hydrate(): Promise<void> {
+      try {
+        const { load } = await import('@tauri-apps/plugin-store');
+        const store = await load(STORE_FILE);
+        const saved = await store.get<boolean>(DIRECT_DOWNLOAD_STORE_KEY);
+        if (!interacted && typeof saved === 'boolean') apply(saved, false);
+      } catch {
+        // Store unreachable: keep the mirrored value.
+      }
+    }
+  };
+}
+
+export const directDownload = createDirectDownload();

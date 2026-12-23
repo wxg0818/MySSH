@@ -5,13 +5,16 @@
   // persist to the shared config via `save_update_config`; the rest are frontend prefs.
   import { onMount } from 'svelte';
   import { get } from 'svelte/store';
+  import { downloadDir } from '@tauri-apps/api/path';
+  import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
   import type { UpdateConfigDto } from '$lib/bindings';
   import { Surface, Icon } from '$lib/theme';
   import DangerConfirmModal from '$lib/components/DangerConfirmModal.svelte';
+  import SwitchThumb from '$lib/components/SwitchThumb.svelte';
   import { theme } from '$lib/stores/theme';
   import { language } from '$lib/stores/language';
   import { streamerMode } from '$lib/stores/streamer';
-  import { refreshInterval, REFRESH_OPTIONS, maxSplits, MAX_SPLITS_MIN, MAX_SPLITS_MAX, showHiddenFiles, syncTerminalCwd, terminalScrollback, SCROLLBACK_OPTIONS, SCROLLBACK_MIN, SCROLLBACK_MAX, outputHighlight, hiddenAccess, syncSplitOnly } from '$lib/stores/settings';
+  import { refreshInterval, REFRESH_OPTIONS, maxSplits, MAX_SPLITS_MIN, MAX_SPLITS_MAX, showHiddenFiles, syncTerminalCwd, defaultDownloadDir, directDownload, terminalScrollback, SCROLLBACK_OPTIONS, SCROLLBACK_MIN, SCROLLBACK_MAX, outputHighlight, hiddenAccess, syncSplitOnly } from '$lib/stores/settings';
   import { terminalSync } from '$lib/stores/terminalSync';
   import { findGroupContainingSession, listLeaves, paneLayouts } from '$lib/stores/paneLayout';
   import { hiddenHosts } from '$lib/stores/hiddenHosts';
@@ -30,6 +33,8 @@
 
   let updateConfig = $state<UpdateConfigDto | null>(null);
   let version = $state<string | null>(null);
+  let systemDownloadDir = $state<string>('');
+  let choosingDownloadDir = $state(false);
   type CheckState =
     | { kind: 'idle' }
     | { kind: 'checking' }
@@ -85,9 +90,30 @@
     syncSplitOnly.set(false);
   }
 
+  async function chooseDefaultDownloadDir(): Promise<void> {
+    if (choosingDownloadDir) return;
+    choosingDownloadDir = true;
+    try {
+      const selected = await openFileDialog({
+        title: copy.defaultDownloadDir,
+        directory: true,
+        multiple: false,
+        defaultPath: $defaultDownloadDir || systemDownloadDir || undefined
+      });
+      if (typeof selected === 'string' && selected.trim()) {
+        defaultDownloadDir.set(selected);
+      }
+    } catch (e) {
+      lastError.set(message(e));
+    } finally {
+      choosingDownloadDir = false;
+    }
+  }
+
   onMount(async () => {
     // Not awaited, so the update prefs never wait on it; a failed read leaves the row out.
     installedVersion().then((v) => (version = v), () => {});
+    downloadDir().then((dir) => (systemDownloadDir = dir), () => {});
     try {
       updateConfig = await loadUpdateConfig();
     } catch (e) {
@@ -174,6 +200,13 @@
       showHiddenFilesHint: 'Names starting with a dot (.bashrc, .ssh) in SFTP listings. Off by default.',
       syncTerminalCwd: 'Sync terminal directory with SFTP',
       syncTerminalCwdHint: 'Automatically follow terminal directory changes in the SFTP panel when expanded.',
+      defaultDownloadDir: 'Default download folder',
+      defaultDownloadDirHint: 'Local folder used when downloading files from SFTP.',
+      systemDefaultDir: 'System default',
+      chooseFolder: 'Choose',
+      resetDefault: 'Reset',
+      directDownload: 'Save directly to default folder',
+      directDownloadHint: 'Download immediately without prompting for a folder each time. Turn off to ask every time.',
       window: 'Window',
       minimizeTray: 'Minimize to tray',
       waylandHint: 'Not on Wayland, which never tells an app its window was minimized.',
@@ -235,6 +268,13 @@
       showHiddenFilesHint: 'SFTP 文件列表中以点开头的文件（.bashrc、.ssh 等）。默认关闭。',
       syncTerminalCwd: '终端与 SFTP 目录联动',
       syncTerminalCwdHint: '在终端切换目录时，SFTP 面板自动跟随跳转（仅在面板展开时生效）。',
+      defaultDownloadDir: '默认下载目录',
+      defaultDownloadDirHint: '从 SFTP 下载文件时默认保存的本地位置。',
+      systemDefaultDir: '系统默认',
+      chooseFolder: '选择目录',
+      resetDefault: '恢复默认',
+      directDownload: '下载时直接保存到默认目录',
+      directDownloadHint: '右键或预览下载时直接保存到默认下载目录，不每次弹出目录选择器；关闭后每次下载都会询问保存位置。默认开启。',
       window: '窗口',
       minimizeTray: '最小化到托盘',
       waylandHint: 'Wayland 无法通知应用窗口已最小化。',
@@ -371,22 +411,11 @@
           <p class="text-sm">{copy.streamer}</p>
           <p class="text-xs text-muted">{copy.streamerHint}</p>
         </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={$streamerMode}
-          aria-label={copy.streamer}
-          onclick={() => streamerMode.toggle()}
-          class="relative h-6 w-11 shrink-0 rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {$streamerMode
-            ? 'bg-primary'
-            : 'bg-surface-inset'}"
-        >
-          <span
-            class="absolute top-0.5 h-5 w-5 rounded-full bg-surface shadow-soft transition-[left] {$streamerMode
-              ? 'left-[1.375rem]'
-              : 'left-0.5'}"
-          ></span>
-        </button>
+        <SwitchThumb
+          on={$streamerMode}
+          label={copy.streamer}
+          toggle={() => streamerMode.toggle()}
+        />
       </div>
     </Surface>
 
@@ -524,6 +553,50 @@
           true,
           () => syncTerminalCwd.toggle()
         )}
+        <div class="space-y-2 border-t border-default pt-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p class="text-sm font-medium">{copy.defaultDownloadDir}</p>
+              <p class="text-xs text-muted">{copy.defaultDownloadDirHint}</p>
+            </div>
+            <div class="flex items-center gap-2">
+              {#if $defaultDownloadDir}
+                <button
+                  type="button"
+                  class="rounded-full border border-default px-3 py-1 text-xs font-medium text-muted transition hover:bg-surface-inset hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                  onclick={() => defaultDownloadDir.reset()}
+                >
+                  {copy.resetDefault}
+                </button>
+              {/if}
+              <button
+                type="button"
+                disabled={choosingDownloadDir}
+                class="rounded-full border border-default bg-surface px-3 py-1 text-xs font-medium text-fg transition hover:border-primary-border hover:bg-primary-soft hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50"
+                onclick={() => void chooseDefaultDownloadDir()}
+              >
+                {copy.chooseFolder}
+              </button>
+            </div>
+          </div>
+          <div class="flex items-center gap-2 rounded-lg border border-default bg-surface-inset px-3 py-1.5 text-xs">
+            <span class="min-w-0 flex-1 truncate font-mono text-fg" title={$defaultDownloadDir || systemDownloadDir}>
+              {$defaultDownloadDir || systemDownloadDir || copy.systemDefaultDir}
+            </span>
+            {#if !$defaultDownloadDir}
+              <span class="shrink-0 rounded bg-surface px-1.5 py-0.5 text-[11px] text-muted">
+                {copy.systemDefaultDir}
+              </span>
+            {/if}
+          </div>
+        </div>
+        {@render traySwitch(
+          copy.directDownload,
+          copy.directDownloadHint,
+          $directDownload,
+          true,
+          () => directDownload.toggle()
+        )}
       </div>
     </Surface>
 
@@ -576,23 +649,12 @@
             <p class="text-sm">{copy.startup}</p>
             <p class="text-xs text-muted">{copy.startupHint}</p>
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={updateConfig?.checkOnStartup ?? false}
-            aria-label={copy.startup}
-            disabled={!updateConfig}
-            onclick={toggleCheckOnStartup}
-            class="relative h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {updateConfig?.checkOnStartup
-              ? 'bg-primary'
-              : 'bg-surface-inset'}"
-          >
-            <span
-              class="absolute top-0.5 h-5 w-5 rounded-full bg-surface shadow-soft transition-[left] {updateConfig?.checkOnStartup
-                ? 'left-[1.375rem]'
-                : 'left-0.5'}"
-            ></span>
-          </button>
+          <SwitchThumb
+            on={updateConfig?.checkOnStartup ?? false}
+            label={copy.startup}
+            enabled={!!updateConfig}
+            toggle={toggleCheckOnStartup}
+          />
         </div>
 
         <div class="flex items-center justify-between gap-4 border-t border-default pt-4">
@@ -653,22 +715,6 @@
       <p class="text-sm">{label}</p>
       <p class="text-xs text-muted">{hint}</p>
     </div>
-    <button
-      type="button"
-      role="switch"
-      aria-checked={on}
-      aria-label={label}
-      disabled={!enabled}
-      onclick={toggle}
-      class="relative h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {on
-        ? 'bg-primary'
-        : 'bg-surface-inset'}"
-    >
-      <span
-        class="absolute top-0.5 h-5 w-5 rounded-full bg-surface shadow-soft transition-[left] {on
-          ? 'left-[1.375rem]'
-          : 'left-0.5'}"
-      ></span>
-    </button>
+    <SwitchThumb {on} {label} {enabled} {toggle} />
   </div>
 {/snippet}
