@@ -57,6 +57,9 @@ interface PendingOp {
   kind: OpKind;
   name?: string;
   refresh: PaneSide;
+  /** Optimistic rename payload so the remote listing drops the old name immediately
+   *  once `sftp-op-done` lands, before the follow-up directory listing returns. */
+  rename?: { from: string; to: string; newName: string };
 }
 
 export interface SftpSession {
@@ -278,8 +281,19 @@ export function applyOpDone(session: SftpSession, ok: boolean, error?: string): 
       finished: true
     };
   }
+  let remote = session.remote;
+  if (ok && front.kind === 'rename' && front.rename) {
+    const { from, to, newName } = front.rename;
+    const entries = remote.entries.map((entry) =>
+      entry.path === from ? { ...entry, name: newName, path: to } : entry
+    );
+    const marked = new Set(remote.marked);
+    if (marked.delete(from)) marked.add(to);
+    remote = { ...remote, entries, marked };
+  }
   return {
     ...session,
+    remote,
     pending: rest,
     refresh: mergeRefresh(session.refresh, front.refresh),
     error: keep ? session.error : (error ?? 'Operation failed'),

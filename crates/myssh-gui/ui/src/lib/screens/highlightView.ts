@@ -61,10 +61,10 @@ export function previewLines(text: string, rules: readonly Rule[]): PreviewPiece
 }
 
 export const SAMPLE_LOG = [
-  '2026-12-11 17:00:00,261 INFO [Thread-17-/] o.s.m.s.h.BaseJobHandler [BaseJobHandler.java:81]',
-  '                    任务信息：jobName=拨测任务:82f99dcc-a7ee-4f5c-995d-ac0b2b24e24f, jobType=PROBE_JOB_SCHEDULED, xxlJobId=219',
-  '2026-12-11 17:00:01,042 WARN  [probe-7] retry 2/3 for 185.104.177.43:502, last: timeout',
-  '2026-12-11 17:00:02,507 ERROR [probe-7] probe failed, see https://wiki.example.com/probe',
-  'java.lang.OutOfMemoryError: Java heap space',
-  '\tat com.ict.probe.ProbeClient.open(ProbeClient.java:88)'
+  '2026-06-15 09:30:12,108 INFO  [worker-2] c.e.app.OrderService [OrderService.java:42]',
+  '  requestId=550e8400-e29b-41d4-a716-446655440000 upstream=10.0.12.8:8080 status=ok',
+  '2026-06-15 09:30:13,415 WARN  [worker-2] upstream 10.0.12.8:8080 retry 2/3, reason: timeout',
+  '2026-06-15 09:30:14,892 ERROR [worker-2] health check failed, see https://status.example.com/health',
+  'java.net.ConnectException: Connection refused',
+  '\tat com.example.app.HttpClient.connect(HttpClient.java:118)'
 ].join('\n');

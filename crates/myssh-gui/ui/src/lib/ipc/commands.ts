@@ -4,6 +4,7 @@
 import { commands } from '$lib/bindings';
 import type {
   ConfirmHostKeyInput,
+  ConflictPolicyDto,
   EditableFileVersionDto,
   EditableTextFileDto,
   FileEntryDto,
@@ -13,6 +14,9 @@ import type {
   HostKeyChangeDto,
   HostKeyUpdateDto,
   HostKeyUpdateErrorCodeDto,
+  ImportPreviewDto,
+  ImportResultDto,
+  ImportSourceDto,
   SnippetDto,
   SnippetTemplateDto,
   TerminalOpenDto,
@@ -113,6 +117,33 @@ export async function hostPassword(name: string): Promise<string> {
   return res.data;
 }
 
+/** Parse one or more files/directories into a backend-staged import preview. */
+export async function previewHostImport(
+  paths: string[],
+  source: ImportSourceDto
+): Promise<ImportPreviewDto> {
+  const res = await commands.previewHostImport(paths, source);
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
+/** Commit selected candidates from a staged preview into `hosts.toml`. */
+export async function confirmHostImport(
+  previewId: string,
+  selectedIndices: number[],
+  conflictPolicy: ConflictPolicyDto
+): Promise<ImportResultDto> {
+  const res = await commands.confirmHostImport(previewId, selectedIndices, conflictPolicy);
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
+/** Discard a staged import preview when the dialog closes without confirming. */
+export async function cancelHostImport(previewId: string): Promise<void> {
+  const res = await commands.cancelHostImport(previewId);
+  if (res.status === 'error') throw new Error(res.error.message);
+}
+
 /** Read the saved snippets from the shared `snippets.toml`. */
 export async function listSnippets(): Promise<SnippetDto[]> {
   const res = await commands.listSnippets();
@@ -202,6 +233,13 @@ export async function sftpOpen(hostName: string): Promise<number> {
 export async function sftpList(sessionId: number, path: string): Promise<void> {
   const res = await commands.sftpList(sessionId, path);
   if (res.status === 'error') throw new Error(res.error.message);
+}
+
+/** Check which of the given remote paths currently exist on the server. */
+export async function sftpExistingPaths(sessionId: number, paths: string[]): Promise<string[]> {
+  const res = await commands.sftpExistingPaths(sessionId, paths);
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
 }
 
 /** Upload a local file or folder to a remote path; returns the backend transfer id. */

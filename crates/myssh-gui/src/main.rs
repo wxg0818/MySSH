@@ -20,15 +20,16 @@ mod tray;
 use commands::auth::{answer_password, unlock_identity};
 use commands::host_keys::{refresh_host_metrics, trust_changed_host_key};
 use commands::hosts::{
-    clone_host, delete_host, delete_host_group, host_password, list_host_groups, list_hosts,
-    refresh_metrics, reload_hosts, save_host, save_host_group, set_host_meta, test_host_connection,
+    cancel_host_import, clone_host, confirm_host_import, delete_host, delete_host_group,
+    host_password, list_host_groups, list_hosts, preview_host_import, refresh_metrics,
+    reload_hosts, save_host, save_host_group, set_host_meta, test_host_connection,
 };
 use commands::keysetup::start_key_setup;
 use commands::sftp::{
     list_local_dir, list_local_roots, preview_local_file, read_local_file, reveal_local_path,
-    sftp_cancel, sftp_cancel_transfer, sftp_close, sftp_delete, sftp_download, sftp_list,
-    sftp_mkdir, sftp_open, sftp_pause_transfer, sftp_preview, sftp_read_file, sftp_rename,
-    sftp_resume_transfer, sftp_upload, sftp_write_file, write_local_file,
+    sftp_cancel, sftp_cancel_transfer, sftp_close, sftp_delete, sftp_download, sftp_existing_paths,
+    sftp_list, sftp_mkdir, sftp_open, sftp_pause_transfer, sftp_preview, sftp_read_file,
+    sftp_rename, sftp_resume_transfer, sftp_upload, sftp_write_file, write_local_file,
 };
 use commands::snippets::{
     delete_snippet, execute_snippet, list_snippet_templates, list_snippets,
@@ -118,6 +119,9 @@ fn specta_builder() -> Builder<tauri::Wry> {
             set_host_meta,
             delete_host_group,
             test_host_connection,
+            preview_host_import,
+            confirm_host_import,
+            cancel_host_import,
             list_snippets,
             list_snippet_templates,
             render_snippet_template,
@@ -131,6 +135,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
             terminal_paste,
             sftp_open,
             sftp_list,
+            sftp_existing_paths,
             sftp_upload,
             sftp_download,
             sftp_mkdir,
@@ -465,6 +470,9 @@ mod tests {
     /// without mutating the tracked file (tech-gui.md §0.2 acceptance, §3.3).
     #[test]
     fn committed_bindings_are_in_sync() {
+        if std::env::var_os("UPDATE_BINDINGS").is_some() {
+            export_bindings(BINDINGS_PATH);
+        }
         let tmp = std::env::temp_dir().join(format!("myssh-bindings-{}.ts", std::process::id()));
         export_bindings(&tmp);
         let generated = std::fs::read_to_string(&tmp).expect("read fresh bindings");

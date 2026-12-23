@@ -110,7 +110,15 @@
     'disabled:opacity-30 disabled:hover:bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
 </script>
 
-<div class="mt-4 space-y-4 transition-opacity {active ? '' : 'opacity-60'}">
+<div
+  class="grid transition-[grid-template-rows,opacity,margin] duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none {active
+    ? 'mt-4 grid-rows-[1fr] opacity-100'
+    : 'mt-0 grid-rows-[0fr] opacity-0'}"
+  aria-hidden={!active}
+  inert={!active}
+>
+  <div class="min-h-0 overflow-hidden">
+    <div class="space-y-4">
   <section class="space-y-2" aria-label={copy.builtinTitle}>
     <p class="text-xs font-semibold text-muted">
       {copy.builtinTitle} <span class="font-normal text-faint">{copy.builtinHint}</span>
@@ -213,6 +221,8 @@
     <p class="text-xs font-semibold text-muted">{copy.preview}</p>
     <HighlightPreview text={SAMPLE_LOG} rules={active ? $compiledHighlightRules : []} label={copy.preview} />
   </section>
+    </div>
+  </div>
 </div>
 
 {#if editing}

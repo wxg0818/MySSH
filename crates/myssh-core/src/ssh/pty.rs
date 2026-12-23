@@ -24,6 +24,7 @@ use crate::ssh::client::Host;
 use crate::ssh::host_key_change;
 use crate::ssh::identity;
 use crate::ssh::password::{AskPassword, NoAnswer, Prompt};
+use crate::ssh::recording::{RecordingOptions, SessionRecorder};
 use crate::ssh::session::{
     connect_for_shell, forwards_agent, passphrase_required, ConnectProgress, Passwords,
     SshConnection,
@@ -44,6 +45,22 @@ enum Ctrl {
     Resize { cols: u16, rows: u16 },
     /// Request the task to end and close the connection.
     Close,
+    /// Start recording this session's output to `dir`; see
+    /// [`PtyManager::start_recording`]. The task owns the resulting
+    /// [`SessionRecorder`] and reports its path via `CoreEvent::RecordingStarted`.
+    /// `cols`/`rows` seed the `.cast` header with the terminal's current size
+    /// (the caller already tracks this for resize, so the task need not guess
+    /// it from the vt100 parser's own, differently-ordered, size accessor).
+    StartRecording {
+        dir: std::path::PathBuf,
+        label: String,
+        cols: u16,
+        rows: u16,
+        options: RecordingOptions,
+    },
+    /// Stop the current recording, if any, flush it, and report its final
+    /// path via `CoreEvent::RecordingStopped`.
+    StopRecording,
 }
 
 // ---------------------------------------------------------------------------
@@ -56,9 +73,9 @@ enum Ctrl {
 struct PtySession {
     /// Unique identifier for this session.
     id: SessionId,
-    /// Shared VT100 parser. The task writes into it; the render loop takes a
-    /// read-side snapshot. Held only for microseconds to avoid blocking.
-    parser: Arc<Mutex<vt100::Parser>>,
+    /// Shared VT100 parser for TUI sessions. GUI sessions stream raw bytes to
+    /// xterm.js and leave this `None` to avoid allocating unused terminal grids.
+    parser: Option<Arc<Mutex<vt100::Parser>>>,
     /// Control channel to the session task (input / resize / close).
     ctrl_tx: mpsc::UnboundedSender<Ctrl>,
     /// Cancellation signal for the connection phase, which is waiting on a
@@ -298,7 +315,7 @@ async fn session_task(
     host: Host,
     cols: u16,
     rows: u16,
-    parser: Arc<Mutex<vt100::Parser>>,
+    parser: Option<Arc<Mutex<vt100::Parser>>>,
     mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>,
     mut cancel_rx: watch::Receiver<bool>,
     tx: mpsc::Sender<CoreEvent>,
@@ -309,7 +326,7 @@ async fn session_task(
     // in the status bar and tear the tab down via PtyExited.
     let mut prompt = InlinePrompt {
         id,
-        parser: &parser,
+        parser: parser.as_ref(),
         tx: &tx,
         raw_output: raw_output.as_ref(),
         ctrl_rx: &mut ctrl_rx,
@@ -450,6 +467,10 @@ async fn session_task(
     let ready_timeout = tokio::time::sleep(Duration::from_millis(900));
     tokio::pin!(ready_timeout);
 
+    // Shared with the writer half below, which starts/stops it on request.
+    let recorder: Arc<Mutex<Option<SessionRecorder>>> = Arc::new(Mutex::new(None));
+    let reader_recorder = Arc::clone(&recorder);
+
     // Split SSH read and write into independent tasks so output backpressure can
     // never block Ctrl::Input (Enter, Ctrl+C, resize) from reaching the server.
     let reader = async {
@@ -478,9 +499,14 @@ async fn session_task(
                             if raw.send(data.to_vec()).await.is_err() {
                                 break;
                             }
-                        } else {
-                            feed_parser(&parser, &data);
+                        } else if let Some(ref parser) = parser {
+                            feed_parser(parser, &data);
                             let _ = tx.send(CoreEvent::PtyOutput(id)).await;
+                        }
+                        if let Ok(mut guard) = reader_recorder.lock() {
+                            if let Some(rec) = guard.as_mut() {
+                                rec.record_output(&data);
+                            }
                         }
                         if let Some(response) = auto_login.response(&data) {
                             tracing::debug!(
@@ -511,17 +537,68 @@ async fn session_task(
         while let Some(cmd) = ctrl_rx.recv().await {
             match cmd {
                 Ctrl::Input(bytes) => {
+                    if let Ok(mut guard) = recorder.lock() {
+                        if let Some(rec) = guard.as_mut() {
+                            rec.record_input(&bytes);
+                        }
+                    }
                     if let Err(error) = write_half.data(&bytes[..]).await {
                         tracing::warn!(id, %error, "terminal SSH input write failed");
                         break;
                     }
                 }
                 Ctrl::Resize { cols, rows } => {
+                    if let Ok(mut guard) = recorder.lock() {
+                        if let Some(rec) = guard.as_mut() {
+                            rec.record_resize(cols, rows);
+                        }
+                    }
                     if let Err(error) = write_half
                         .window_change(cols as u32, rows as u32, 0, 0)
                         .await
                     {
                         tracing::warn!(id, %error, "terminal SSH resize failed");
+                    }
+                }
+                Ctrl::StartRecording {
+                    dir,
+                    label,
+                    cols,
+                    rows,
+                    options,
+                } => match SessionRecorder::start(&dir, &label, cols, rows, options) {
+                    Ok(rec) => {
+                        let path = rec.path().to_path_buf();
+                        if let Ok(mut guard) = recorder.lock() {
+                            *guard = Some(rec);
+                        }
+                        let _ = tx
+                            .send(CoreEvent::RecordingStarted {
+                                session_id: id,
+                                path,
+                            })
+                            .await;
+                    }
+                    Err(error) => {
+                        tracing::warn!(id, %error, "failed to start session recording");
+                        let _ = tx
+                            .send(CoreEvent::RecordingStopped {
+                                session_id: id,
+                                result: Err(error.to_string()),
+                            })
+                            .await;
+                    }
+                },
+                Ctrl::StopRecording => {
+                    let taken = recorder.lock().ok().and_then(|mut guard| guard.take());
+                    if let Some(rec) = taken {
+                        let result = rec.finish().map_err(|error| error.to_string());
+                        let _ = tx
+                            .send(CoreEvent::RecordingStopped {
+                                session_id: id,
+                                result,
+                            })
+                            .await;
                     }
                 }
                 Ctrl::Close => break,
@@ -535,6 +612,18 @@ async fn session_task(
         _ = writer => {}
         _ = cancel_rx.changed() => {}
     }
+    // A recording still running when the session ends (connection dropped,
+    // tab closed) must still be flushed and reported, or the file silently
+    // stops short of `finish()` and nothing tells the frontend where it is.
+    if let Some(rec) = recorder.lock().ok().and_then(|mut guard| guard.take()) {
+        let result = rec.finish().map_err(|error| error.to_string());
+        let _ = tx
+            .send(CoreEvent::RecordingStopped {
+                session_id: id,
+                result,
+            })
+            .await;
+    }
     drop(raw_output);
     let _ = tx.send(CoreEvent::PtyExited(id)).await;
     // _handle drops here → russh closes the TCP connection.
@@ -545,7 +634,7 @@ async fn session_task(
 /// Enter. Nothing typed here reaches the server as shell input.
 struct InlinePrompt<'a> {
     id: SessionId,
-    parser: &'a Arc<Mutex<vt100::Parser>>,
+    parser: Option<&'a Arc<Mutex<vt100::Parser>>>,
     tx: &'a mpsc::Sender<CoreEvent>,
     raw_output: Option<&'a mpsc::Sender<Vec<u8>>>,
     ctrl_rx: &'a mut mpsc::UnboundedReceiver<Ctrl>,
@@ -563,7 +652,7 @@ impl InlinePrompt<'_> {
     fn flush(&mut self) {
         while let Ok(ctrl) = self.ctrl_rx.try_recv() {
             match ctrl {
-                Ctrl::Input(_) => {}
+                Ctrl::Input(_) | Ctrl::StartRecording { .. } | Ctrl::StopRecording => {}
                 Ctrl::Resize { cols, rows } => self.size = (cols, rows),
                 Ctrl::Close => self.closed = true,
             }
@@ -573,8 +662,8 @@ impl InlinePrompt<'_> {
     async fn print(&self, text: &str) {
         if let Some(raw) = self.raw_output {
             let _ = raw.send(text.as_bytes().to_vec()).await;
-        } else {
-            feed_parser(self.parser, text.as_bytes());
+        } else if let Some(parser) = self.parser {
+            feed_parser(parser, text.as_bytes());
             let _ = self.tx.send(CoreEvent::PtyOutput(self.id)).await;
         }
     }
@@ -606,6 +695,7 @@ impl<'a> AskPassword for InlinePrompt<'a> {
                     }
                 }
                 Some(Ctrl::Resize { cols, rows }) => self.size = (cols, rows),
+                Some(Ctrl::StartRecording { .. } | Ctrl::StopRecording) => {}
                 Some(Ctrl::Close) | None => {
                     self.closed = true;
                     return Err(NoAnswer::Cancelled);
@@ -737,13 +827,15 @@ impl PtyManager {
     ) -> Result<SessionId> {
         let id = self.next_id;
         self.next_id += 1;
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 1000)));
+        let parser = raw_output
+            .is_none()
+            .then(|| Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 1000))));
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let (start_tx, start_rx) = oneshot::channel();
         let host_name = host.name.clone();
         let task_host = host.clone();
-        let task_parser = Arc::clone(&parser);
+        let task_parser = parser.clone();
         tokio::spawn(async move {
             tokio::select! {
                 started = start_rx => {
@@ -811,6 +903,41 @@ impl PtyManager {
         Ok(())
     }
 
+    /// Starts recording the session identified by `id` to a `.cast` file in
+    /// `dir`, named from `host_label`. No-op if `id` is unknown. The result
+    /// (the file's path, or why it could not be created) arrives later as
+    /// [`CoreEvent::RecordingStarted`] / [`CoreEvent::RecordingStopped`] on
+    /// this session's event channel \u2014 starting itself cannot fail here since
+    /// the actual file creation happens inside the session task.
+    pub fn start_recording(
+        &mut self,
+        id: SessionId,
+        dir: std::path::PathBuf,
+        host_label: String,
+        cols: u16,
+        rows: u16,
+        options: crate::ssh::recording::RecordingOptions,
+    ) {
+        if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
+            let _ = s.ctrl_tx.send(Ctrl::StartRecording {
+                dir,
+                label: host_label,
+                cols,
+                rows,
+                options,
+            });
+        }
+    }
+
+    /// Stops recording the session identified by `id`, if it is being
+    /// recorded. No-op otherwise. The finished file's path arrives as
+    /// [`CoreEvent::RecordingStopped`].
+    pub fn stop_recording(&mut self, id: SessionId) {
+        if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
+            let _ = s.ctrl_tx.send(Ctrl::StopRecording);
+        }
+    }
+
     /// Closes and removes the session with the given `id`.
     pub fn close(&mut self, id: SessionId) {
         if let Some(pos) = self.sessions.iter().position(|s| s.id == id) {
@@ -830,12 +957,18 @@ impl PtyManager {
         // Dropping each ctrl_tx also ends its task as a backstop.
     }
 
-    /// Returns the parser `Arc` for the session with the given `id`, if any.
+    /// Returns whether a session slot with the given `id` is currently tracked.
+    pub fn has_session(&self, id: SessionId) -> bool {
+        self.sessions.iter().any(|s| s.id == id)
+    }
+
+    /// Returns the parser `Arc` for the session with the given `id`, if it owns
+    /// a backend VT100 parser (TUI sessions). Raw-output GUI sessions return `None`.
     pub fn parser_for(&self, id: SessionId) -> Option<Arc<Mutex<vt100::Parser>>> {
         self.sessions
             .iter()
             .find(|s| s.id == id)
-            .map(|s| Arc::clone(&s.parser))
+            .and_then(|s| s.parser.clone())
     }
 }
 
@@ -990,8 +1123,23 @@ mod tests {
     async fn parser_for_returns_open_session_only() {
         let mut mgr = PtyManager::new();
         let id = mgr.open(&Host::default(), 80, 24, dummy_tx()).unwrap();
+        assert!(mgr.has_session(id));
         assert!(mgr.parser_for(id).is_some());
+        assert!(!mgr.has_session(id + 1));
         assert!(mgr.parser_for(id + 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn raw_output_session_skips_vt100_parser_allocation() {
+        let mut mgr = PtyManager::new();
+        let (raw_tx, _raw_rx) = mpsc::channel(4);
+        let id = mgr
+            .open_pending(&Host::default(), 80, 24, dummy_tx(), Some(raw_tx))
+            .unwrap();
+        assert!(mgr.has_session(id));
+        assert!(mgr.parser_for(id).is_none());
+        mgr.close(id);
+        assert!(!mgr.has_session(id));
     }
 
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {

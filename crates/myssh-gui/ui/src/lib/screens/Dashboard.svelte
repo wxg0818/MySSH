@@ -6,7 +6,7 @@
   // written, so only Delete stays manual-only.
   import { onDestroy, tick } from 'svelte';
   import { get } from 'svelte/store';
-  import type { HostDto, HostGroupDto, HostInputDto } from '$lib/bindings';
+  import type { HostDto, HostGroupDto, HostInputDto, ImportResultDto } from '$lib/bindings';
   import { Surface, StatusDot, Icon, Button } from '$lib/theme';
   import {
     serverCards,
@@ -24,6 +24,7 @@
   import { spawnSession } from '$lib/stores/navigation';
   import { streamerMode, displayHostname } from '$lib/stores/streamer';
   import { hosts } from '$lib/stores/hosts';
+  import { hostGroups as hostGroupsStore } from '$lib/stores/hostGroups';
   import { statuses } from '$lib/stores/statuses';
   import { metrics } from '$lib/stores/metrics';
   import { deriveHostSummary } from '$lib/stores/hostSummary';
@@ -51,6 +52,7 @@
   import { emptyForm, formFromHost } from './hostForm';
   import { clampToScroller, dropTarget, scrollParent, scrollStep, swallowClick } from './cardDrag';
   import HostEditor from './HostEditor.svelte';
+  import HostImportModal from './HostImportModal.svelte';
   import KeySetupConfirm from './KeySetupConfirm.svelte';
   import PasswordCopyConfirm from './PasswordCopyConfirm.svelte';
   import Modal from '$lib/components/Modal.svelte';
@@ -72,12 +74,14 @@
 
   type Dialog =
     | { kind: 'add'; groupId: string }
+    | { kind: 'import' }
     | { kind: 'edit'; host: HostDto }
     | { kind: 'delete'; host: HostDto }
     | { kind: 'copyPassword'; host: HostDto }
     | { kind: 'keySetup'; host: HostDto; rerun: boolean };
 
   let dialog = $state<Dialog | null>(null);
+  let importBanner = $state<string | null>(null);
 
   let previousGroupId: string | undefined;
   $effect.pre(() => {
@@ -91,6 +95,22 @@
 
   function openAddHost(): void {
     dialog = { kind: 'add', groupId: selectedGroup?.id ?? '' };
+  }
+
+  function openImportHosts(): void {
+    importBanner = null;
+    dialog = { kind: 'import' };
+  }
+
+  async function handleImported(result: ImportResultDto): Promise<void> {
+    hostGroupsStore.set(result.groups);
+    await reloadHosts();
+    const parts: string[] = [];
+    if (result.added > 0) parts.push(`新增 ${result.added} 台`);
+    if (result.renamed > 0) parts.push(`重命名导入 ${result.renamed} 台`);
+    if (result.createdGroups > 0) parts.push(`新建 ${result.createdGroups} 个分组`);
+    if (result.skipped > 0) parts.push(`跳过 ${result.skipped} 条`);
+    importBanner = parts.length > 0 ? `导入完成：${parts.join('，')}` : '导入完成';
   }
 
   // Only one card menu is open at a time. Management and file actions stay behind
@@ -653,6 +673,14 @@
       </button>
       <button
         type="button"
+        class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-default bg-surface px-3 text-sm font-medium text-fg transition hover:border-primary-border hover:bg-primary-soft hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+        onclick={openImportHosts}
+      >
+        <Icon name="upload" size={14} />
+        导入
+      </button>
+      <button
+        type="button"
         class="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3.5 py-2 text-sm font-semibold text-primary-fg transition hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
         onclick={openAddHost}
       >
@@ -661,6 +689,22 @@
       </button>
     </div>
   </div>
+
+  {#if importBanner}
+    <div
+      role="status"
+      class="flex items-center justify-between gap-3 rounded-xl border border-status-ok/30 bg-status-ok-soft px-3.5 py-2 text-xs text-status-ok"
+    >
+      <span>{importBanner}</span>
+      <button
+        type="button"
+        class="opacity-75 transition hover:opacity-100"
+        onclick={() => (importBanner = null)}
+      >
+        关闭
+      </button>
+    </div>
+  {/if}
 
   {#if selectedGroup && scopedHosts.length === 0 && !searching}
     <div class="flex flex-col items-center justify-center gap-3 py-20 text-center">
@@ -1121,6 +1165,13 @@
     {onSaveGroup}
     onSubmit={submit}
     onCancel={() => (dialog = null)}
+  />
+{:else if dialog?.kind === 'import'}
+  <HostImportModal
+    existingHostNames={$hosts.map((h) => h.name)}
+    existingGroups={hostGroups}
+    onImported={handleImported}
+    onClose={() => (dialog = null)}
   />
 {:else if dialog?.kind === 'edit'}
   {@const host = dialog.host}

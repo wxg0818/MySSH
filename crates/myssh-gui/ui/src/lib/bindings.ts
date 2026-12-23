@@ -151,6 +151,42 @@ async testHostConnection(input: HostInputDto) : Promise<Result<null, CommandErro
 }
 },
 /**
+ * Parse one or more files/directories into a backend-staged import preview.
+ * Secrets and private-key paths remain backend-side; the frontend receives a
+ * redacted `ImportPreviewDto` keyed by `preview_id`.
+ */
+async previewHostImport(paths: string[], source: ImportSourceDto) : Promise<Result<ImportPreviewDto, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("preview_host_import", { paths, source }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Commit selected candidates from a staged preview into `hosts.toml` in a single
+ * atomic write, returning both the summary counts and the refreshed group list.
+ */
+async confirmHostImport(previewId: string, selectedIndices: number[], conflictPolicy: ConflictPolicyDto) : Promise<Result<ImportResultDto, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("confirm_host_import", { previewId, selectedIndices, conflictPolicy }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Discard a staged import preview when the user cancels or closes the modal.
+ */
+async cancelHostImport(previewId: string) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("cancel_host_import", { previewId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * List saved snippets from the shared `snippets.toml` (tech-gui.md §4.2).
  */
 async listSnippets() : Promise<Result<SnippetDto[], CommandError>> {
@@ -305,6 +341,18 @@ async sftpOpen(hostName: string) : Promise<Result<number, SftpOpenErrorDto>> {
 async sftpList(sessionId: number, path: string) : Promise<Result<null, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("sftp_list", { sessionId, path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Check which of the given remote paths currently exist on the server. Runs on
+ * the browse channel so live overwrite checks never wait on active transfers.
+ */
+async sftpExistingPaths(sessionId: number, paths: string[]) : Promise<Result<string[], CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("sftp_existing_paths", { sessionId, paths }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -758,6 +806,14 @@ export type CommandError = { message: string }
  */
 export type ConfirmHostKeyInput = { changeId: string; targetName: string; oldFingerprint: string; newFingerprint: string; manualConfirmed: boolean; verificationText: string }
 /**
+ * Conflict classification for a previewed import candidate.
+ */
+export type ConflictKindDto = "none" | "existingManual" | "existingSshConfig" | "duplicateInBatch"
+/**
+ * Non-destructive conflict resolution policy for host import.
+ */
+export type ConflictPolicyDto = "skip" | "rename"
+/**
  * Live connection state for a host (tech-gui.md §4.1). Internally tagged so the
  * frontend consumes a discriminated union keyed on `kind`.
  */
@@ -859,6 +915,18 @@ export type HostStatusChanged = { hostName: string; status: ConnectionStatusDto;
  * cache; the bridge does not map `HostsLoaded` (tech-gui.md §3.4).
  */
 export type HostsLoaded = HostDto[]
+/**
+ * Redacted preview row for one candidate host. Secrets (`password`, `identity_file`)
+ * never cross the IPC boundary; only boolean indicators are exposed.
+ */
+export type ImportCandidateDto = { index: number; name: string; hostname: string; user: string; port: number; groupName?: string | null; notes?: string | null; hasKey: boolean; hasProxyJump: boolean; conflict: ConflictKindDto; origin: string }
+export type ImportPreviewDto = { previewId: string; detectedSources: ImportSourceDto[]; candidates: ImportCandidateDto[]; groupsToCreate: string[]; warnings: ImportWarningDto[]; skipped: SkippedEntryDto[] }
+export type ImportResultDto = { added: number; renamed: number; skipped: number; createdGroups: number; groups: HostGroupDto[] }
+/**
+ * Format selector for one-time host import.
+ */
+export type ImportSourceDto = "auto" | "xshell" | "sshConfig"
+export type ImportWarningDto = { origin: string; message: string }
 /**
  * A private key is encrypted and no passphrase is cached yet. Frontends prompt
  * once per key path; the passphrase never crosses back out of the backend.
@@ -977,6 +1045,7 @@ export type SftpOpDone = { sessionId: number; ok: boolean; error?: string | null
  * when the connection was refused for a changed host key.
  */
 export type SftpOpenErrorDto = { message: string; hostKey: HostKeyChangeDto | null }
+export type SkippedEntryDto = { origin: string; reason: string }
 /**
  * A saved command snippet as the frontend sees it (tech-gui.md §4.1). Crosses the
  * boundary both ways — outbound for `list_snippets`, inbound for `save_snippet` —

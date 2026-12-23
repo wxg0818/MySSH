@@ -65,3 +65,24 @@ describe('driveMetricsRefresh', () => {
     stop();
   });
 });
+
+describe('download settings stores', () => {
+  it('defaults directDownload to true and toggles cleanly', async () => {
+    const { get } = await import('svelte/store');
+    const { directDownload } = await import('./settings');
+    expect(get(directDownload)).toBe(true);
+    directDownload.toggle();
+    expect(get(directDownload)).toBe(false);
+    directDownload.set(true);
+    expect(get(directDownload)).toBe(true);
+  });
+
+  it('trims custom defaultDownloadDir and resets back to system default', async () => {
+    const { get } = await import('svelte/store');
+    const { defaultDownloadDir } = await import('./settings');
+    defaultDownloadDir.set('  /tmp/myssh-downloads  ');
+    expect(get(defaultDownloadDir)).toBe('/tmp/myssh-downloads');
+    defaultDownloadDir.reset();
+    expect(get(defaultDownloadDir)).toBe('');
+  });
+});

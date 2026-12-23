@@ -1,14 +1,21 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
 use tauri::{AppHandle, State};
 use tauri_specta::Event;
 use tokio::sync::mpsc;
 
+use myssh_core::config::import::{apply_import_to_file, preview_import};
 use myssh_core::config::{load_host_groups, update_hosts_file, HostsFile};
 use myssh_core::event::CoreEvent;
 use myssh_core::ssh::client::{Host, HostSource};
 use myssh_core::ssh::password::Prompter;
 use myssh_core::ssh::session::SshSession;
 
-use crate::dto::{check_forwards, HostDto, HostGroupDto, HostInputDto};
+use crate::dto::{
+    check_forwards, ConflictPolicyDto, HostDto, HostGroupDto, HostInputDto, ImportPreviewDto,
+    ImportResultDto, ImportSourceDto,
+};
 use crate::error::CommandError;
 use crate::events;
 use crate::state::GuiState;
@@ -316,6 +323,82 @@ pub async fn clone_host(name: String, state: State<'_, GuiState>) -> Result<(), 
     }
 
     persist(move |file| clone_into(&mut file.hosts, source)).await
+}
+
+/// Parse one or more files/directories into a backend-staged import preview.
+/// Secrets and private-key paths remain backend-side; the frontend receives a
+/// redacted `ImportPreviewDto` keyed by `preview_id`.
+#[tauri::command]
+#[specta::specta]
+pub async fn preview_host_import(
+    paths: Vec<String>,
+    source: ImportSourceDto,
+    state: State<'_, GuiState>,
+) -> Result<ImportPreviewDto, CommandError> {
+    let existing_hosts = state.cached_hosts();
+    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let core_source = source.into();
+
+    let preview = tauri::async_runtime::spawn_blocking(move || {
+        let existing_groups = load_host_groups()?;
+        preview_import(&path_bufs, core_source, &existing_hosts, &existing_groups)
+    })
+    .await
+    .map_err(|e| CommandError {
+        message: format!("host import preview task failed: {e}"),
+    })?
+    .map_err(|e| CommandError {
+        message: e.to_string(),
+    })?;
+
+    let preview_id = state.store_pending_import(preview.clone());
+    Ok(ImportPreviewDto::from_preview(preview_id, &preview))
+}
+
+/// Commit selected candidates from a staged preview into `hosts.toml` in a single
+/// atomic write, returning both the summary counts and the refreshed group list.
+#[tauri::command]
+#[specta::specta]
+pub async fn confirm_host_import(
+    preview_id: String,
+    selected_indices: Vec<u32>,
+    conflict_policy: ConflictPolicyDto,
+    state: State<'_, GuiState>,
+) -> Result<ImportResultDto, CommandError> {
+    let preview = state
+        .take_pending_import(&preview_id)
+        .ok_or_else(|| CommandError {
+            message: "导入预览已失效或已提交，请重新选择文件".to_string(),
+        })?;
+
+    let existing_ssh_names: HashSet<String> = state
+        .cached_hosts()
+        .into_iter()
+        .filter(|h| h.source == HostSource::SshConfig)
+        .map(|h| h.name)
+        .collect();
+    let indices: Vec<usize> = selected_indices.into_iter().map(|i| i as usize).collect();
+    let policy = conflict_policy.into();
+
+    let (result, groups) = persist(move |file| {
+        let res = apply_import_to_file(file, &preview, &indices, policy, &existing_ssh_names)
+            .map_err(|e| e.to_string())?;
+        Ok((res, file.groups.clone()))
+    })
+    .await?;
+
+    Ok(ImportResultDto::from_result(result, groups))
+}
+
+/// Discard a staged import preview when the user cancels or closes the modal.
+#[tauri::command]
+#[specta::specta]
+pub fn cancel_host_import(
+    preview_id: String,
+    state: State<'_, GuiState>,
+) -> Result<(), CommandError> {
+    state.clear_pending_import(&preview_id);
+    Ok(())
 }
 
 /// Return one host's stored login password. The password is deliberately absent
