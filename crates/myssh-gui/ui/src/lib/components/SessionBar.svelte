@@ -44,10 +44,16 @@
   let {
     sidePanelOpen = false,
     sidePanelWidth = 22,
+    sidePanelDragging = false,
+    sidePanelAvailable = false,
+    onToggleSidePanel,
     splitSessionId = null
   }: {
     sidePanelOpen?: boolean;
     sidePanelWidth?: number;
+    sidePanelDragging?: boolean;
+    sidePanelAvailable?: boolean;
+    onToggleSidePanel?: () => void;
     /** The focused pane's session id (threaded from +page.svelte through
      *  AppShell), forwarded to the action zone's split buttons. */
     splitSessionId?: number | null;
@@ -450,10 +456,12 @@
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     bind:clientWidth={barWidth}
-    class="relative z-[45] flex h-[var(--sessionbar-h)] min-h-6 shrink-0 items-stretch bg-bg
+    class="sessionbar-width-sync relative z-[45] flex h-[var(--sessionbar-h)] min-h-6 shrink-0 items-stretch bg-bg
       {$contentFullscreen ? 'justify-end' : ''}
       {$sessions.length > 0 && !$contentFullscreen ? 'border-b border-default' : ''}"
-    style:width={sidePanelOpen ? `calc(100% - ${sidePanelWidth}%)` : undefined}
+    data-panel-open={sidePanelOpen ? 'true' : 'false'}
+    data-panel-dragging={sidePanelDragging ? 'true' : 'false'}
+    style:width={sidePanelOpen ? `calc(100% - ${sidePanelWidth}%)` : '100%'}
     onmousedown={onBarBackgroundMouseDown}
     ondblclick={onBarBackgroundDoubleClick}
     role="region"
@@ -629,7 +637,34 @@
          `bind:clientWidth` reports its real rendered width live, which is
          exactly what `availableTrackWidthPx` above subtracts from this row's
          own width to get the track's available space. -->
-    <div class="flex shrink-0 items-center px-2" bind:clientWidth={actionZoneWidth}>
+    <div class="flex shrink-0 items-center gap-1 px-2" bind:clientWidth={actionZoneWidth}>
+      {#if sidePanelAvailable && onToggleSidePanel}
+        <button
+          type="button"
+          class="grid h-7 w-7 place-items-center rounded-lg border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {sidePanelOpen
+            ? 'border-primary-border bg-primary-soft text-primary'
+            : 'border-transparent text-muted hover:bg-surface-inset hover:text-fg'}"
+          title={sidePanelOpen ? $shellCopy.hidePanel : $shellCopy.showPanel}
+          aria-label={sidePanelOpen ? $shellCopy.hidePanel : $shellCopy.showPanel}
+          aria-pressed={sidePanelOpen}
+          onclick={onToggleSidePanel}
+        >
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect width="18" height="18" x="3" y="3" rx="2" />
+            <path d="M15 3v18" />
+          </svg>
+        </button>
+      {/if}
       <GlobalFullscreenToggle {splitSessionId} />
     </div>
   </div>
@@ -700,3 +735,21 @@
     onCancel={() => (copyPasswordHost = null)}
   />
 {/if}
+
+<style>
+  .sessionbar-width-sync {
+    transition: width 340ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  .sessionbar-width-sync[data-panel-open='true'] {
+    transition: width 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .sessionbar-width-sync[data-panel-dragging='true'] {
+    transition: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .sessionbar-width-sync,
+    .sessionbar-width-sync[data-panel-open='true'] {
+      transition: none;
+    }
+  }
+</style>

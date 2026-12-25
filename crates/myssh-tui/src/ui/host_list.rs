@@ -38,7 +38,7 @@ fn handle_normal_input(key: KeyEvent, hlv: &mut HostListView) -> Option<AppActio
             None
         }
         KeyCode::Char('a') => {
-            hlv.popup = Some(HostPopup::Add(HostForm::empty()));
+            hlv.popup = Some(HostPopup::Add(HostForm::empty_with_candidates()));
             None
         }
         KeyCode::Char('e') => {
@@ -124,8 +124,46 @@ fn handle_popup_input(key: KeyEvent, hlv: &mut HostListView) -> Option<AppAction
 }
 
 fn handle_form_input(key: KeyEvent, form: &mut HostForm) -> Option<AppAction> {
+    use crate::app::{FormField, JUMP_HOST_FIELD_INDEX};
+    let on_jump = form.focused_field == JUMP_HOST_FIELD_INDEX;
+
     match key.code {
-        KeyCode::Enter => Some(AppAction::ConfirmForm),
+        KeyCode::Down if on_jump => {
+            let count = form.filtered_jump_candidates().len();
+            if count > 0 {
+                form.jump_selected = Some(match form.jump_selected {
+                    Some(i) => (i + 1) % count,
+                    None => 0,
+                });
+            }
+            None
+        }
+        KeyCode::Up if on_jump => {
+            let count = form.filtered_jump_candidates().len();
+            if count > 0 {
+                form.jump_selected = Some(match form.jump_selected {
+                    Some(0) | None => count - 1,
+                    Some(i) => i - 1,
+                });
+            }
+            None
+        }
+        KeyCode::Enter => {
+            if on_jump {
+                if let Some(sel) = form.jump_selected {
+                    let picked = form
+                        .filtered_jump_candidates()
+                        .get(sel)
+                        .map(|c| c.value.clone());
+                    if let Some(val) = picked {
+                        form.fields[JUMP_HOST_FIELD_INDEX] = FormField::with_value(val);
+                        form.jump_selected = None;
+                        return None;
+                    }
+                }
+            }
+            Some(AppAction::ConfirmForm)
+        }
         // Esc is handled before we reach this function (in handle_popup_input).
         KeyCode::Tab => {
             form.focus_next();
@@ -139,11 +177,17 @@ fn handle_form_input(key: KeyEvent, form: &mut HostForm) -> Option<AppAction> {
             if let Some(field) = form.fields.get_mut(form.focused_field) {
                 field.backspace();
             }
+            if on_jump {
+                form.jump_selected = None;
+            }
             None
         }
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             if let Some(field) = form.fields.get_mut(form.focused_field) {
                 field.insert_char(c);
+            }
+            if on_jump {
+                form.jump_selected = None;
             }
             None
         }

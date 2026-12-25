@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod host_keys;
 pub mod hosts;
+pub mod jump_history;
 pub mod keysetup;
 pub mod sftp;
 pub mod snippets;

@@ -13,9 +13,110 @@
 //! Pure and I/O-free: [`resolve_chain`] takes the known hosts as an argument so
 //! it can be unit-tested without touching the filesystem.
 
+use std::collections::HashSet;
+
 use anyhow::{anyhow, bail, Context};
 
+use crate::config::jump_history::JumpHistoryEntry;
 use crate::ssh::client::Host;
+
+/// Origin of a ProxyJump combobox/picker candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpCandidateSource {
+    KnownHost,
+    History,
+}
+
+/// One selectable ProxyJump candidate for GUI/TUI forms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JumpCandidate {
+    pub value: String,
+    pub source: JumpCandidateSource,
+    pub detail: Option<String>,
+}
+
+/// Merges known hosts and remembered ProxyJump history into a deduplicated list.
+///
+/// Known hosts come first (excluding `exclude_host`, the host currently being
+/// edited, so users cannot accidentally pick self), followed by history entries
+/// whose values do not collide with any known host name.
+pub fn list_jump_candidates(
+    known_hosts: &[Host],
+    history: &[JumpHistoryEntry],
+    exclude_host: Option<&str>,
+) -> Vec<JumpCandidate> {
+    let excluded = exclude_host.map(str::trim).filter(|s| !s.is_empty());
+    let mut known_names = HashSet::with_capacity(known_hosts.len());
+    let mut candidates = Vec::with_capacity(known_hosts.len() + history.len());
+
+    for host in known_hosts {
+        known_names.insert(host.name.as_str());
+        if excluded.is_some_and(|ex| ex == host.name) {
+            continue;
+        }
+        let detail = if host.port == 22 {
+            format!("{}@{}", host.user, host.hostname)
+        } else {
+            format!("{}@{}:{}", host.user, host.hostname, host.port)
+        };
+        candidates.push(JumpCandidate {
+            value: host.name.clone(),
+            source: JumpCandidateSource::KnownHost,
+            detail: Some(detail),
+        });
+    }
+
+    let mut seen_history = HashSet::new();
+    for entry in history {
+        let val = entry.value.trim();
+        if val.is_empty()
+            || val.eq_ignore_ascii_case("none")
+            || known_names.contains(val)
+            || excluded.is_some_and(|ex| ex == val)
+            || !seen_history.insert(val)
+        {
+            continue;
+        }
+        candidates.push(JumpCandidate {
+            value: val.to_string(),
+            source: JumpCandidateSource::History,
+            detail: None,
+        });
+    }
+
+    candidates
+}
+
+/// Validates a draft `ProxyJump` value for a host before saving.
+///
+/// Reuses [`resolve_chain`] so syntax errors, self-references, multi-hop cycles,
+/// and chains exceeding [`MAX_HOPS`] are all caught before persisting.
+pub fn validate_jump_spec(
+    target_name: &str,
+    target_hostname: &str,
+    target_user: &str,
+    target_port: u16,
+    spec: &str,
+    known: &[Host],
+) -> anyhow::Result<Vec<Host>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    let draft = Host {
+        name: target_name.trim().to_string(),
+        hostname: target_hostname.trim().to_string(),
+        user: if target_user.trim().is_empty() {
+            String::from("root")
+        } else {
+            target_user.trim().to_string()
+        },
+        port: if target_port == 0 { 22 } else { target_port },
+        proxy_jump: Some(trimmed.to_string()),
+        ..Host::default()
+    };
+    resolve_chain(&draft, known)
+}
 
 /// Upper bound on the hops in a resolved chain, and on the depth of the
 /// expansion recursion. Longer chains are almost certainly a configuration

@@ -17,6 +17,7 @@ import type {
   ImportPreviewDto,
   ImportResultDto,
   ImportSourceDto,
+  JumpCandidateDto,
   SnippetDto,
   SnippetTemplateDto,
   TerminalOpenDto,
@@ -95,6 +96,44 @@ export async function saveHost(input: HostInputDto, previousName?: string): Prom
 /** Test an unsaved host form with a real SSH authentication, without persisting it. */
 export async function testHostConnection(input: HostInputDto): Promise<void> {
   const res = await commands.testHostConnection(input);
+  if (res.status === 'error') throw new Error(res.error.message);
+}
+
+/** List deduplicated ProxyJump candidates (known hosts excluding `excludeHost` + history). */
+export async function listJumpCandidates(excludeHost?: string): Promise<JumpCandidateDto[]> {
+  const res = await commands.listJumpCandidates(excludeHost ?? null);
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
+/** Validate a draft ProxyJump spec via `resolve_chain`; returns resolved hop names. */
+export async function validateJumpSpec(
+  targetName: string,
+  targetHostname: string,
+  targetUser: string,
+  targetPort: number,
+  proxyJump: string
+): Promise<string[]> {
+  const res = await commands.validateJumpSpec(
+    targetName,
+    targetHostname,
+    targetUser,
+    targetPort,
+    proxyJump
+  );
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
+/** Persist a manually entered ProxyJump value into the shared history file. */
+export async function rememberJumpHost(value: string): Promise<void> {
+  const res = await commands.rememberJumpHost(value);
+  if (res.status === 'error') throw new Error(res.error.message);
+}
+
+/** Remove one entry from the shared ProxyJump history file. */
+export async function forgetJumpHost(value: string): Promise<void> {
+  const res = await commands.forgetJumpHost(value);
   if (res.status === 'error') throw new Error(res.error.message);
 }
 

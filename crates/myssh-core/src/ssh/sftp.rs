@@ -56,7 +56,7 @@ const TRANSFER_CHANNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// send window may have degraded (e.g. after sleep, route change, or gateway QoS).
 /// Large transfers (>= `FRESH_TRANSFER_MIN_BYTES`) will open a fresh dedicated
 /// SSH/TCP session for the auxiliary transfer channel and release it after idle.
-const STALE_SSH_SESSION_AGE: Duration = Duration::from_secs(30 * 60);
+const STALE_SSH_SESSION_AGE: Duration = Duration::from_secs(10 * 60);
 /// Minimum transfer size (1 MiB) before spinning up a fresh dedicated SSH/TCP
 /// connection on a long-lived SFTP session.
 const FRESH_TRANSFER_MIN_BYTES: u64 = 1024 * 1024;
@@ -984,6 +984,9 @@ fn transfer_throughput_mib_per_sec(bytes: u64, elapsed: Duration) -> Option<f64>
     Some((bytes as f64 / (1024.0 * 1024.0)) / secs)
 }
 
+/// Returns `true` when a large transfer completed slower than
+/// `SLOW_TRANSFER_WARN_MIB_PER_SEC`, signalling the caller to invalidate any
+/// cached transfer channel so subsequent transfers do not reuse a degraded link.
 fn log_transfer_metrics(
     kind: &str,
     bytes: u64,
@@ -992,9 +995,9 @@ fn log_transfer_metrics(
     concurrency: usize,
     dedicated_session: bool,
     session_age: Duration,
-) {
+) -> bool {
     let Some(mib_per_sec) = transfer_throughput_mib_per_sec(bytes, elapsed) else {
-        return;
+        return false;
     };
     let elapsed_ms = elapsed.as_millis();
     let session_age_secs = session_age.as_secs();
@@ -1010,6 +1013,7 @@ fn log_transfer_metrics(
             session_age_secs,
             "Slow parallel SFTP transfer completed"
         );
+        true
     } else {
         tracing::info!(
             kind,
@@ -1022,6 +1026,7 @@ fn log_transfer_metrics(
             session_age_secs,
             "Parallel SFTP transfer completed"
         );
+        false
     }
 }
 
@@ -1032,6 +1037,10 @@ fn log_transfer_metrics(
 struct TransferChannelCache {
     channel: Option<TransferChannel>,
     last_used: Option<time::Instant>,
+    /// Latched when `TransferChannel::open_fresh` fails non-interactive auth
+    /// (`Refused`), e.g. for hosts requiring interactive OTP or unremembered
+    /// credentials, so subsequent large transfers skip futile fresh-connect attempts.
+    fresh_auth_unsupported: bool,
 }
 
 impl TransferChannelCache {
@@ -1054,8 +1063,12 @@ impl TransferChannelCache {
         transfer_bytes: u64,
     ) -> anyhow::Result<Option<&TransferChannel>> {
         let session_age = options.session_age();
-        let wants_fresh =
-            should_open_fresh_transfer_session(session_age, transfer_bytes, options.host.is_some());
+        let wants_fresh = !self.fresh_auth_unsupported
+            && should_open_fresh_transfer_session(
+                session_age,
+                transfer_bytes,
+                options.host.is_some(),
+            );
 
         // Upgrade a cached channel backed by a stale main SSH session when a large
         // transfer starts, so it gets a fresh TCP congestion / send window.
@@ -1102,50 +1115,82 @@ impl TransferChannelCache {
                             );
                         }
                         Ok(Err(err)) => {
-                            tracing::warn!(
-                                kind,
-                                session_age_secs = session_age.as_secs(),
-                                %err,
-                                "Dedicated fresh SFTP transfer connection unavailable; falling back to existing SSH session"
-                            );
+                            if err
+                                .chain()
+                                .any(|cause| cause.is::<crate::ssh::session::Refused>())
+                            {
+                                self.fresh_auth_unsupported = true;
+                                tracing::warn!(
+                                    kind,
+                                    session_age_secs = session_age.as_secs(),
+                                    %err,
+                                    "Dedicated fresh SFTP transfer connection rejected non-interactive auth; disabling fresh-session upgrades for this session"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    kind,
+                                    session_age_secs = session_age.as_secs(),
+                                    %err,
+                                    "Dedicated fresh SFTP transfer connection unavailable; falling back to existing SSH session"
+                                );
+                            }
                         }
                     }
                 }
             }
 
             if self.channel.is_none() {
-                let opened = tokio::select! {
-                    result = time::timeout(OPEN_TIMEOUT, TransferChannel::open(ssh, options.settings)) => result,
-                    () = cancel.cancelled() => return Err(Cancelled.into()),
-                };
-                match opened {
-                    Ok(Ok(ch)) => {
-                        tracing::info!(
-                            kind,
-                            dedicated_session = false,
-                            session_age_secs = session_age.as_secs(),
-                            read_bytes = ch.read_bytes,
-                            write_bytes = ch.write_bytes,
-                            download_concurrency = options.settings.download_requests(),
-                            upload_concurrency = options.settings.upload_requests(),
-                            "Opened reusable parallel SFTP transfer channel"
-                        );
-                        self.channel = Some(ch);
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            kind,
-                            timeout_secs = OPEN_TIMEOUT.as_secs(),
-                            "Parallel SFTP transfer channel timed out; falling back to shared serial channel"
-                        );
-                    }
-                    Ok(Err(err)) => {
-                        // Some SSH servers allow only one subsystem channel per connection.
-                        tracing::warn!(
-                            kind,
-                            %err,
-                            "Parallel SFTP transfer channel unavailable; falling back to shared serial channel"
-                        );
+                // Retry once after a brief backoff so a transient MaxSessions or
+                // channel-open hiccup does not silently drop a large transfer into
+                // the 64 KiB stop-and-wait serial fallback.
+                for attempt in 0..2 {
+                    let opened = tokio::select! {
+                        result = time::timeout(OPEN_TIMEOUT, TransferChannel::open(ssh, options.settings)) => result,
+                        () = cancel.cancelled() => return Err(Cancelled.into()),
+                    };
+                    match opened {
+                        Ok(Ok(ch)) => {
+                            tracing::info!(
+                                kind,
+                                dedicated_session = false,
+                                session_age_secs = session_age.as_secs(),
+                                read_bytes = ch.read_bytes,
+                                write_bytes = ch.write_bytes,
+                                download_concurrency = options.settings.download_requests(),
+                                upload_concurrency = options.settings.upload_requests(),
+                                "Opened reusable parallel SFTP transfer channel"
+                            );
+                            self.channel = Some(ch);
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                kind,
+                                attempt,
+                                timeout_secs = OPEN_TIMEOUT.as_secs(),
+                                "Parallel SFTP transfer channel timed out; falling back to shared serial channel"
+                            );
+                            break;
+                        }
+                        Ok(Err(err)) if attempt == 0 => {
+                            tracing::debug!(
+                                kind,
+                                %err,
+                                "Parallel SFTP transfer channel open failed; retrying once"
+                            );
+                            tokio::select! {
+                                () = time::sleep(Duration::from_millis(200)) => {}
+                                () = cancel.cancelled() => return Err(Cancelled.into()),
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            // Some SSH servers allow only one subsystem channel per connection.
+                            tracing::warn!(
+                                kind,
+                                %err,
+                                "Parallel SFTP transfer channel unavailable; falling back to shared serial channel"
+                            );
+                        }
                     }
                 }
             }
@@ -1648,8 +1693,9 @@ async fn download_file(
             let started_at = time::Instant::now();
             let result =
                 download_in_parallel(channel, file, progress, cancel, options.settings).await;
+            let mut slow_transfer = false;
             if result.is_ok() {
-                log_transfer_metrics(
+                slow_transfer = log_transfer_metrics(
                     "download",
                     file.size,
                     started_at.elapsed(),
@@ -1658,7 +1704,8 @@ async fn download_file(
                     channel.is_dedicated(),
                     options.session_age(),
                 );
-            } else {
+            }
+            if result.is_err() || slow_transfer {
                 channel_cache.invalidate();
             }
             return result;
@@ -2327,6 +2374,7 @@ async fn upload_file(
                 options.settings,
             )
             .await;
+            let mut slow_transfer = false;
             let final_result = match written {
                 Ok(written_bytes) => {
                     let commit = async {
@@ -2335,7 +2383,7 @@ async fn upload_file(
                     }
                     .await;
                     if commit.is_ok() {
-                        log_transfer_metrics(
+                        slow_transfer = log_transfer_metrics(
                             "upload",
                             written_bytes.saturating_sub(start_offset),
                             started_at.elapsed(),
@@ -2351,7 +2399,7 @@ async fn upload_file(
                 }
                 Err(err) => Err(err),
             };
-            if final_result.is_err() {
+            if final_result.is_err() || slow_transfer {
                 channel_cache.invalidate();
             }
             return final_result;
