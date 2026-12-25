@@ -1979,7 +1979,7 @@
     will-change: clip-path, opacity;
     clip-path: inset(calc(50% - 22px) 0px calc(50% - 22px) calc(100% - 7px) round 9999px 0px 0px 9999px);
     opacity: 0;
-    box-shadow: -10px 0 30px -14px rgba(0, 0, 0, 0.22);
+    box-shadow: var(--shadow-soft);
     transition:
       clip-path 340ms cubic-bezier(0.4, 0, 0.2, 1),
       opacity 120ms ease-in 220ms;
