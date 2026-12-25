@@ -8,6 +8,7 @@
   import { Button, Icon } from '$lib/theme';
   import Modal from '$lib/components/Modal.svelte';
   import Select from '$lib/components/Select.svelte';
+  import JumpHostCombobox from '$lib/components/JumpHostCombobox.svelte';
   import { isWindows } from '$lib/platform';
   import { hostPassword, testHostConnection } from '$lib/ipc/commands';
   import { maskAddress, maskHostname, maskText, streamerMode } from '$lib/stores/streamer';
@@ -56,6 +57,8 @@
   let hostnameEl = $state<HTMLInputElement>();
   let userEl = $state<HTMLInputElement>();
   let localEls = $state<HTMLInputElement[]>([]);
+  let jumpCombobox = $state<ReturnType<typeof JumpHostCombobox>>();
+  let jumpError = $state<string | null>(null);
 
   // In streamer mode an address present when the form opened shows its disguise,
   // read-only, until Reveal; a reveal lasts while this form is open (it is remounted per
@@ -129,6 +132,10 @@
     const result = formToInput(fields);
     if (!result.ok) {
       error = result.error;
+      return;
+    }
+    if (jumpCombobox && !(await jumpCombobox.runValidation())) {
+      error = jumpError;
       return;
     }
     error = null;
@@ -309,6 +316,19 @@
           oninput={() => (passwordTouched = true)}
         />
       </label>
+
+      <JumpHostCombobox
+        bind:this={jumpCombobox}
+        bind:value={fields.proxyJump}
+        excludeHost={mode === 'edit' ? previousName : undefined}
+        targetName={fields.name || fields.hostname}
+        targetHostname={fields.hostname}
+        targetUser={fields.user || 'root'}
+        targetPort={Number(fields.port) || 22}
+        disabled={saving}
+        onChange={invalidateTest}
+        onValidationChange={(msg) => (jumpError = msg)}
+      />
 
       <div class="space-y-1">
         <label class={label}>

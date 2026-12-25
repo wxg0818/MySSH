@@ -77,14 +77,22 @@
     session,
     active,
     compact = false,
+    docked = false,
+    dragging = false,
     panelWidth = DEFAULT_PANEL_WIDTH,
     liftToTop = false,
-    revealed = true
+    revealed = true,
+    onRequestClose
   }: {
     session: Session;
     active: boolean;
     /** Render only the remote directory as the terminal's right-side panel. */
     compact?: boolean;
+    /** Docked beside the active terminal: stays mounted when collapsed so it can
+     *  morph in-place from/to the right-edge micro-handle and keep scroll state. */
+    docked?: boolean;
+    /** True while dragging the SFTP divider (disables morph transitions). */
+    dragging?: boolean;
     /** Width percentage of the right-hand directory panel. */
     panelWidth?: number;
     /** Extend the compact panel over the connection bar so it starts at the window top. */
@@ -100,6 +108,8 @@
      *  finishing first. Always `true` outside the docked pairing (default),
      *  where no terminal exists to sync with. */
     revealed?: boolean;
+    /** Invoked when Escape is pressed inside the docked panel to collapse it. */
+    onRequestClose?: () => void;
   } = $props();
 
   // User-facing strings, following $language (2026-12-02 follow-up — the user
@@ -1518,17 +1528,43 @@
      `dockedSftpWrapperBlocksPointerEvents`) -- `pointer-events: none` is
      inherited, so without this explicit override this panel's own, correctly
      bounded right-hand strip would have gone unclickable right along with it. -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   bind:this={root}
-  class="pointer-events-auto absolute inset-0 flex flex-col bg-surface
-    {compact && active ? 'left-auto right-0 border-l border-default' : ''}
-    {compact && active && liftToTop ? 'z-40' : ''}
-    {active ? '' : 'hidden'} {drag ? 'cursor-grabbing select-none' : ''}"
-  style:width={compact && active ? `${panelWidth}%` : undefined}
-  style:top={compact && active && liftToTop ? 'calc(-1 * var(--sessionbar-h))' : undefined}
-  style:bottom={compact && active && liftToTop ? 'auto' : undefined}
-  style:height={compact && active && liftToTop ? 'calc(100% + var(--sessionbar-h))' : undefined}
+  class="absolute inset-0 flex flex-col bg-surface
+    {docked ? 'sftp-docked-shell' : ''}
+    {docked && !active ? 'pointer-events-none' : 'pointer-events-auto'}
+    {(compact && active) || docked ? 'left-auto right-0 border-l border-default' : ''}
+    {((compact && active) || docked) && liftToTop ? 'z-40' : ''}
+    {!active && !docked ? 'hidden' : ''} {drag ? 'cursor-grabbing select-none' : ''}"
+  data-open={docked ? (active ? 'true' : 'false') : undefined}
+  data-dragging={docked && dragging ? 'true' : undefined}
+  inert={docked && !active ? true : undefined}
+  aria-hidden={docked && !active ? 'true' : undefined}
+  style:width={(compact && active) || docked ? `${panelWidth}%` : undefined}
+  style:top={((compact && active) || docked) && liftToTop ? 'calc(-1 * var(--sessionbar-h))' : undefined}
+  style:bottom={((compact && active) || docked) && liftToTop ? 'auto' : undefined}
+  style:height={((compact && active) || docked) && liftToTop ? 'calc(100% + var(--sessionbar-h))' : undefined}
+  onkeydown={(e) => {
+    if (
+      docked &&
+      active &&
+      e.key === 'Escape' &&
+      !e.defaultPrevented &&
+      !prompt &&
+      !overwrite &&
+      !preview &&
+      !binaryInfo &&
+      !editor &&
+      !pendingDelete &&
+      !contextMenu
+    ) {
+      e.preventDefault();
+      onRequestClose?.();
+    }
+  }}
 >
+  <div class="flex min-h-0 flex-1 flex-col {docked ? 'sftp-docked-content' : ''}">
   {#if openError}
     <div class="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
       <Icon name="sftp" size={28} />
@@ -1681,6 +1717,7 @@
       </div>
     {/if}
   {/if}
+  </div>
 </div>
 
 {#if active && prompt}
@@ -1932,5 +1969,58 @@
   :global(.file-search-match-active) {
     background-color: color-mix(in srgb, var(--status-warn) 62%, transparent);
     outline: 1px solid var(--status-warn);
+  }
+
+  /* In-place expansion ("原位展开"): blooms directly from the flush right-edge
+     7x44 micro-handle into the full docked panel, and collapses back along the
+     same path while keeping scroll position intact. */
+  .sftp-docked-shell {
+    overflow: hidden;
+    will-change: clip-path, opacity;
+    clip-path: inset(calc(50% - 22px) 0px calc(50% - 22px) calc(100% - 7px) round 9999px 0px 0px 9999px);
+    opacity: 0;
+    box-shadow: -10px 0 30px -14px rgba(0, 0, 0, 0.22);
+    transition:
+      clip-path 340ms cubic-bezier(0.4, 0, 0.2, 1),
+      opacity 120ms ease-in 220ms;
+  }
+  .sftp-docked-shell[data-open='true'] {
+    clip-path: inset(0px 0px 0px 0px round 0px);
+    opacity: 1;
+    transition:
+      clip-path 420ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 150ms ease-out;
+  }
+  .sftp-docked-shell[data-dragging='true'] {
+    transition: none;
+  }
+
+  .sftp-docked-content {
+    opacity: 0;
+    transform: translateX(16px) scale(0.985);
+    transform-origin: right center;
+    will-change: opacity, transform;
+    transition:
+      opacity 120ms ease-in 0ms,
+      transform 120ms ease-in 0ms;
+  }
+  .sftp-docked-shell[data-open='true'] .sftp-docked-content {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+    transition:
+      opacity 270ms ease-out 140ms,
+      transform 270ms cubic-bezier(0.22, 1, 0.36, 1) 140ms;
+  }
+  .sftp-docked-shell[data-dragging='true'] .sftp-docked-content {
+    transition: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sftp-docked-shell,
+    .sftp-docked-shell[data-open='true'],
+    .sftp-docked-content,
+    .sftp-docked-shell[data-open='true'] .sftp-docked-content {
+      transition: none;
+    }
   }
 </style>

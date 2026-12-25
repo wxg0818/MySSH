@@ -33,10 +33,10 @@ Download your desktop installer from [**Releases**](https://github.com/wxg0818/M
 
 | Platform | File |
 |----------|------|
-| macOS Apple Silicon | `MySSH-aarch64-apple-darwin-v1.0.1.dmg` |
-| macOS Intel | `MySSH-x86_64-apple-darwin-v1.0.1.dmg` |
-| Linux x86_64 | `MySSH-x86_64-v1.0.1.AppImage` / `.deb` / `.rpm` |
-| Windows x86_64 | `MySSH-x86_64-setup-v1.0.1.exe` |
+| macOS Apple Silicon | `MySSH-aarch64-apple-darwin-v1.0.2.dmg` |
+| macOS Intel | `MySSH-x86_64-apple-darwin-v1.0.2.dmg` |
+| Linux x86_64 | `MySSH-x86_64-v1.0.2.AppImage` / `.deb` / `.rpm` |
+| Windows x86_64 | `MySSH-x86_64-setup-v1.0.2.exe` |
 
 ### Homebrew on macOS
 

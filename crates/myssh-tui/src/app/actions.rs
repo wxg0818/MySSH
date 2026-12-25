@@ -22,14 +22,15 @@ impl App {
             }
 
             AppAction::OpenEditPopup => {
-                let (idx, host) = {
+                let (idx, host, known) = {
                     let state = self.state.read().await;
                     let idx = self.view.host_list.selected_host_idx();
                     let host = idx.and_then(|i| state.hosts.get(i)).cloned();
-                    (idx, host)
+                    (idx, host, state.hosts.clone())
                 };
                 if let (Some(idx), Some(host)) = (idx, host) {
-                    let form = HostForm::from_host(&host);
+                    let form =
+                        HostForm::from_host(&host).with_jump_candidates(&known, Some(&host.name));
                     self.view.host_list.popup = Some(HostPopup::Edit {
                         host_idx: idx,
                         form,

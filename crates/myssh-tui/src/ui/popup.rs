@@ -444,10 +444,38 @@ pub fn render_host_form(frame: &mut Frame, form: &HostForm, title: &str, theme: 
         );
     }
 
-    // Hint row at bottom.
+    // Hint row at bottom. When focused on ProxyJump, show inline filtered candidates
+    // on the spacer row right above the hint so users can pick with ↑/↓ + Enter.
+    let spacer_row_idx = 1 + num_fields * 2;
+    if form.focused_field == crate::app::JUMP_HOST_FIELD_INDEX && spacer_row_idx < rows.len() {
+        let cands = form.filtered_jump_candidates();
+        if !cands.is_empty() {
+            let mut spans = vec![Span::styled(
+                "  Jump: ",
+                Style::default().fg(theme.text_muted),
+            )];
+            for (idx, cand) in cands.iter().take(4).enumerate() {
+                if idx > 0 {
+                    spans.push(Span::styled("  ", Style::default().fg(theme.text_muted)));
+                }
+                let tag = match cand.source {
+                    myssh_core::ssh::jump::JumpCandidateSource::KnownHost => "[H]",
+                    myssh_core::ssh::jump::JumpCandidateSource::History => "[R]",
+                };
+                let style = if form.jump_selected == Some(idx) {
+                    focused_style
+                } else {
+                    Style::default().fg(theme.text_secondary)
+                };
+                spans.push(Span::styled(format!("{tag}{}", cand.value), style));
+            }
+            frame.render_widget(Paragraph::new(Line::from(spans)), rows[spacer_row_idx]);
+        }
+    }
+
     let hint_row_idx = 1 + num_fields * 2 + 1;
     if hint_row_idx < rows.len() {
-        let hint = Line::from(vec![
+        let mut hint_spans = vec![
             Span::styled(
                 "  Tab",
                 Style::default()
@@ -455,6 +483,22 @@ pub fn render_host_form(frame: &mut Frame, form: &HostForm, title: &str, theme: 
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(":next  ", Style::default().fg(theme.text_muted)),
+        ];
+        if form.focused_field == crate::app::JUMP_HOST_FIELD_INDEX
+            && !form.filtered_jump_candidates().is_empty()
+        {
+            hint_spans.push(Span::styled(
+                "↑↓",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            hint_spans.push(Span::styled(
+                ":pick  ",
+                Style::default().fg(theme.text_muted),
+            ));
+        }
+        hint_spans.extend([
             Span::styled(
                 "Enter",
                 Style::default()
@@ -470,6 +514,7 @@ pub fn render_host_form(frame: &mut Frame, form: &HostForm, title: &str, theme: 
             ),
             Span::styled(":cancel", Style::default().fg(theme.text_muted)),
         ]);
+        let hint = Line::from(hint_spans);
         frame.render_widget(Paragraph::new(hint), rows[hint_row_idx]);
     }
 }

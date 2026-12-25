@@ -3029,7 +3029,7 @@ dependencies = [
 
 [[package]]
 name = "myssh-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3064,7 +3064,7 @@ dependencies = [
 
 [[package]]
 name = "myssh-gui"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "futures-util",
@@ -3097,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "myssh-tui"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "chrono",

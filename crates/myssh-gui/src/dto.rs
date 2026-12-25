@@ -80,6 +80,8 @@ pub struct HostDto {
     pub source: HostSourceDto,
     pub has_key: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_jump: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub password_auth_disabled: Option<bool>,
     pub monitoring: MonitorModeDto,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -112,6 +114,41 @@ pub enum TunnelStatusDto {
     Retrying { message: String },
     Failed { message: String },
     Stopped,
+}
+
+/// Origin of one ProxyJump candidate returned to the host editor combobox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum JumpCandidateSourceDto {
+    KnownHost,
+    History,
+}
+
+/// One selectable ProxyJump candidate for the GUI host editor combobox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct JumpCandidateDto {
+    pub value: String,
+    pub source: JumpCandidateSourceDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl From<myssh_core::ssh::jump::JumpCandidate> for JumpCandidateDto {
+    fn from(candidate: myssh_core::ssh::jump::JumpCandidate) -> Self {
+        Self {
+            value: candidate.value,
+            source: match candidate.source {
+                myssh_core::ssh::jump::JumpCandidateSource::KnownHost => {
+                    JumpCandidateSourceDto::KnownHost
+                }
+                myssh_core::ssh::jump::JumpCandidateSource::History => {
+                    JumpCandidateSourceDto::History
+                }
+            },
+            detail: candidate.detail,
+        }
+    }
 }
 
 /// Inbound host form payload for `save_host` (tech-gui.md §4.1, Stage 4.1). Always
@@ -677,6 +714,7 @@ impl From<&Host> for HostDto {
             notes: host.notes.clone(),
             source: (&host.source).into(),
             has_key: host.identity_file.is_some(),
+            proxy_jump: host.proxy_jump.clone(),
             password_auth_disabled: host.password_auth_disabled,
             monitoring: host.monitoring.into(),
             monitor_port: host.monitor_port,

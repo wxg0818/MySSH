@@ -10,6 +10,7 @@
 
 pub mod app_config;
 pub mod import;
+pub mod jump_history;
 pub mod snippet_templates;
 pub mod snippets;
 pub mod ssh_config;

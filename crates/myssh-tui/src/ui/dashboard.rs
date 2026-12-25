@@ -405,7 +405,7 @@ pub fn handle_input(key: KeyEvent, view: &mut ViewState) -> Option<AppAction> {
         // Host management.
         KeyCode::Char('a') => {
             use crate::app::{HostForm, HostPopup};
-            view.host_list.popup = Some(HostPopup::Add(HostForm::empty()));
+            view.host_list.popup = Some(HostPopup::Add(HostForm::empty_with_candidates()));
             None
         }
         KeyCode::Char('e') => Some(AppAction::OpenEditPopup),

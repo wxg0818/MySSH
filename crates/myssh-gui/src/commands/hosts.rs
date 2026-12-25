@@ -98,9 +98,9 @@ async fn run_connection_test(host: Host, engine_tx: mpsc::Sender<CoreEvent>) -> 
         has_saved_password = host.password.is_some(),
         "starting manual SSH connection test"
     );
-    let result = if host.password.is_some() {
-        // The form already supplied a password. Reuse the same non-interactive
-        // path as the dashboard poller so a test does not ask for it again.
+    let result = if host.password.is_some() && host.proxy_jump.is_none() {
+        // The form already supplied a password and connects directly. Reuse the
+        // non-interactive path so a test does not ask for it again.
         SshSession::connect(&host).await
     } else {
         let mut prompter = Prompter::new(engine_tx, host.name.clone());
@@ -185,6 +185,28 @@ pub async fn save_host(
 ) -> Result<(), CommandError> {
     check_forwards(&input.local_forwards).map_err(|message| CommandError { message })?;
 
+    let known_hosts = state.cached_hosts();
+    if let Some(spec) = input.proxy_jump.as_deref() {
+        myssh_core::ssh::jump::validate_jump_spec(
+            &input.name,
+            &input.hostname,
+            &input.user,
+            input.port,
+            spec,
+            &known_hosts,
+        )
+        .map_err(|e| CommandError {
+            message: format!("{e:#}"),
+        })?;
+    }
+    let jump_to_remember = input
+        .proxy_jump
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .filter(|s| !known_hosts.iter().any(|h| h.name == *s))
+        .map(str::to_string);
+
     // The cache supplies the previous record when an edit renames a host. It is also
     // the only place an SSH-config import's bastion and key path are available, and
     // neither crosses the IPC boundary (§3.4).
@@ -227,7 +249,15 @@ pub async fn save_host(
         }
         save_host_entry(&mut file.hosts, input, previous, imported)
     })
-    .await
+    .await?;
+
+    if let Some(value) = jump_to_remember {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            myssh_core::config::jump_history::remember(&value)
+        })
+        .await;
+    }
+    Ok(())
 }
 
 /// Set one host's dashboard group and tags, from the card's "+" (2026-12-11). Only
@@ -495,10 +525,6 @@ fn preserve_saved_fields(host: &mut Host, existing: &Host, monitoring_given: boo
         .identity_file
         .take()
         .or_else(|| existing.identity_file.clone());
-    host.proxy_jump = host
-        .proxy_jump
-        .take()
-        .or_else(|| existing.proxy_jump.clone());
     host.identities_only = existing.identities_only;
     host.key_setup_date = existing.key_setup_date.clone();
     host.password_auth_disabled = existing.password_auth_disabled;
@@ -506,7 +532,6 @@ fn preserve_saved_fields(host: &mut Host, existing: &Host, monitoring_given: boo
 }
 
 fn adopt_import(host: &mut Host, imported: Host) {
-    host.proxy_jump = host.proxy_jump.take().or(imported.proxy_jump);
     host.identity_file = host.identity_file.take().or(imported.identity_file);
     host.identities_only = imported.identities_only;
     host.original_ssh_host = Some(imported.name);
@@ -724,8 +749,9 @@ mod tests {
 
     #[test]
     fn upsert_preserves_secrets_and_metadata_the_form_cannot_see() {
-        // The edit form is seeded from `HostDto`, which omits password/identity/proxy
-        // (§3.4); a blank submission must not wipe them, nor the key-setup metadata.
+        // The edit form is seeded from `HostDto`, which omits password/identity (§3.4);
+        // a blank submission must not wipe them, nor the key-setup metadata. `proxy_jump`
+        // is now editable in the form, so submitting `None` clears it.
         let mut hosts = vec![Host {
             name: "web".to_string(),
             password: Some("keep-me".to_string()),
@@ -743,7 +769,7 @@ mod tests {
         assert!(h.identities_only);
         assert_eq!(h.password.as_deref(), Some("keep-me"));
         assert_eq!(h.identity_file.as_deref(), Some("/keys/id"));
-        assert_eq!(h.proxy_jump.as_deref(), Some("bastion"));
+        assert!(h.proxy_jump.is_none());
         assert_eq!(h.key_setup_date.as_deref(), Some("2026-01-01"));
         assert_eq!(h.password_auth_disabled, Some(true));
         assert_eq!(h.original_ssh_host.as_deref(), Some("web-old"));
@@ -770,6 +796,7 @@ mod tests {
         let previous = hosts[0].clone();
         let mut edit = input("web-renamed");
         edit.hostname = "new.example.com".to_string();
+        edit.proxy_jump = Some("bastion".to_string());
         edit.group_id = Some("prod".to_string());
 
         save_host_entry(&mut hosts, edit, Some(previous), None).expect("rename host");
@@ -800,6 +827,7 @@ mod tests {
         };
         let mut edit = input("internal-renamed");
         edit.hostname = "10.0.0.9".to_string();
+        edit.proxy_jump = Some("public-proxy".to_string());
 
         let mut hosts = vec![];
         save_host_entry(&mut hosts, edit, Some(imported), None).expect("rename import");
@@ -849,6 +877,7 @@ mod tests {
         };
         let mut hosts = vec![];
         let mut edit = input("internal");
+        edit.proxy_jump = Some("public-proxy".to_string());
         edit.notes = Some("adopted".to_string());
         upsert(&mut hosts, edit, Some(imported));
 

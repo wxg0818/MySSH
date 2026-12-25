@@ -1141,6 +1141,9 @@ fn client_config(host: &Host, allow_dss: bool) -> Arc<client::Config> {
         keepalive_interval: Some(Duration::from_secs(15)),
         keepalive_max: 3,
         channel_buffer_size: CHANNEL_QUEUE,
+        // 8 MiB SSH flow-control window so 16x128 KiB (2 MiB) in-flight SFTP
+        // transfers do not stall waiting on server WINDOW_ADJUST frames.
+        window_size: 8 * 1024 * 1024,
         nodelay: true,
         ..Default::default()
     })

@@ -5,8 +5,13 @@ use std::ops::Range;
 use std::time::Duration;
 
 use super::*;
+use myssh_core::config::jump_history;
 use myssh_core::ssh::client::{HostSource, MonitorMode};
+use myssh_core::ssh::jump::{self, JumpCandidate};
 use myssh_core::ssh::tunnel::LocalForward;
+
+/// Field index of the ProxyJump input in [`FORM_FIELD_LABELS`].
+pub const JUMP_HOST_FIELD_INDEX: usize = 6;
 
 // ---------------------------------------------------------------------------
 // Host form (used in Add / Edit popups)
@@ -20,6 +25,7 @@ pub const FORM_FIELD_LABELS: &[&str] = &[
     "Port",
     "Identity File",
     "Password (login, optional)",
+    "Jump Host (ProxyJump, optional)",
     "Tags (comma-sep)",
     "Notes",
     "Monitoring (ssh | tcp | tcp:PORT)",
@@ -170,6 +176,10 @@ pub struct HostForm {
     pub fields: Vec<FormField>,
     /// Index of the currently focused field.
     pub focused_field: usize,
+    /// Preloaded ProxyJump candidates (known hosts excluding self + history).
+    pub jump_candidates: Vec<JumpCandidate>,
+    /// Highlighted candidate index (within `filtered_jump_candidates()`) when editing ProxyJump.
+    pub jump_selected: Option<usize>,
 }
 
 impl HostForm {
@@ -181,7 +191,49 @@ impl HostForm {
                 .map(|_| FormField::default())
                 .collect(),
             focused_field: 0,
+            jump_candidates: Vec::new(),
+            jump_selected: None,
         }
+    }
+
+    /// Creates an empty Add form preloaded with shared ProxyJump candidates.
+    pub fn empty_with_candidates() -> Self {
+        let known = myssh_core::config::load_all_hosts().unwrap_or_default();
+        let history = jump_history::load();
+        let mut form = Self::empty();
+        form.jump_candidates = jump::list_jump_candidates(&known, &history, None);
+        form
+    }
+
+    /// Attaches deduplicated ProxyJump candidates to this form.
+    pub fn with_jump_candidates(
+        mut self,
+        known_hosts: &[Host],
+        exclude_host: Option<&str>,
+    ) -> Self {
+        let history = jump_history::load();
+        self.jump_candidates = jump::list_jump_candidates(known_hosts, &history, exclude_host);
+        self.jump_selected = None;
+        self
+    }
+
+    /// Candidates matching the current ProxyJump field text.
+    pub fn filtered_jump_candidates(&self) -> Vec<&JumpCandidate> {
+        let q = self
+            .fields
+            .get(JUMP_HOST_FIELD_INDEX)
+            .map(|f| f.value.trim().to_lowercase())
+            .unwrap_or_default();
+        self.jump_candidates
+            .iter()
+            .filter(|c| {
+                q.is_empty()
+                    || c.value.to_lowercase().contains(&q)
+                    || c.detail
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(&q))
+            })
+            .collect()
     }
 
     /// Creates a form pre-filled from an existing host (for editing).
@@ -193,12 +245,13 @@ impl HostForm {
         form.fields[3] = FormField::with_value(host.port.to_string());
         form.fields[4] = FormField::with_value(host.identity_file.as_deref().unwrap_or(""));
         form.fields[5] = FormField::with_value(host.password.as_deref().unwrap_or(""));
-        form.fields[6] = FormField::with_value(host.tags.join(", "));
-        form.fields[7] = FormField::with_value(host.notes.as_deref().unwrap_or(""));
-        form.fields[8] = FormField::with_value(monitoring_value(host));
-        form.fields[9] = FormField::with_value(forwards_value(host));
-        form.fields[10] = FormField::with_value(yes_no_value(host.tunnel_autostart));
-        form.fields[11] = FormField::with_value(yes_no_value(host.forward_agent));
+        form.fields[6] = FormField::with_value(host.proxy_jump.as_deref().unwrap_or(""));
+        form.fields[7] = FormField::with_value(host.tags.join(", "));
+        form.fields[8] = FormField::with_value(host.notes.as_deref().unwrap_or(""));
+        form.fields[9] = FormField::with_value(monitoring_value(host));
+        form.fields[10] = FormField::with_value(forwards_value(host));
+        form.fields[11] = FormField::with_value(yes_no_value(host.tunnel_autostart));
+        form.fields[12] = FormField::with_value(yes_no_value(host.forward_agent));
         form
     }
 
@@ -255,15 +308,8 @@ impl HostForm {
             }
         };
 
-        let tags: Vec<String> = self.fields[6]
-            .value
-            .split(',')
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect();
-
-        let notes = {
-            let v = self.fields[7].value.trim();
+        let proxy_jump = {
+            let v = self.fields[6].value.trim();
             if v.is_empty() {
                 None
             } else {
@@ -271,10 +317,26 @@ impl HostForm {
             }
         };
 
-        let (monitoring, monitor_port) = parse_monitoring(self.fields[8].value.trim())?;
-        let local_forwards = parse_forwards(&self.fields[9].value)?;
-        let tunnel_autostart = parse_yes_no("Start tunnel on launch", &self.fields[10].value)?;
-        let forward_agent = parse_yes_no("Forward SSH agent", &self.fields[11].value)?;
+        let tags: Vec<String> = self.fields[7]
+            .value
+            .split(',')
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        let notes = {
+            let v = self.fields[8].value.trim();
+            if v.is_empty() {
+                None
+            } else {
+                Some(v.to_string())
+            }
+        };
+
+        let (monitoring, monitor_port) = parse_monitoring(self.fields[9].value.trim())?;
+        let local_forwards = parse_forwards(&self.fields[10].value)?;
+        let tunnel_autostart = parse_yes_no("Start tunnel on launch", &self.fields[11].value)?;
+        let forward_agent = parse_yes_no("Forward SSH agent", &self.fields[12].value)?;
 
         Ok(Host {
             name,
@@ -284,7 +346,7 @@ impl HostForm {
             identity_file,
             identities_only: false,
             password,
-            proxy_jump: None,
+            proxy_jump,
             tags,
             group_id: None,
             notes,
@@ -303,6 +365,7 @@ impl HostForm {
     /// Move focus to the next field (wraps around).
     pub fn focus_next(&mut self) {
         self.focused_field = (self.focused_field + 1) % self.fields.len();
+        self.jump_selected = None;
     }
 
     /// Move focus to the previous field (wraps around).
@@ -312,6 +375,7 @@ impl HostForm {
         } else {
             self.focused_field -= 1;
         }
+        self.jump_selected = None;
     }
 }
 
@@ -649,6 +713,28 @@ impl App {
             Some(HostPopup::Add(form)) => {
                 match form.to_host(HostSource::Manual) {
                     Ok(host) => {
+                        let known_hosts = { self.state.read().await.hosts.clone() };
+                        if let Some(spec) = host.proxy_jump.as_deref() {
+                            if let Err(e) = jump::validate_jump_spec(
+                                &host.name,
+                                &host.hostname,
+                                &host.user,
+                                host.port,
+                                spec,
+                                &known_hosts,
+                            ) {
+                                self.view.host_list.popup = Some(HostPopup::Add(form));
+                                self.view.status_message = Some(format!("Error: {e:#}"));
+                                return;
+                            }
+                        }
+                        let jump_to_remember = host
+                            .proxy_jump
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                            .filter(|s| !known_hosts.iter().any(|h| h.name == *s))
+                            .map(str::to_string);
                         let has_password = host.password.is_some();
                         let host_name = host.name.clone();
 
@@ -657,6 +743,9 @@ impl App {
                             state.hosts.push(host);
                         }
                         self.save_manual_hosts().await;
+                        if let Some(val) = jump_to_remember {
+                            let _ = jump_history::remember(&val);
+                        }
 
                         // Restart poll_manager to include the new host
                         {
@@ -699,6 +788,28 @@ impl App {
 
             Some(HostPopup::Edit { host_idx, form }) => match form.to_host(HostSource::Manual) {
                 Ok(mut host) => {
+                    let known_hosts = { self.state.read().await.hosts.clone() };
+                    if let Some(spec) = host.proxy_jump.as_deref() {
+                        if let Err(e) = jump::validate_jump_spec(
+                            &host.name,
+                            &host.hostname,
+                            &host.user,
+                            host.port,
+                            spec,
+                            &known_hosts,
+                        ) {
+                            self.view.host_list.popup = Some(HostPopup::Edit { host_idx, form });
+                            self.view.status_message = Some(format!("Error: {e:#}"));
+                            return;
+                        }
+                    }
+                    let jump_to_remember = host
+                        .proxy_jump
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                        .filter(|s| !known_hosts.iter().any(|h| h.name == *s))
+                        .map(str::to_string);
                     let (old_name, _was_ssh_config, before) = {
                         let mut state = self.state.write().await;
                         let old_host = state.hosts.get(host_idx);
@@ -708,11 +819,7 @@ impl App {
                             .map(|h| h.source == HostSource::SshConfig)
                             .unwrap_or(false);
 
-                        // ProxyJump has no form field, so carry it over: editing
-                        // an imported host would otherwise drop its bastion and
-                        // the saved copy would try to connect direct.
-                        host.proxy_jump = old_host.and_then(|h| h.proxy_jump.clone());
-                        // Nor has IdentitiesOnly, and losing it brings back a login
+                        // IdentitiesOnly has no form field; losing it brings back a login
                         // that offers every agent key.
                         host.identities_only = old_host.is_some_and(|h| h.identities_only);
                         host.group_id = old_host.and_then(|h| h.group_id.clone());
@@ -756,6 +863,9 @@ impl App {
                     }
 
                     self.save_manual_hosts().await;
+                    if let Some(val) = jump_to_remember {
+                        let _ = jump_history::remember(&val);
+                    }
                     self.sync_tunnels().await;
 
                     // The edit can change the address, the port or the monitoring
@@ -852,7 +962,7 @@ mod tests {
     use super::*;
 
     /// Builds a host form from the field values, in `FORM_FIELD_LABELS` order.
-    fn host_form(values: [&str; 8]) -> HostForm {
+    fn host_form<const N: usize>(values: [&str; N]) -> HostForm {
         let mut form = HostForm::empty();
         for (i, v) in values.iter().enumerate() {
             form.fields[i] = FormField::with_value(*v);
@@ -1040,7 +1150,7 @@ mod tests {
             };
             let form = HostForm::from_host(&host);
             assert_eq!(
-                parse_yes_no("Start tunnel on launch", &form.fields[10].value),
+                parse_yes_no("Start tunnel on launch", &form.fields[11].value),
                 Ok(on)
             );
         }
@@ -1064,13 +1174,13 @@ mod tests {
         };
         let parsed = |form: &HostForm| form.to_host(HostSource::Manual).map(|h| h.forward_agent);
         let mut form = HostForm::from_host(&host);
-        assert_eq!(form.fields[11].value, "y");
+        assert_eq!(form.fields[12].value, "y");
         assert_eq!(parsed(&form), Ok(true));
 
-        form.fields[11] = FormField::with_value("n");
+        form.fields[12] = FormField::with_value("n");
         assert_eq!(parsed(&form), Ok(false));
 
-        form.fields[11] = FormField::with_value("sometimes");
+        form.fields[12] = FormField::with_value("sometimes");
         let error = "Forward SSH agent must be y or n, got 'sometimes'";
         assert_eq!(parsed(&form), Err(String::from(error)));
     }
@@ -1087,7 +1197,7 @@ mod tests {
         assert!(edited.tunnel_autostart);
 
         let mut form = HostForm::from_host(&host);
-        form.fields[9] = FormField::with_value("9443:localhost:9443, 99999:localhost:1");
+        form.fields[10] = FormField::with_value("9443:localhost:9443, 99999:localhost:1");
         assert!(form.to_host(HostSource::Manual).is_err());
     }
 
@@ -1214,7 +1324,7 @@ mod tests {
 
     #[test]
     fn to_host_tags_split_and_trimmed() {
-        let host = host_form(["n", "h", "u", "22", "", "", "a, b ,c,,", ""])
+        let host = host_form(["n", "h", "u", "22", "", "", "", "a, b ,c,,", ""])
             .to_host(HostSource::Manual)
             .unwrap();
         assert_eq!(host.tags, vec!["a", "b", "c"]);
