@@ -45,7 +45,7 @@
 
 {#if $availableUpdate}
   {@const info = $availableUpdate}
-  <div class="pointer-events-none fixed inset-x-0 bottom-14 z-40 flex justify-center px-4">
+  <div class="pointer-events-none absolute inset-x-0 bottom-5 z-40 flex justify-center px-4">
     <div
       class="pointer-events-auto flex w-full max-w-xl items-center gap-3 rounded-2xl border border-default bg-surface-raised px-4 py-3 shadow-soft"
       role="status"

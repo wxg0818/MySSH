@@ -97,6 +97,7 @@
     focused = active,
     sidePanelOpen = false,
     sidePanelWidth = DEFAULT_PANEL_WIDTH,
+    sidePanelDragging = false,
     framed = false,
     header
   }: {
@@ -113,6 +114,8 @@
     sidePanelOpen?: boolean;
     /** Width percentage reserved for the paired SFTP directory panel. */
     sidePanelWidth?: number;
+    /** True while the user is actively dragging the SFTP divider (disables transition). */
+    sidePanelDragging?: boolean;
     /** A pane of a split group (2026-12-11): drawn as an inset rounded card whose
      *  frame turns blue while it is the `focused` pane. */
     framed?: boolean;
@@ -1416,9 +1419,16 @@
 <div
   class="absolute overflow-hidden bg-surface {framed
     ? `bottom-1 left-1 top-1 rounded-xl border-[1.5px] transition-colors ${focused ? 'border-primary' : 'border-default'}`
-    : 'inset-y-0 left-0'} {active ? 'flex flex-col' : 'hidden'}"
+    : 'term-panel-sync inset-y-0 left-0'} {active ? 'flex flex-col' : 'hidden'}"
+  data-panel-open={!framed && sidePanelOpen && active ? 'true' : 'false'}
+  data-panel-dragging={sidePanelDragging ? 'true' : 'false'}
   style:right={framed ? '0.25rem' : sidePanelOpen && active ? `${sidePanelWidth}%` : '0%'}
   data-pane-focused={framed && focused ? 'true' : undefined}
+  ontransitionend={(e) => {
+    if (!framed && e.target === e.currentTarget && e.propertyName === 'right') {
+      scheduleFit();
+    }
+  }}
   onclick={focusOnBlankPaneClick}
   role="presentation"
 >
@@ -1691,5 +1701,21 @@
   .term-fade {
     -webkit-mask-image: linear-gradient(to bottom, transparent, black 2.25rem);
     mask-image: linear-gradient(to bottom, transparent, black 2.25rem);
+  }
+  .term-panel-sync {
+    transition: right 340ms cubic-bezier(0.4, 0, 0.2, 1);
+    will-change: right;
+  }
+  .term-panel-sync[data-panel-open='true'] {
+    transition: right 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .term-panel-sync[data-panel-dragging='true'] {
+    transition: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .term-panel-sync,
+    .term-panel-sync[data-panel-open='true'] {
+      transition: none;
+    }
   }
 </style>

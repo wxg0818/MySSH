@@ -16,12 +16,21 @@
   import { shellCopy } from './shellCopy';
 
   function openTerminal(): void {
-    const terminal = get(sessions).find((session) => session.kind === 'terminal');
-    if (terminal) {
-      activeEntity.activateSession(terminal.id);
-    } else {
+    const allSessions = get(sessions);
+    const terminals = allSessions.filter((session) => session.kind === 'terminal');
+    if (terminals.length === 0) {
       activeEntity.selectTerminalHome();
+      return;
     }
+    const terminalById = new Map(terminals.map((session) => [session.id, session]));
+    for (const id of activeEntity.recentSessionIds()) {
+      const remembered = terminalById.get(id);
+      if (remembered) {
+        activeEntity.activateSession(remembered.id);
+        return;
+      }
+    }
+    activeEntity.activateSession(terminals[0].id);
   }
 
   type Selector = { kind: 'dashboard' | 'snippets' | 'hidden'; label: string; icon: IconName };

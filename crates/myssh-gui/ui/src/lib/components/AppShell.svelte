@@ -45,11 +45,17 @@
     children,
     sidePanelOpen = false,
     sidePanelWidth = 22,
+    sidePanelDragging = false,
+    sidePanelAvailable = false,
+    onToggleSidePanel,
     splitSessionId = null
   }: {
     children: Snippet;
     sidePanelOpen?: boolean;
     sidePanelWidth?: number;
+    sidePanelDragging?: boolean;
+    sidePanelAvailable?: boolean;
+    onToggleSidePanel?: () => void;
     /** The focused pane's session id (2026-12-02 follow-up #13), threaded down
      *  to GlobalFullscreenToggle's split button -- null on Dashboard/Snippets,
      *  where that whole button group is hidden anyway. Now passed straight to
@@ -165,7 +171,7 @@
   {#if !$contentFullscreen}
     <Sidebar />
   {/if}
-  <main class="col-start-2 row-start-1 flex min-h-0 min-w-0 flex-col overflow-hidden">
+  <main class="relative col-start-2 row-start-1 flex min-h-0 min-w-0 flex-col overflow-hidden">
     <!-- Always mounted now, even in zen mode (2026-12-03 fix, "连接终端后 退出全屏
          按钮找不到了"): the exit-fullscreen button lives inside SessionBar's own
          action zone since the 2026-12-02 two-column rewrite, no longer as an
@@ -174,10 +180,18 @@
          that button away with it, leaving only the Esc key to exit zen mode.
          SessionBar itself now hides just its tab track in that case, keeping
          its action zone (and this button) visible and reachable. -->
-    <SessionBar {sidePanelOpen} {sidePanelWidth} {splitSessionId} />
+    <SessionBar
+      {sidePanelOpen}
+      {sidePanelWidth}
+      {sidePanelDragging}
+      {sidePanelAvailable}
+      {onToggleSidePanel}
+      {splitSessionId}
+    />
     <div class="min-h-0 flex-1 overflow-visible">
       {@render children()}
     </div>
+    <UpdateBanner />
   </main>
   {#if !$contentFullscreen}
     <StatusBar focusedSessionId={splitSessionId} />
@@ -192,5 +206,4 @@
   <HostKeyChangedDialog />
   <SyncDangerConfirmModal />
   <SnippetResults />
-  <UpdateBanner />
 </div>

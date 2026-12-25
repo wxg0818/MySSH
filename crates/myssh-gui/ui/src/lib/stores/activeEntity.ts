@@ -15,6 +15,10 @@ export type ActiveEntity =
 
 function createActiveEntity() {
   const { subscribe, set } = writable<ActiveEntity>({ kind: 'dashboard' });
+  // Most-recently-used session IDs so returning to "终端" from Dashboard/Settings
+  // restores the last viewed terminal tab instead of jumping back to the first tab.
+  let recentIds: number[] = [];
+
   return {
     subscribe,
     selectDashboard: () => set({ kind: 'dashboard' }),
@@ -22,7 +26,11 @@ function createActiveEntity() {
     selectSnippets: () => set({ kind: 'snippets' }),
     selectHidden: () => set({ kind: 'hidden' }),
     selectSettings: () => set({ kind: 'settings' }),
-    activateSession: (id: number) => set({ kind: 'session', id })
+    activateSession: (id: number) => {
+      recentIds = [id, ...recentIds.filter((existing) => existing !== id)];
+      set({ kind: 'session', id });
+    },
+    recentSessionIds: (): readonly number[] => recentIds
   };
 }
 

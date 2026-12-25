@@ -151,6 +151,53 @@ async testHostConnection(input: HostInputDto) : Promise<Result<null, CommandErro
 }
 },
 /**
+ * Returns deduplicated ProxyJump candidates: known hosts (excluding `exclude_host`)
+ * followed by remembered manual history entries.
+ */
+async listJumpCandidates(excludeHost: string | null) : Promise<Result<JumpCandidateDto[], CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_jump_candidates", { excludeHost }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Validates a draft `ProxyJump` value via `resolve_chain` (syntax, self-reference,
+ * cycles, and max hops) and returns the resolved hop names in connection order.
+ */
+async validateJumpSpec(targetName: string, targetHostname: string, targetUser: string, targetPort: number, proxyJump: string) : Promise<Result<string[], CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("validate_jump_spec", { targetName, targetHostname, targetUser, targetPort, proxyJump }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Persists a manually entered ProxyJump value into the shared history file unless
+ * it matches a known host name (or is blank / `none`).
+ */
+async rememberJumpHost(value: string) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("remember_jump_host", { value }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Removes one entry from the shared ProxyJump history file.
+ */
+async forgetJumpHost(value: string) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("forget_jump_host", { value }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Parse one or more files/directories into a backend-staged import preview.
  * Secrets and private-key paths remain backend-side; the frontend receives a
  * redacted `ImportPreviewDto` keyed by `preview_id`.
@@ -847,7 +894,7 @@ export type FilePreview = { sessionId: number; path: string; content: string }
  * (tech-gui.md §3.4). `hasKey` reports whether an identity file is configured;
  * the key path itself never crosses the boundary.
  */
-export type HostDto = { name: string; hostname: string; user: string; port: number; tags: string[]; groupId?: string | null; notes?: string | null; source: HostSourceDto; hasKey: boolean; passwordAuthDisabled?: boolean | null; monitoring: MonitorModeDto; monitorPort?: number | null; localForwards: LocalForwardDto[]; tunnelAutostart: boolean; forwardAgent: boolean }
+export type HostDto = { name: string; hostname: string; user: string; port: number; tags: string[]; groupId?: string | null; notes?: string | null; source: HostSourceDto; hasKey: boolean; proxyJump?: string | null; passwordAuthDisabled?: boolean | null; monitoring: MonitorModeDto; monitorPort?: number | null; localForwards: LocalForwardDto[]; tunnelAutostart: boolean; forwardAgent: boolean }
 /**
  * A named host group shared by the dashboard and the host editor.
  */
@@ -927,6 +974,14 @@ export type ImportResultDto = { added: number; renamed: number; skipped: number;
  */
 export type ImportSourceDto = "auto" | "xshell" | "sshConfig"
 export type ImportWarningDto = { origin: string; message: string }
+/**
+ * One selectable ProxyJump candidate for the GUI host editor combobox.
+ */
+export type JumpCandidateDto = { value: string; source: JumpCandidateSourceDto; detail?: string | null }
+/**
+ * Origin of one ProxyJump candidate returned to the host editor combobox.
+ */
+export type JumpCandidateSourceDto = "knownHost" | "history"
 /**
  * A private key is encrypted and no passphrase is cached yet. Frontends prompt
  * once per key path; the passphrase never crosses back out of the backend.

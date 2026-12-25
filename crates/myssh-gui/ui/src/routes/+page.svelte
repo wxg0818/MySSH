@@ -148,6 +148,7 @@
   $effect(() => savePanelWidth(sidePanelPercent));
   $effect(() => savePanelVisible(sidePanelVisible));
   let workspace: HTMLDivElement;
+  let edgeHandleEl = $state<HTMLButtonElement | undefined>(undefined);
   let dividerPointer: number | undefined;
   let dividerDragging = $state(false);
 
@@ -190,6 +191,12 @@
   );
   let narrowView = $state<'terminal' | 'sftp'>('terminal');
 
+  const sidePanelAvailable = $derived(
+    activeGroupLayout == null &&
+      activeTerminal != null &&
+      pairedSftp != null &&
+      !narrowPaired
+  );
   const sidePanelOpen = $derived(
     activeGroupLayout == null &&
       activeTerminal != null &&
@@ -269,6 +276,9 @@
 <AppShell
   sidePanelOpen={activeTerminal != null && sidePanelOpen}
   sidePanelWidth={sidePanelPercent}
+  sidePanelDragging={dividerDragging}
+  {sidePanelAvailable}
+  onToggleSidePanel={() => (sidePanelVisible = !sidePanelVisible)}
   splitSessionId={focusedSessionId}
 >
 
@@ -298,6 +308,7 @@
            disabling every click inside the panel (folder navigation, breadcrumbs)
            even though it was plainly on screen (bug found 2026-12-02). Mirrors the
            exact condition already used for this session's own `compact` prop below. -->
+      {@const isPairedDockedSftp = leaf == null && activeTerminal != null && pairedSftpId === s.id && !narrowPaired}
       {@const isDockedSftp = leaf == null && activeTerminal != null && pairedSftpId === s.id && sidePanelOpen}
       {@const visible = leaf != null || isActiveSingle || isDockedSftp}
       {@const focusedInGroup = leaf != null && activeGroupLayout!.focusedLeafId === leaf.id}
@@ -330,6 +341,7 @@
             focused={leaf ? focusedInGroup : narrowPaired && isActiveSingle ? narrowView === 'terminal' : visible}
             sidePanelOpen={isActiveSingle && sidePanelOpen && !narrowPaired}
             sidePanelWidth={sidePanelPercent}
+            sidePanelDragging={dividerDragging}
             framed={leaf != null}
           >
             {#snippet header()}
@@ -345,10 +357,18 @@
           <SftpView
             session={s}
             active={leaf != null || activeSessionId === s.id || (pairedSftpId === s.id && sidePanelOpen)}
-            compact={leaf == null && activeTerminal != null && pairedSftpId === s.id && sidePanelOpen}
+            compact={isPairedDockedSftp || (leaf == null && activeTerminal != null && pairedSftpId === s.id && sidePanelOpen)}
+            docked={isPairedDockedSftp}
+            dragging={dividerDragging}
             panelWidth={narrowPaired && pairedSftpId === s.id ? 100 : sidePanelPercent}
-            liftToTop={leaf == null && activeTerminal != null && sidePanelOpen && pairedSftpId === s.id && !narrowPaired}
+            liftToTop={isPairedDockedSftp}
             revealed={sidePanelRevealed}
+            onRequestClose={isPairedDockedSftp
+              ? () => {
+                  sidePanelVisible = false;
+                  edgeHandleEl?.focus();
+                }
+              : undefined}
           />
         {/if}
         {#if leaf && s.kind !== 'terminal'}
@@ -420,15 +440,19 @@
         </button>
       </div>
     {:else if activeTerminal && pairedSftpId != null}
-      {#if sidePanelOpen}
-        <div
-          data-sftp-divider
-          class="group absolute z-[45] w-4 translate-x-1/2"
-          style:right={`${sidePanelPercent}%`}
-          style:top={sidePanelOpen ? 'calc(-1 * var(--sessionbar-h))' : '0'}
-          style:bottom={sidePanelOpen ? 'auto' : '0'}
-          style:height={sidePanelOpen ? 'calc(100% + var(--sessionbar-h))' : undefined}
-        >
+      <div
+        data-sftp-divider
+        data-open={sidePanelOpen ? 'true' : 'false'}
+        data-dragging={dividerDragging ? 'true' : 'false'}
+        class="sftp-seam group absolute z-[45] flex items-center {sidePanelOpen
+          ? 'w-4 translate-x-1/2 justify-center'
+          : 'pointer-events-none w-6 justify-end'}"
+        style:right={sidePanelOpen ? `${sidePanelPercent}%` : '0%'}
+        style:top={sidePanelOpen ? 'calc(-1 * var(--sessionbar-h))' : '0'}
+        style:bottom={sidePanelOpen ? 'auto' : '0'}
+        style:height={sidePanelOpen ? 'calc(100% + var(--sessionbar-h))' : undefined}
+      >
+        {#if sidePanelOpen}
           <button
             type="button"
             tabindex="0"
@@ -444,35 +468,38 @@
             <!-- `border-l`, not `bg-default` (not a real Tailwind class here,
                  see SplitDivider.svelte's comment) — invisible at rest too. -->
             <span
-              class="pointer-events-none absolute inset-y-0 left-1/2 w-0 -translate-x-1/2 border-l-2 border-strong transition-colors group-hover:border-primary"
+              class="pointer-events-none absolute inset-y-0 left-1/2 w-0 -translate-x-1/2 border-l-2 border-strong opacity-0 transition-opacity group-hover:border-primary group-hover:opacity-100"
               class:border-primary={dividerDragging}
+              class:opacity-100={dividerDragging}
             ></span>
           </button>
-          <button
-            type="button"
-            class="pointer-events-none absolute left-1/2 top-1/2 grid h-8 w-8 -translate-x-1/2 -translate-y-1/2
-              place-items-center rounded-full border border-default bg-surface text-muted opacity-0 shadow-soft
-              transition-opacity hover:bg-surface-inset hover:text-fg group-hover:pointer-events-auto group-hover:opacity-100"
-            title={$shellCopy.hidePanel}
-            aria-label={$shellCopy.hidePanel}
-            onpointerdown={(e) => e.stopPropagation()}
-            onclick={() => (sidePanelVisible = false)}
-          >
-            <Icon name="expand" size={15} />
-          </button>
-        </div>
-      {:else}
+        {/if}
         <button
+          bind:this={edgeHandleEl}
           type="button"
-          class="absolute right-2 top-1/2 z-[45] grid h-8 w-8 -translate-y-1/2 place-items-center rounded-full
-            border border-default bg-surface text-muted shadow-soft transition hover:bg-surface-inset hover:text-fg"
-          title={$shellCopy.showPanel}
-          aria-label={$shellCopy.showPanel}
-          onclick={() => (sidePanelVisible = true)}
+          class="sftp-edge-handle pointer-events-auto relative flex items-center justify-center border border-default bg-surface text-muted shadow-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          title={sidePanelOpen ? $shellCopy.hidePanel : $shellCopy.showPanel}
+          aria-label={sidePanelOpen ? $shellCopy.hidePanel : $shellCopy.showPanel}
+          onpointerdown={(e) => e.stopPropagation()}
+          onclick={() => (sidePanelVisible = !sidePanelVisible)}
         >
-          <Icon name="collapse" size={15} />
+          <span class="sftp-grip-bar" aria-hidden="true"></span>
+          <svg
+            class="sftp-handle-chevron"
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.4"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m9 18 6-6-6-6" />
+          </svg>
         </button>
-      {/if}
+      </div>
     {/if}
 
     {#if selectorActive}
@@ -522,3 +549,108 @@
     />
   {/if}
 </AppShell>
+
+<style>
+  .sftp-seam {
+    will-change: right, transform;
+    transition:
+      right 340ms cubic-bezier(0.4, 0, 0.2, 1),
+      transform 340ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  .sftp-seam[data-open='true'] {
+    transition:
+      right 420ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .sftp-seam[data-dragging='true'] {
+    transition: none;
+  }
+
+  .sftp-edge-handle {
+    overflow: hidden;
+    transition:
+      width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      height 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 200ms ease,
+      transform 200ms ease,
+      border-color 180ms ease,
+      color 180ms ease,
+      border-radius 220ms ease;
+  }
+
+  /* Collapsed: ultra-minimal 7x44 flush right-edge sliver; peeks to 22x52 on hover */
+  .sftp-seam[data-open='false'] .sftp-edge-handle {
+    width: 7px;
+    height: 44px;
+    border-right: none;
+    border-radius: 9999px 0 0 9999px;
+    opacity: 0.72;
+  }
+  .sftp-seam[data-open='false'] .sftp-edge-handle:hover,
+  .sftp-seam[data-open='false'] .sftp-edge-handle:focus-visible {
+    width: 22px;
+    height: 52px;
+    opacity: 1;
+    border-color: var(--primary);
+    color: var(--primary);
+  }
+
+  /* Expanded: hidden at rest; slim 16x44 seam pill appears when hovering the divider */
+  .sftp-seam[data-open='true'] .sftp-edge-handle {
+    width: 16px;
+    height: 44px;
+    border-radius: 9999px;
+    opacity: 0;
+    transform: scale(0.88);
+  }
+  .sftp-seam[data-open='true']:hover .sftp-edge-handle,
+  .sftp-seam[data-open='true'] .sftp-edge-handle:focus-visible {
+    opacity: 1;
+    transform: scale(1);
+  }
+  .sftp-seam[data-open='true'] .sftp-edge-handle:hover {
+    border-color: var(--primary);
+    color: var(--primary);
+  }
+
+  .sftp-grip-bar {
+    position: absolute;
+    width: 2px;
+    height: 16px;
+    border-radius: 9999px;
+    background: currentColor;
+    opacity: 0.65;
+    transition: opacity 160ms ease, transform 160ms ease;
+  }
+  .sftp-seam[data-open='true'] .sftp-grip-bar,
+  .sftp-seam[data-open='false'] .sftp-edge-handle:hover .sftp-grip-bar,
+  .sftp-seam[data-open='false'] .sftp-edge-handle:focus-visible .sftp-grip-bar {
+    opacity: 0;
+    transform: scaleY(0.5);
+  }
+
+  .sftp-handle-chevron {
+    opacity: 0;
+    transform: scale(0.75);
+    transition: opacity 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .sftp-seam[data-open='false'] .sftp-edge-handle:hover .sftp-handle-chevron,
+  .sftp-seam[data-open='false'] .sftp-edge-handle:focus-visible .sftp-handle-chevron {
+    opacity: 1;
+    transform: scale(1) rotate(180deg);
+  }
+  .sftp-seam[data-open='true'] .sftp-handle-chevron {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sftp-seam,
+    .sftp-seam[data-open='true'],
+    .sftp-edge-handle,
+    .sftp-grip-bar,
+    .sftp-handle-chevron {
+      transition: none;
+    }
+  }
+</style>

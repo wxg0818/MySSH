@@ -24,6 +24,9 @@ use commands::hosts::{
     host_password, list_host_groups, list_hosts, preview_host_import, refresh_metrics,
     reload_hosts, save_host, save_host_group, set_host_meta, test_host_connection,
 };
+use commands::jump_history::{
+    forget_jump_host, list_jump_candidates, remember_jump_host, validate_jump_spec,
+};
 use commands::keysetup::start_key_setup;
 use commands::sftp::{
     list_local_dir, list_local_roots, preview_local_file, read_local_file, reveal_local_path,
@@ -119,6 +122,10 @@ fn specta_builder() -> Builder<tauri::Wry> {
             set_host_meta,
             delete_host_group,
             test_host_connection,
+            list_jump_candidates,
+            validate_jump_spec,
+            remember_jump_host,
+            forget_jump_host,
             preview_host_import,
             confirm_host_import,
             cancel_host_import,

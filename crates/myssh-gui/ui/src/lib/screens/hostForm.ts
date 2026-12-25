@@ -21,6 +21,7 @@ export interface HostFormFields {
   port: string;
   identityFile: string;
   password: string;
+  proxyJump: string;
   tags: string;
   groupId: string;
   notes: string;
@@ -42,6 +43,7 @@ export function emptyForm(): HostFormFields {
     port: '22',
     identityFile: '',
     password: '',
+    proxyJump: '',
     tags: '',
     groupId: '',
     notes: '',
@@ -79,6 +81,7 @@ export function formFromHost(h: HostDto): HostFormFields {
     port: String(h.port),
     identityFile: '',
     password: '',
+    proxyJump: h.proxyJump ?? '',
     tags: h.tags.join(', '),
     groupId: h.groupId ?? '',
     notes: h.notes ?? '',
@@ -194,6 +197,7 @@ export function formToInput(f: HostFormFields): HostFormResult {
   // only to decide whether the field is blank, while preserving the submitted
   // password bytes for the SSH engine.
   const password = f.password.trim() ? f.password : '';
+  const proxyJump = f.proxyJump.trim();
   const notes = f.notes.trim();
   const tags = splitCsv(f.tags);
   return {
@@ -205,6 +209,7 @@ export function formToInput(f: HostFormFields): HostFormResult {
       port,
       identityFile: identityFile || undefined,
       password: password || undefined,
+      proxyJump: proxyJump || undefined,
       tags,
       groupId: f.groupId || undefined,
       notes: notes || undefined,
