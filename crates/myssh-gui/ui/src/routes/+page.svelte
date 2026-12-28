@@ -515,7 +515,7 @@
               onSelect={(id) => (selectedGroupId = id)}
               onManage={openGroupManager}
             />
-            <div class="min-h-0 min-w-0 overflow-auto overscroll-contain">
+            <div class="flex min-h-0 min-w-0 flex-col overflow-hidden">
               <Dashboard
                 hostGroups={$hostGroups}
                 {selectedGroup}

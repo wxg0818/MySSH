@@ -196,6 +196,9 @@ test('lays out the toolbar, groups, and hosts in separate columns and filters by
   await expect(page.locator('[data-card]')).toHaveCount(3);
   await expect(production).toContainText('1');
   await production.click();
+  const groupPill = nav.locator('[data-group-fluid-pill]');
+  await expect(groupPill).toBeVisible();
+  const prodPillTransform = await groupPill.evaluate((el) => getComputedStyle(el).transform);
   await expect(page.locator('[data-card]')).toHaveCount(1);
   await expect(page.getByRole('button', { name: 'Move web-1' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Move api-1' })).toHaveCount(0);
@@ -208,6 +211,9 @@ test('lays out the toolbar, groups, and hosts in separate columns and filters by
   await editor.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.getByText('「生产环境」中还没有主机')).toBeVisible();
   await preprod.click();
+  await expect
+    .poll(() => groupPill.evaluate((el) => getComputedStyle(el).transform))
+    .not.toBe(prodPillTransform);
   await expect(page.getByRole('button', { name: 'Move web-1' })).toBeVisible();
   await page.reload();
   await expect(all).toHaveAttribute('aria-pressed', 'true');
@@ -316,10 +322,17 @@ test('tests an unsaved host and reports success or failure in the editor', async
   await editor.getByLabel('主机别名', { exact: true }).fill('probe-1');
   await editor.getByLabel('Hostname / IP').fill('probe.example.com');
 
-  await editor.getByRole('button', { name: 'Test Connection' }).click();
+  const testButton = editor.getByRole('button', { name: 'Test Connection' });
+  const before = await testButton.boundingBox();
+  await testButton.click();
   const success = editor.getByRole('button', { name: 'Success' });
   await expect(success).toBeVisible();
   await expect(success).toHaveText('Success', { exact: true });
+  const after = await success.boundingBox();
+  expect(before).not.toBeNull();
+  expect(after).not.toBeNull();
+  expect(after!.width).toBeCloseTo(before!.width, 1);
+  expect(after!.x).toBeCloseTo(before!.x, 1);
   await expect(editor).toBeVisible();
   expect(
     await page.evaluate(() => (window as unknown as { __testInputs: unknown[] }).__testInputs)
@@ -926,4 +939,107 @@ test('the header counts hosts and shows search, filter, refresh and Add host', a
   await expect(page.getByRole('button', { name: '视图选项' })).toBeVisible();
   await expect(page.getByRole('button', { name: '刷新' })).toBeVisible();
   await expect(page.getByRole('button', { name: '添加主机', exact: true })).toBeVisible();
+});
+
+test('switches between Card, Icon, and List views, persists layout, and uses click-select + right-click menu in Icon view', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await boot(page);
+
+  const switcher = page.getByRole('radiogroup', { name: '视图模式' });
+  await expect(switcher.getByRole('radio', { name: '卡片视图' })).toHaveAttribute('aria-checked', 'true');
+  const fluidPill = switcher.locator('[data-fluid-pill]');
+  await expect(fluidPill).toBeVisible();
+  const cardPillTransform = await fluidPill.evaluate((el) => getComputedStyle(el).transform);
+
+  // Switch to Icon view: fluid pill glides right, click selects without connecting, right-click opens full menu.
+  await switcher.getByRole('radio', { name: '图标视图' }).click();
+  await expect(switcher.getByRole('radio', { name: '图标视图' })).toHaveAttribute('aria-checked', 'true');
+  await expect
+    .poll(() => fluidPill.evaluate((el) => getComputedStyle(el).transform))
+    .not.toBe(cardPillTransform);
+  const slider = page.getByRole('slider', { name: '图标缩放' });
+  await expect(slider).toBeVisible();
+  await expect(slider).toHaveAttribute('aria-valuenow', '45');
+
+  // Liquid slider: step button & direct track click update value and floating numeric bubble in sync.
+  await page.getByRole('button', { name: '放大图标' }).click();
+  await expect(slider).toHaveAttribute('aria-valuenow', '60');
+  await expect(slider.locator('[data-liquid-bubble]')).toHaveText('60');
+  const sliderBox = await slider.boundingBox();
+  if (!sliderBox) throw new Error('LiquidSlider missing');
+  await page.mouse.click(sliderBox.x + sliderBox.width * 0.85, sliderBox.y + sliderBox.height / 2);
+  await expect
+    .poll(async () => Number(await slider.getAttribute('aria-valuenow')))
+    .toBeGreaterThanOrEqual(75);
+
+  const webTile = page.locator('[data-card] button[data-grip]', { hasText: 'web-1' });
+  await webTile.click();
+  await expect(webTile).toHaveAttribute('aria-pressed', 'true');
+  // Single-click must stay on the dashboard (not spawn a terminal session).
+  await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible();
+
+  await webTile.click({ button: 'right' });
+  const menu = page.getByRole('menu', { name: 'web-1 操作' });
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: '快速连接 web-1' })).toBeVisible();
+  await menu.getByRole('menuitem', { name: '复制 web-1 的地址' }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('deploy@web-1.example.com:22');
+  await expect(menu).toHaveCount(0);
+
+  // Right-click -> Edit opens the host editor cleanly from Icon view.
+  await webTile.click({ button: 'right' });
+  await page.getByRole('menu', { name: 'web-1 操作' }).getByRole('menuitem', { name: '编辑' }).click();
+  const editDialog = page.getByRole('dialog', { name: 'Edit host' });
+  await expect(editDialog).toBeVisible();
+  await editDialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(editDialog).toHaveCount(0);
+
+  // Switch to List view: sortable column headers and zebra rows persist across reload.
+  await switcher.getByRole('radio', { name: '列表视图' }).click();
+  await expect(slider).toHaveCount(0);
+  const grid = page.getByRole('grid', { name: '主机列表' });
+  await expect(grid).toBeVisible();
+
+  const nameHeader = grid.getByRole('columnheader', { name: '名称' });
+  await nameHeader.getByRole('button', { name: '名称' }).click();
+  await expect(nameHeader).toHaveAttribute('aria-sort', 'ascending');
+  const rowNames = () => grid.locator('[data-card] button[data-grip]').allTextContents();
+  await expect.poll(rowNames).toEqual(['api-1', 'imported', 'web-1']);
+
+  await nameHeader.getByRole('button', { name: '名称' }).click();
+  await expect(nameHeader).toHaveAttribute('aria-sort', 'descending');
+  await expect.poll(rowNames).toEqual(['web-1', 'imported', 'api-1']);
+
+  await page.reload();
+  await expect(switcher.getByRole('radio', { name: '列表视图' })).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByRole('grid', { name: '主机列表' })).toBeVisible();
+
+  // Keyboard hotkey `1` returns to Card view.
+  await page.keyboard.press('1');
+  await expect(switcher.getByRole('radio', { name: '卡片视图' })).toHaveAttribute('aria-checked', 'true');
+});
+
+test('keeps the two-row header aligned without stair-step wrapping across narrow and wide viewports', async ({ page }) => {
+  await boot(page);
+
+  for (const width of [880, 1180]) {
+    await page.setViewportSize({ width, height: 640 });
+    const [titleBox, importBox, addBox, switcherBox, filterBox, refreshBox] = await Promise.all([
+      page.getByRole('heading', { name: 'Dashboard' }).boundingBox(),
+      page.getByRole('button', { name: '导入' }).boundingBox(),
+      page.getByRole('button', { name: '添加主机', exact: true }).boundingBox(),
+      page.getByRole('radiogroup', { name: '视图模式' }).boundingBox(),
+      page.getByRole('button', { name: '视图选项' }).boundingBox(),
+      page.getByRole('button', { name: '刷新' }).boundingBox()
+    ]);
+    if (!titleBox || !importBox || !addBox || !switcherBox || !filterBox || !refreshBox) {
+      throw new Error(`Missing header control at width ${width}`);
+    }
+    // Row 1: Title, Import, and Add Host stay aligned on the top row.
+    expect(Math.abs(importBox.y - addBox.y)).toBeLessThanOrEqual(2);
+    expect(addBox.y).toBeLessThan(switcherBox.y);
+    // Row 2: View Switcher, Filter, and Refresh stay aligned on one single toolbar row.
+    expect(Math.abs(switcherBox.y - filterBox.y)).toBeLessThanOrEqual(2);
+    expect(Math.abs(filterBox.y - refreshBox.y)).toBeLessThanOrEqual(2);
+  }
 });

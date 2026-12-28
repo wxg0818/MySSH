@@ -86,3 +86,33 @@ describe('download settings stores', () => {
     expect(get(defaultDownloadDir)).toBe('');
   });
 });
+
+describe('server resource settings stores', () => {
+  it('clamps topProcessCount to 1..6 and falls back to 3 for invalid input', async () => {
+    const { clampTopProcessCount, TOP_PROCESS_MIN, TOP_PROCESS_MAX } = await import('./settings');
+    expect(TOP_PROCESS_MIN).toBe(1);
+    expect(TOP_PROCESS_MAX).toBe(6);
+    expect(clampTopProcessCount(1)).toBe(1);
+    expect(clampTopProcessCount(6)).toBe(6);
+    expect(clampTopProcessCount('4')).toBe(4);
+    expect(clampTopProcessCount(99)).toBe(6);
+    expect(clampTopProcessCount(0)).toBe(3);
+    expect(clampTopProcessCount(-2)).toBe(3);
+    expect(clampTopProcessCount('abc')).toBe(3);
+  });
+
+  it('defaults resourceDetailsDefaultOpen to false and topProcessCount to 3', async () => {
+    const { get } = await import('svelte/store');
+    const { resourceDetailsDefaultOpen, topProcessCount } = await import('./settings');
+    expect(get(resourceDetailsDefaultOpen)).toBe(false);
+    resourceDetailsDefaultOpen.toggle();
+    expect(get(resourceDetailsDefaultOpen)).toBe(true);
+    resourceDetailsDefaultOpen.set(false);
+    expect(get(resourceDetailsDefaultOpen)).toBe(false);
+
+    expect(get(topProcessCount)).toBe(3);
+    topProcessCount.set(5);
+    expect(get(topProcessCount)).toBe(5);
+    topProcessCount.set(3);
+  });
+});

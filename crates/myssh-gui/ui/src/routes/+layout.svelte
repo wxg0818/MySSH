@@ -17,11 +17,14 @@
     terminalScrollback,
     outputHighlight,
     hiddenAccess,
-    syncSplitOnly
+    syncSplitOnly,
+    resourceDetailsDefaultOpen,
+    topProcessCount
   } from '$lib/stores/settings';
   import { highlightRules, builtinHighlight } from '$lib/stores/highlightRules';
   import { trayBehavior, driveTray } from '$lib/stores/tray';
   import { dashboardView } from '$lib/stores/dashboardView';
+  import { shortcuts } from '$lib/stores/shortcuts';
   import { language } from '$lib/stores/language';
   import { lastError } from '$lib/stores/notifications';
   import { confirmQuit, handleCloseRequested, quitPrompt } from '$lib/stores/quit';
@@ -47,10 +50,13 @@
     void outputHighlight.hydrate();
     void hiddenAccess.hydrate();
     void syncSplitOnly.hydrate();
+    void resourceDetailsDefaultOpen.hydrate();
+    void topProcessCount.hydrate();
     void highlightRules.hydrate();
     void builtinHighlight.hydrate();
     void trayBehavior.hydrate();
     void dashboardView.hydrate();
+    void shortcuts.hydrate();
     void language.hydrate();
     void confirmQuit.hydrate();
     // Force a metric refresh on the user's interval; re-arms when the interval changes.

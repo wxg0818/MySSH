@@ -8,6 +8,7 @@
   import { statuses } from '$lib/stores/statuses';
   import { hostStatusDot } from '$lib/stores/palette';
   import { displayHostname, maskText, streamerMode } from '$lib/stores/streamer';
+  import { resourceDetailsDefaultOpen, topProcessCount } from '$lib/stores/settings';
   import { Icon, StatusDot, type IconName } from '$lib/theme';
 
   let { hostName }: { hostName: string } = $props();
@@ -25,9 +26,17 @@
   const connection = $derived($statuses.get(hostName));
   const osInfo = $derived(sample?.osInfo ? $maskText(sample.osInfo) : '—');
   const topProcesses = $derived(sample?.topProcesses ?? []);
+  const loadParts = $derived.by(() => {
+    const raw = sample?.loadAvg?.trim();
+    if (!raw) return null;
+    const parts = raw.split(/\s+/);
+    return parts.length === 3 ? (parts as [string, string, string]) : null;
+  });
 
   let collapsed = $state(false);
-  let detailsOpen = $state(false);
+  let userToggledDetails = $state(false);
+  let manualDetailsOpen = $state(false);
+  const detailsOpen = $derived(userToggledDetails ? manualDetailsOpen : $resourceDetailsDefaultOpen);
 
   /** A missing sample stays unknown; do not turn it into 0%. */
   function percentage(value: number | null | undefined): number | null {
@@ -101,7 +110,11 @@
             class="rounded px-1.5 py-0.5 text-[11px] text-muted transition hover:bg-surface hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
             aria-label={detailsOpen ? '隐藏详情' : '资源详情'}
             aria-expanded={detailsOpen}
-            onclick={() => (detailsOpen = !detailsOpen)}
+            onclick={() => {
+              const next = !detailsOpen;
+              userToggledDetails = true;
+              manualDetailsOpen = next;
+            }}
           >
             {detailsOpen ? '隐藏详情' : '详情'}
           </button>
@@ -112,7 +125,8 @@
             aria-expanded="true"
             onclick={() => {
               collapsed = true;
-              detailsOpen = false;
+              userToggledDetails = true;
+              manualDetailsOpen = false;
             }}
           >
             收起
@@ -166,18 +180,29 @@
           class="space-y-2 border-t border-default pt-2.5 text-xs"
           data-resource-details
         >
-          <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-muted">
+          <dl class="grid grid-cols-[auto_1fr] items-center gap-x-3 gap-y-1.5 text-muted">
             <dt class="text-faint">系统</dt>
             <dd class="truncate font-mono text-fg" title={sample?.osInfo ? osInfo : undefined}>{osInfo}</dd>
             <dt class="text-faint">运行</dt>
-            <dd class="flex min-w-0 items-center justify-between gap-2">
-              <span class="truncate text-fg">{sample?.uptime ?? '—'}</span>
-              {#if sample?.loadAvg}
-                <span class="shrink-0 text-faint">
-                  负载 <span class="font-mono text-fg">{sample.loadAvg}</span>
-                </span>
+            <dd class="truncate text-fg">{sample?.uptime ?? '—'}</dd>
+            {#if sample?.loadAvg}
+              <dt class="text-faint">负载</dt>
+              {#if loadParts}
+                <dd
+                  class="flex flex-wrap items-center gap-1.5"
+                  title="系统平均负载：过去 1 分钟 {loadParts[0]} · 5 分钟 {loadParts[1]} · 15 分钟 {loadParts[2]}"
+                >
+                  {#each [['1m', loadParts[0]], ['5m', loadParts[1]], ['15m', loadParts[2]]] as [period, val] (period)}
+                    <span class="inline-flex items-center gap-1 rounded-md border border-default bg-surface px-1.5 py-0.5 font-mono text-[11px] tabular-nums">
+                      <span class="text-faint">{period}</span>
+                      <span class="font-semibold text-fg">{val}</span>
+                    </span>
+                  {/each}
+                </dd>
+              {:else}
+                <dd class="truncate font-mono text-fg">{sample.loadAvg}</dd>
               {/if}
-            </dd>
+            {/if}
           </dl>
 
           {#if topProcesses.length > 0}
@@ -188,7 +213,7 @@
                 <span class="text-right">内存</span>
               </div>
               <ul class="space-y-0.5 font-mono text-[11px] tabular-nums">
-                {#each topProcesses.slice(0, 5) as proc, i (i)}
+                {#each topProcesses.slice(0, $topProcessCount) as proc, i (i)}
                   <li class="grid grid-cols-[minmax(0,1fr)_3.25rem_3.25rem] items-center">
                     <span class="truncate text-fg">{$maskText(proc.name)}</span>
                     <span class="text-right font-medium text-fg">{proc.cpuPercent.toFixed(1)}%</span>

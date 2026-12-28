@@ -716,3 +716,138 @@ function createDirectDownload() {
 }
 
 export const directDownload = createDirectDownload();
+
+// Server resources panel defaults (HostResources.svelte):
+// 1. Whether the inline details section (OS, uptime, 1m/5m/15m load, top processes)
+//    starts expanded by default. Default OFF so the card stays compact until opted in.
+// 2. How many top-CPU processes to show (1..6, default 3), paired with WheelPicker.
+const RESOURCE_DETAILS_OPEN_LOCAL_KEY = 'myssh-resource-details-default-open';
+const RESOURCE_DETAILS_OPEN_STORE_KEY = 'resourceDetailsDefaultOpen';
+
+function mirroredResourceDetailsDefaultOpen(): boolean {
+  try {
+    return readLocalPreference(RESOURCE_DETAILS_OPEN_LOCAL_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function createResourceDetailsDefaultOpen() {
+  const initial = mirroredResourceDetailsDefaultOpen();
+  const { subscribe, set: setStore } = writable<boolean>(initial);
+  let current = initial;
+  let interacted = false;
+
+  function apply(on: boolean, user: boolean): void {
+    current = on;
+    setStore(on);
+    try {
+      localStorage.setItem(RESOURCE_DETAILS_OPEN_LOCAL_KEY, String(on));
+    } catch {
+      // localStorage unavailable (hardened webview): the store copy is canonical.
+    }
+    if (user) {
+      interacted = true;
+      void (async () => {
+        try {
+          const { load } = await import('@tauri-apps/plugin-store');
+          const store = await load(STORE_FILE);
+          await store.set(RESOURCE_DETAILS_OPEN_STORE_KEY, on);
+          await store.save();
+        } catch {
+          // Not under Tauri (tests, vite preview): the localStorage mirror suffices.
+        }
+      })();
+    }
+  }
+
+  return {
+    subscribe,
+    set: (on: boolean) => apply(on, true),
+    toggle: () => apply(!current, true),
+    /** Reconcile with the canonical tauri-plugin-store value once Tauri is reachable. */
+    async hydrate(): Promise<void> {
+      try {
+        const { load } = await import('@tauri-apps/plugin-store');
+        const store = await load(STORE_FILE);
+        const saved = await store.get<boolean>(RESOURCE_DETAILS_OPEN_STORE_KEY);
+        if (!interacted && typeof saved === 'boolean') apply(saved, false);
+      } catch {
+        // Store unreachable: keep the mirrored value.
+      }
+    }
+  };
+}
+
+export const resourceDetailsDefaultOpen = createResourceDetailsDefaultOpen();
+
+const TOP_PROCESS_LOCAL_KEY = 'myssh-top-process-count';
+const TOP_PROCESS_STORE_KEY = 'topProcessCount';
+
+export const TOP_PROCESS_MIN = 1;
+export const TOP_PROCESS_MAX = 6;
+const TOP_PROCESS_DEFAULT = 3;
+
+/** Coerce any stored/typed value to a valid top-process count (1..6, default 3). */
+export function clampTopProcessCount(value: unknown): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) && n >= TOP_PROCESS_MIN
+    ? Math.min(TOP_PROCESS_MAX, Math.round(n))
+    : TOP_PROCESS_DEFAULT;
+}
+
+function mirroredTopProcessCount(): number {
+  try {
+    const raw = readLocalPreference(TOP_PROCESS_LOCAL_KEY);
+    return raw == null ? TOP_PROCESS_DEFAULT : clampTopProcessCount(raw);
+  } catch {
+    return TOP_PROCESS_DEFAULT;
+  }
+}
+
+function createTopProcessCount() {
+  const initial = mirroredTopProcessCount();
+  const { subscribe, set: setStore } = writable<number>(initial);
+  let interacted = false;
+
+  function apply(value: number, user: boolean): void {
+    const clamped = clampTopProcessCount(value);
+    setStore(clamped);
+    try {
+      localStorage.setItem(TOP_PROCESS_LOCAL_KEY, String(clamped));
+    } catch {
+      // localStorage unavailable (hardened webview): the store copy is canonical.
+    }
+    if (user) {
+      interacted = true;
+      void (async () => {
+        try {
+          const { load } = await import('@tauri-apps/plugin-store');
+          const store = await load(STORE_FILE);
+          await store.set(TOP_PROCESS_STORE_KEY, clamped);
+          await store.save();
+        } catch {
+          // Not under Tauri (tests, vite preview): the localStorage mirror suffices.
+        }
+      })();
+    }
+  }
+
+  return {
+    subscribe,
+    set: (value: number) => apply(value, true),
+    /** Reconcile with the canonical tauri-plugin-store value once Tauri is reachable. */
+    async hydrate(): Promise<void> {
+      try {
+        const { load } = await import('@tauri-apps/plugin-store');
+        const store = await load(STORE_FILE);
+        const saved = await store.get<number>(TOP_PROCESS_STORE_KEY);
+        if (!interacted && typeof saved === 'number') apply(saved, false);
+      } catch {
+        // Store unreachable: keep the mirrored value.
+      }
+    }
+  };
+}
+
+export const topProcessCount = createTopProcessCount();

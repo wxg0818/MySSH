@@ -5,6 +5,7 @@
 
 import { derived } from 'svelte/store';
 import { language } from '$lib/stores/language';
+import { shortcutLabels } from '$lib/stores/shortcuts';
 import type { SessionKind } from '$lib/stores/sessions';
 
 const en = {
@@ -299,5 +300,20 @@ const zh: ShellCopy = {
 
 export const SHELL_COPY = { en, zh };
 
-/** The table for the current interface language. */
-export const shellCopy = derived(language, (l) => (l === 'zh-CN' ? zh : en));
+/** The table for the current interface language, with dynamic sidebar shortcut labels. */
+export const shellCopy = derived([language, shortcutLabels], ([l, labels]) => {
+  const base = l === 'zh-CN' ? zh : en;
+  const sidebarKey = labels['sidebar.toggle'];
+  if (!sidebarKey) {
+    return {
+      ...base,
+      expandSidebar: l === 'zh-CN' ? '展开侧边栏' : 'Expand sidebar',
+      collapseSidebar: l === 'zh-CN' ? '收起侧边栏' : 'Collapse sidebar'
+    };
+  }
+  return {
+    ...base,
+    expandSidebar: l === 'zh-CN' ? `展开侧边栏 (${sidebarKey})` : `Expand sidebar (${sidebarKey})`,
+    collapseSidebar: l === 'zh-CN' ? `收起侧边栏 (${sidebarKey})` : `Collapse sidebar (${sidebarKey})`
+  };
+});

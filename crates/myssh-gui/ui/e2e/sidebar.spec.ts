@@ -36,3 +36,26 @@ test('the ⌘B / Ctrl+B chord toggles collapse', async ({ page }) => {
   await page.keyboard.press('Control+b');
   await expect(page.getByRole('button', { name: 'Collapse sidebar' })).toBeVisible();
 });
+
+test('sidebar navigation glides a fluid highlight pill between entries and hides it on Settings', async ({ page }) => {
+  await page.goto('/');
+
+  const pill = page.locator('[data-sidebar-fluid-pill]');
+  await expect(pill).toBeVisible();
+  const initialTransform = await pill.evaluate((el) => getComputedStyle(el).transform);
+
+  await page.getByRole('button', { name: 'Snippets', exact: true }).click();
+  await expect
+    .poll(() => pill.evaluate((el) => getComputedStyle(el).transform))
+    .not.toBe(initialTransform);
+
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await expect
+    .poll(() => pill.evaluate((el) => getComputedStyle(el).opacity))
+    .toBe('0');
+
+  await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
+  await expect
+    .poll(() => pill.evaluate((el) => getComputedStyle(el).opacity))
+    .toBe('1');
+});

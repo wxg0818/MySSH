@@ -15,7 +15,15 @@ async function fresh() {
   return (await import('./dashboardView')).dashboardView;
 }
 
-const DEFAULTS = { groupByTag: false, collapsed: [], sort: 'custom', order: [] };
+const DEFAULTS = {
+  layout: 'card',
+  iconSize: 45,
+  groupByTag: false,
+  collapsed: [],
+  sort: 'custom',
+  sortDir: 'asc',
+  order: []
+};
 
 describe('dashboard view prefs', () => {
   beforeEach(() => {
@@ -49,14 +57,38 @@ describe('dashboard view prefs', () => {
 
   it('mirrors changes to localStorage and initialises from it', async () => {
     const view = await fresh();
+    view.setLayout('icon');
+    view.setIconSize(80);
     view.toggleGroupByTag();
     view.toggleCollapsed('db');
     view.setOrder(['web', 'db']);
     view.setSort('status');
-    const saved = { groupByTag: true, collapsed: ['db'], sort: 'status', order: ['web', 'db'] };
+    const saved = {
+      layout: 'icon',
+      iconSize: 80,
+      groupByTag: true,
+      collapsed: ['db'],
+      sort: 'status',
+      sortDir: 'asc',
+      order: ['web', 'db']
+    };
     expect(JSON.parse(readLocalPreference(LOCAL_KEY) ?? '{}')).toEqual(saved);
     const reloaded = await fresh();
     expect(get(reloaded)).toEqual(saved);
+  });
+
+  it('clamps icon size and toggles column sort direction', async () => {
+    const view = await fresh();
+    view.setIconSize(-10);
+    expect(get(view).iconSize).toBe(0);
+    view.setIconSize(150.6);
+    expect(get(view).iconSize).toBe(100);
+    view.toggleColumnSort('latency');
+    expect(get(view)).toMatchObject({ sort: 'latency', sortDir: 'asc' });
+    view.toggleColumnSort('latency');
+    expect(get(view)).toMatchObject({ sort: 'latency', sortDir: 'desc' });
+    view.toggleColumnSort('os');
+    expect(get(view)).toMatchObject({ sort: 'os', sortDir: 'asc' });
   });
 
   it('survives a corrupt mirror', async () => {
@@ -75,12 +107,33 @@ describe('dashboard view prefs', () => {
   });
 
   it('hydrate applies the stored value and refreshes the mirror', async () => {
-    const saved = { groupByTag: true, collapsed: ['web'], sort: 'name', order: ['b', 'a'] };
+    const saved = {
+      layout: 'list',
+      iconSize: 60,
+      groupByTag: true,
+      collapsed: ['web'],
+      sort: 'name',
+      sortDir: 'desc',
+      order: ['b', 'a']
+    };
     backend.get.mockResolvedValue(saved);
     const view = await fresh();
     await view.hydrate();
     expect(get(view)).toEqual(saved);
     expect(JSON.parse(readLocalPreference(LOCAL_KEY) ?? '{}')).toEqual(saved);
+  });
+
+  it('hydrate keeps backward compatibility with legacy persisted values', async () => {
+    backend.get.mockResolvedValue({ groupByTag: true, collapsed: ['web'], sort: 'name', order: ['b', 'a'] });
+    const view = await fresh();
+    await view.hydrate();
+    expect(get(view)).toEqual({
+      ...DEFAULTS,
+      groupByTag: true,
+      collapsed: ['web'],
+      sort: 'name',
+      order: ['b', 'a']
+    });
   });
 
   it('hydrate does not clobber a fresh user change', async () => {
@@ -93,9 +146,12 @@ describe('dashboard view prefs', () => {
 
   it('hydrate falls back per field for invalid values', async () => {
     backend.get.mockResolvedValue({
+      layout: 'columns',
+      iconSize: 'big',
       groupByTag: 'yes',
       collapsed: ['db', 1, 'db', null],
       sort: 'cpu',
+      sortDir: 'sideways',
       order: 'web'
     });
     const view = await fresh();

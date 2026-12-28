@@ -47,15 +47,87 @@
   // The Terminal entry's badge (2026-12-11): connected terminal sessions, split panes
   // included, so open connections stay visible from Dashboard or Snippets too.
   const connectedTerminals = $derived(connectedTerminalCount($sessions));
-  const rowBase = 'flex w-full items-center overflow-hidden rounded-lg text-sm transition-colors';
+  const terminalActive = $derived(
+    $activeEntity.kind === 'terminalHome' ||
+      ($activeEntity.kind === 'session' &&
+        $sessions.some((session) => session.kind === 'terminal' && session.id === $activeEntity.id))
+  );
+
+  type NavKey = 'dashboard' | 'snippets' | 'hidden' | 'terminal';
+  const navOrder = $derived<NavKey[]>([...shownSelectors.map((s) => s.kind), 'terminal']);
+  const activeNav = $derived<NavKey | null>(
+    $activeEntity.kind === 'dashboard'
+      ? 'dashboard'
+      : $activeEntity.kind === 'snippets'
+        ? 'snippets'
+        : $activeEntity.kind === 'hidden' && $hiddenAccess
+          ? 'hidden'
+          : terminalActive
+            ? 'terminal'
+            : null
+  );
+
+  // Vertical fluid droplet highlight pill matching Dashboard's view-switcher motion.
+  let navTrackEl = $state<HTMLDivElement>();
+  let pillRect = $state<{ top: number; height: number } | null>(null);
+  let pillAnimated = $state(false);
+  let pillStretch = $state<'none' | 'near' | 'far'>('none');
+  let pillAnimKey = $state(0);
+  let previousNav: NavKey | null = null;
+
+  function syncNavPill(key: NavKey | null, animate: boolean): void {
+    if (!key || !navTrackEl) {
+      previousNav = null;
+      return;
+    }
+    const btn = navTrackEl.querySelector<HTMLElement>(`[data-nav-key="${key}"]`);
+    if (!btn) return;
+    const trackRect = navTrackEl.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+    const next = { top: btnRect.top - trackRect.top, height: btn.offsetHeight };
+    if (animate && previousNav && previousNav !== key) {
+      const dist = Math.abs(navOrder.indexOf(key) - navOrder.indexOf(previousNav));
+      pillAnimated = true;
+      pillStretch = dist >= 2 ? 'far' : 'near';
+      pillAnimKey += 1;
+    } else if (!animate) {
+      pillAnimated = false;
+      pillStretch = 'none';
+    }
+    pillRect = next;
+    previousNav = key;
+  }
+
+  $effect(() => {
+    const key = activeNav;
+    // Re-run whenever visible nav rows change (e.g. toggling 隐藏主机 in Settings).
+    void shownSelectors.length;
+    if (!navTrackEl) return;
+    syncNavPill(key, previousNav !== null && key !== null && previousNav !== key);
+  });
+
+  $effect(() => {
+    const el = navTrackEl;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      syncNavPill(activeNav, false);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  const rowBase = 'relative z-10 flex w-full items-center overflow-hidden rounded-lg text-sm transition-colors';
   // Semibold in the body colour (2026-12-12), so the entries read clearly at rest.
   const entryRow = `${rowBase} px-3 py-2 font-semibold`;
   // The ring belongs on the focusable element, so it is applied to buttons only —
   // never the session-row wrapper div, where :focus-visible can never match.
   const focusRing = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
   const rowState = (active: boolean): string =>
-    // Light blue, not the black accent block (2026-12-11), for every entry and the gear.
-    active ? 'bg-primary-soft text-primary' : 'text-fg hover:bg-surface-inset';
+    active
+      ? pillRect
+        ? 'text-primary'
+        : 'bg-primary-soft text-primary'
+      : 'text-fg hover:bg-surface-inset';
 </script>
 
 <aside
@@ -101,64 +173,89 @@
 
   <!-- Entry points stay pinned. Open connections live in the content header. -->
   <nav class="flex min-h-0 flex-1 flex-col px-2 py-2">
-    <ul class="shrink-0 space-y-1">
-      {#each shownSelectors as sel, idx (sel.kind)}
+    <div bind:this={navTrackEl} class="relative shrink-0">
+      {#if pillRect}
+        <div
+          data-sidebar-fluid-pill
+          aria-hidden="true"
+          class="fluid-pill-v-wrap"
+          class:fluid-pill-animated={pillAnimated}
+          style:height="{pillRect.height}px"
+          style:opacity={activeNav ? 1 : 0}
+          style:transform="translate3d(0, {pillRect.top}px, 0)"
+        >
+          {#key pillAnimKey}
+            <div
+              class="fluid-pill-v-body {pillStretch === 'far'
+                ? 'fluid-pill-v-stretch-far'
+                : pillStretch === 'near'
+                  ? 'fluid-pill-v-stretch-near'
+                  : ''}"
+              onanimationend={() => (pillStretch = 'none')}
+            ></div>
+          {/key}
+        </div>
+      {/if}
+      <ul class="space-y-1">
+        {#each shownSelectors as sel, idx (sel.kind)}
+          <li>
+            <button
+              type="button"
+              data-nav-key={sel.kind}
+              class="{entryRow} {focusRing} {rowState($activeEntity.kind === sel.kind)}"
+              title={sel.label}
+              aria-current={$activeEntity.kind === sel.kind ? 'page' : undefined}
+              onclick={() => {
+                if (sel.kind === 'dashboard') activeEntity.selectDashboard();
+                else if (sel.kind === 'snippets') activeEntity.selectSnippets();
+                else activeEntity.selectHidden();
+              }}
+            >
+              <span class="nav-icon-wrap">
+                <Icon name={sel.icon} />
+              </span>
+              <span
+                class="nav-label truncate"
+                style="--stagger: {idx * 25}ms;"
+                aria-hidden={$sidebarCollapsed}
+              >
+                {sel.label}
+              </span>
+            </button>
+          </li>
+        {/each}
         <li>
           <button
             type="button"
-            class="{entryRow} {focusRing} {rowState($activeEntity.kind === sel.kind)}"
-            title={sel.label}
-            aria-current={$activeEntity.kind === sel.kind ? 'page' : undefined}
-            onclick={() => {
-              if (sel.kind === 'dashboard') activeEntity.selectDashboard();
-              else if (sel.kind === 'snippets') activeEntity.selectSnippets();
-              else activeEntity.selectHidden();
-            }}
+            data-nav-key="terminal"
+            class="{entryRow} {focusRing} {rowState(terminalActive)}"
+            title={copy.nav.terminal}
+            aria-label={copy.nav.terminal}
+            onclick={openTerminal}
           >
-            <span class="nav-icon-wrap">
-              <Icon name={sel.icon} />
+            <span class="nav-icon-wrap relative">
+              <Icon name="terminal" />
+              {#if connectedTerminals > 0}
+                <span
+                  data-testid="terminal-count"
+                  title={copy.connectedTerminals(connectedTerminals)}
+                  class="term-badge absolute -right-2.5 -top-2 grid h-4 min-w-[1rem] place-items-center rounded-full bg-primary px-1 text-[10px] font-semibold leading-none text-primary-fg ring-2 ring-surface"
+                >
+                  {connectedTerminals > 99 ? '99+' : connectedTerminals}
+                </span>
+              {/if}
             </span>
             <span
               class="nav-label truncate"
-              style="--stagger: {idx * 25}ms;"
+              style="--stagger: {shownSelectors.length * 25}ms;"
               aria-hidden={$sidebarCollapsed}
             >
-              {sel.label}
+              {copy.nav.terminal}
             </span>
           </button>
         </li>
-      {/each}
-      <li>
-        <button
-          type="button"
-          class="{entryRow} {focusRing} {rowState($activeEntity.kind === 'terminalHome' || ($activeEntity.kind === 'session' && $sessions.some((session) => session.kind === 'terminal' && session.id === $activeEntity.id)))}"
-          title={copy.nav.terminal}
-          aria-label={copy.nav.terminal}
-          onclick={openTerminal}
-        >
-          <span class="nav-icon-wrap relative">
-            <Icon name="terminal" />
-            {#if connectedTerminals > 0}
-              <span
-                data-testid="terminal-count"
-                title={copy.connectedTerminals(connectedTerminals)}
-                class="term-badge absolute -right-2.5 -top-2 grid h-4 min-w-[1rem] place-items-center rounded-full bg-primary px-1 text-[10px] font-semibold leading-none text-primary-fg ring-2 ring-surface"
-              >
-                {connectedTerminals > 99 ? '99+' : connectedTerminals}
-              </span>
-            {/if}
-          </span>
-          <span
-            class="nav-label truncate"
-            style="--stagger: {shownSelectors.length * 25}ms;"
-            aria-hidden={$sidebarCollapsed}
-          >
-            {copy.nav.terminal}
-          </span>
-        </button>
-      </li>
-    </ul>
-
+      </ul>
+    </div>
   </nav>
 
   <footer

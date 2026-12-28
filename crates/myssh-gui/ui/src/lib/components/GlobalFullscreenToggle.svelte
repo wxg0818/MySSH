@@ -59,11 +59,10 @@
   import QuickCommandMenu from './QuickCommandMenu.svelte';
   import TerminalSyncPopover from './TerminalSyncPopover.svelte';
   import { terminalSync } from '$lib/stores/terminalSync';
-  import { syncChordLabel } from '$lib/stores/ui';
+  import { shortcutLabels } from '$lib/stores/shortcuts';
   import { snippetCopy } from '$lib/screens/snippetCopy';
   import { shellCopy } from './shellCopy';
-  import { isMac } from '$lib/platform';
-  import { openTerminalSearch, searchChordLabel } from '$lib/screens/terminalSearch';
+  import { openTerminalSearch } from '$lib/screens/terminalSearch';
   import { loadSnippets, loadTemplates } from '$lib/stores/snippetActions';
 
   let {
@@ -191,7 +190,9 @@
     <button
       type="button"
       class={btn}
-      title="{$shellCopy.searchPlaceholder} ({searchChordLabel(isMac)})"
+      title={$shortcutLabels['terminal.search']
+        ? `${$shellCopy.searchPlaceholder} (${$shortcutLabels['terminal.search']})`
+        : $shellCopy.searchPlaceholder}
       aria-label={$shellCopy.searchPlaceholder}
       onclick={() => {
         splitPopover = null;
@@ -231,7 +232,9 @@
           : `${btn} ${syncOpen ? 'bg-connect-surface text-connect' : ''}`}
         title={syncDisabled
           ? $shellCopy.terminalSync.splitOnlyDisabled
-          : `${$shellCopy.terminalSync.title} (${syncChordLabel})`}
+          : $shortcutLabels['sync.toggle']
+            ? `${$shellCopy.terminalSync.title} (${$shortcutLabels['sync.toggle']})`
+            : $shellCopy.terminalSync.title}
         aria-label={syncDisabled
           ? $shellCopy.terminalSync.splitOnlyDisabled
           : $shellCopy.terminalSync.title}

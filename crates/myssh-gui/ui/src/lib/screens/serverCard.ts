@@ -23,7 +23,7 @@ import { metrics } from '$lib/stores/metrics';
 import { services, type HostServices } from '$lib/stores/services';
 import { tunnels } from '$lib/stores/tunnels';
 import { displayHostname, REVEALS_NOTHING } from '$lib/stores/streamer';
-import type { CardSort } from '$lib/stores/dashboardView';
+import type { CardSort, SortDirection } from '$lib/stores/dashboardView';
 import { bracketed } from './hostForm';
 
 // Metric severity mirrors the core's `metrics::threshold_level` (Ok < 60 <= Warn <=
@@ -286,11 +286,41 @@ export function sortCards(
   cards: ServerCard[],
   sort: CardSort,
   order: readonly string[],
-  keyOf: (host: HostDto) => string
+  keyOf: (host: HostDto) => string,
+  direction: SortDirection = 'asc',
+  latencies?: ReadonlyMap<string, number | null>
 ): ServerCard[] {
   const sorted = [...cards];
-  if (sort === 'name') return sorted.sort((a, b) => byHostName.compare(a.host.name, b.host.name));
-  if (sort === 'status') return sorted.sort((a, b) => statusRank(a) - statusRank(b));
+  const dir = direction === 'desc' ? -1 : 1;
+  if (sort === 'name') return sorted.sort((a, b) => byHostName.compare(a.host.name, b.host.name) * dir);
+  if (sort === 'status') return sorted.sort((a, b) => (statusRank(a) - statusRank(b)) * dir);
+  if (sort === 'latency') {
+    const msOf = (c: ServerCard): number | null => {
+      if (c.overall === 'off') return null;
+      const ms = latencies?.get(c.host.name);
+      return typeof ms === 'number' && Number.isFinite(ms) ? ms : null;
+    };
+    return sorted.sort((a, b) => {
+      const ma = msOf(a);
+      const mb = msOf(b);
+      if (ma === null && mb === null) return 0;
+      if (ma === null) return 1;
+      if (mb === null) return -1;
+      return (ma - mb) * dir;
+    });
+  }
+  if (sort === 'os') {
+    const osOf = (c: ServerCard): string | null =>
+      c.host.monitoring === 'ssh' && c.osInfo?.trim() ? c.osInfo.trim() : null;
+    return sorted.sort((a, b) => {
+      const oa = osOf(a);
+      const ob = osOf(b);
+      if (oa === null && ob === null) return 0;
+      if (oa === null) return 1;
+      if (ob === null) return -1;
+      return byHostName.compare(oa, ob) * dir;
+    });
+  }
   const rank = new Map(order.map((key, i) => [key, i]));
   // A namesake coming or going changes a host's key; its other forms keep its place.
   const at = ({ host: h }: ServerCard): number =>

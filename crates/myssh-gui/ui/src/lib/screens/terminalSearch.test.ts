@@ -63,10 +63,12 @@ describe('searchStep', () => {
     expect(searchStep(key({ key: 'F3', shiftKey: true }), false)).toBe(-1);
   });
 
-  it('moves with ⌘G / ⌘⇧G on macOS only', () => {
+  it('moves with ⌘G / ⌘⇧G on macOS only (F3 removed on macOS in favor of single-key model)', () => {
     expect(searchStep(key({ key: 'g', metaKey: true }), true)).toBe(1);
     expect(searchStep(key({ key: 'G', metaKey: true, shiftKey: true }), true)).toBe(-1);
     expect(searchStep(key({ key: 'g', metaKey: true }), false)).toBe(0);
+    expect(searchStep(key({ key: 'F3' }), true)).toBe(0);
+    expect(searchStep(key({ key: 'F3', shiftKey: true }), true)).toBe(0);
   });
 
   it('is 0 for any other key', () => {

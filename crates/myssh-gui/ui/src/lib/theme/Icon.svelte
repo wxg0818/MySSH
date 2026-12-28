@@ -319,5 +319,27 @@
     <path d="M16 3h3a2 2 0 0 1 2 2v3" />
     <path d="M21 16v3a2 2 0 0 1-2 2h-3" />
     <path d="M3 16v3a2 2 0 0 0 2 2h3" />
+  {:else if name === 'layoutCards'}
+    <rect x="3" y="4" width="7.5" height="7" rx="1.5" />
+    <rect x="13.5" y="4" width="7.5" height="7" rx="1.5" />
+    <rect x="3" y="13.5" width="7.5" height="6.5" rx="1.5" />
+    <rect x="13.5" y="13.5" width="7.5" height="6.5" rx="1.5" />
+  {:else if name === 'layoutGrid'}
+    <rect x="3" y="3" width="4.5" height="4.5" rx="1" />
+    <rect x="9.75" y="3" width="4.5" height="4.5" rx="1" />
+    <rect x="16.5" y="3" width="4.5" height="4.5" rx="1" />
+    <rect x="3" y="10" width="4.5" height="4.5" rx="1" />
+    <rect x="9.75" y="10" width="4.5" height="4.5" rx="1" />
+    <rect x="16.5" y="10" width="4.5" height="4.5" rx="1" />
+    <line x1="3" y1="19" x2="7.5" y2="19" />
+    <line x1="9.75" y1="19" x2="14.25" y2="19" />
+    <line x1="16.5" y1="19" x2="21" y2="19" />
+  {:else if name === 'layoutList'}
+    <line x1="8" y1="6" x2="21" y2="6" />
+    <line x1="8" y1="12" x2="21" y2="12" />
+    <line x1="8" y1="18" x2="21" y2="18" />
+    <circle cx="4" cy="6" r="1" fill="currentColor" stroke="none" />
+    <circle cx="4" cy="12" r="1" fill="currentColor" stroke="none" />
+    <circle cx="4" cy="18" r="1" fill="currentColor" stroke="none" />
   {/if}
 </svg>

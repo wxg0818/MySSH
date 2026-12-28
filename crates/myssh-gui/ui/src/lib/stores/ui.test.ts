@@ -2,6 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
 import {
+  dashboardLayoutHotkey,
   isCloseTabChord,
   isCollapseChord,
   isGroupHotkey,
@@ -13,6 +14,8 @@ import {
 import { isMac } from '$lib/platform';
 import { dialogs } from './dialogs';
 import { palette } from './palette';
+import { shortcuts } from './shortcuts';
+import { parseCanonicalChord } from './shortcuts.logic';
 
 // Collapse persistence (tech-gui.md §2, §3.5). The canonical layer needs a fake
 // Tauri store — Vitest has no runtime — and a fresh module per test isolates the
@@ -74,23 +77,23 @@ describe('sidebar collapse persistence', () => {
 });
 
 describe('collapse chord (⌘B / Ctrl+B)', () => {
+  const mod = isMac ? { metaKey: true } : { ctrlKey: true };
   const chord = (init: KeyboardEventInit) => isCollapseChord(new KeyboardEvent('keydown', init));
 
-  it('matches ⌘B and Ctrl+B (either modifier, either case)', () => {
-    expect(chord({ key: 'b', metaKey: true })).toBe(true);
-    expect(chord({ key: 'b', ctrlKey: true })).toBe(true);
-    expect(chord({ key: 'B', metaKey: true })).toBe(true);
+  it('matches platform default (⌘B on macOS, Ctrl+B elsewhere, either case)', () => {
+    expect(chord({ key: 'b', ...mod })).toBe(true);
+    expect(chord({ key: 'B', ...mod })).toBe(true);
   });
 
   it('ignores auto-repeat so a held chord is a single toggle', () => {
-    expect(chord({ key: 'b', metaKey: true, repeat: true })).toBe(false);
+    expect(chord({ key: 'b', ...mod, repeat: true })).toBe(false);
   });
 
   it('rejects Alt-composed, IME-composing, unmodified, and other keys', () => {
-    expect(chord({ key: 'b', metaKey: true, altKey: true })).toBe(false);
-    expect(chord({ key: 'b', metaKey: true, isComposing: true })).toBe(false);
+    expect(chord({ key: 'b', ...mod, altKey: true })).toBe(false);
+    expect(chord({ key: 'b', ...mod, isComposing: true })).toBe(false);
     expect(chord({ key: 'b' })).toBe(false);
-    expect(chord({ key: 'k', metaKey: true })).toBe(false);
+    expect(chord({ key: 'k', ...mod })).toBe(false);
   });
 
   it('does not fire while typing in an editable field', () => {
@@ -98,27 +101,27 @@ describe('collapse chord (⌘B / Ctrl+B)', () => {
     document.body.append(input);
     let matched = true;
     input.addEventListener('keydown', (e) => (matched = isCollapseChord(e)));
-    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', metaKey: true, bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', ...mod, bubbles: true }));
     input.remove();
     expect(matched).toBe(false);
   });
 });
 
 describe('palette chord (⌘K / Ctrl+K)', () => {
+  const mod = isMac ? { metaKey: true } : { ctrlKey: true };
   const chord = (init: KeyboardEventInit) => isPaletteChord(new KeyboardEvent('keydown', init));
 
-  it('matches ⌘K and Ctrl+K (either modifier, either case)', () => {
-    expect(chord({ key: 'k', metaKey: true })).toBe(true);
-    expect(chord({ key: 'k', ctrlKey: true })).toBe(true);
-    expect(chord({ key: 'K', metaKey: true })).toBe(true);
+  it('matches platform default (⌘K on macOS, Ctrl+K elsewhere, either case)', () => {
+    expect(chord({ key: 'k', ...mod })).toBe(true);
+    expect(chord({ key: 'K', ...mod })).toBe(true);
   });
 
   it('rejects auto-repeat, Alt-composed, IME-composing, unmodified, and other keys', () => {
-    expect(chord({ key: 'k', metaKey: true, repeat: true })).toBe(false);
-    expect(chord({ key: 'k', metaKey: true, altKey: true })).toBe(false);
-    expect(chord({ key: 'k', metaKey: true, isComposing: true })).toBe(false);
+    expect(chord({ key: 'k', ...mod, repeat: true })).toBe(false);
+    expect(chord({ key: 'k', ...mod, altKey: true })).toBe(false);
+    expect(chord({ key: 'k', ...mod, isComposing: true })).toBe(false);
     expect(chord({ key: 'k' })).toBe(false);
-    expect(chord({ key: 'b', metaKey: true })).toBe(false);
+    expect(chord({ key: 'b', ...mod })).toBe(false);
   });
 
   it('fires even while typing in an input, unlike the collapse chord', () => {
@@ -126,7 +129,7 @@ describe('palette chord (⌘K / Ctrl+K)', () => {
     document.body.append(input);
     let matched = false;
     input.addEventListener('keydown', (e) => (matched = isPaletteChord(e)));
-    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ...mod, bubbles: true }));
     input.remove();
     expect(matched).toBe(true);
   });
@@ -135,13 +138,18 @@ describe('palette chord (⌘K / Ctrl+K)', () => {
 describe('close-tab chord (⌘W)', () => {
   const chord = (init: KeyboardEventInit) => isCloseTabChord(new KeyboardEvent('keydown', init));
 
-  it('matches ⌘W, by key or by physical key', () => {
-    expect(chord({ key: 'w', metaKey: true })).toBe(true);
-    expect(chord({ key: 'W', metaKey: true })).toBe(true);
-    // AZERTY puts W where QWERTY has Z.
-    expect(chord({ key: 'w', code: 'KeyZ', metaKey: true })).toBe(true);
-    // A Greek layout names the key ς.
-    expect(chord({ key: '\u03c2', code: 'KeyW', metaKey: true })).toBe(true);
+  it('matches ⌘W when bound (macOS default or user-customized), by key or by physical key', () => {
+    if (!isMac) shortcuts.set('tab.close', parseCanonicalChord('Meta+KeyW')!);
+    try {
+      expect(chord({ key: 'w', metaKey: true })).toBe(true);
+      expect(chord({ key: 'W', metaKey: true })).toBe(true);
+      // AZERTY puts W where QWERTY has Z.
+      expect(chord({ key: 'w', code: 'KeyZ', metaKey: true })).toBe(true);
+      // A Greek layout names the key ς.
+      expect(chord({ key: '\u03c2', code: 'KeyW', metaKey: true })).toBe(true);
+    } finally {
+      shortcuts.reset('tab.close');
+    }
   });
 
   it('leaves the W key to a Latin layout that puts another character there', () => {
@@ -159,26 +167,27 @@ describe('close-tab chord (⌘W)', () => {
 });
 
 describe('streamer chord (⌘⇧S / Ctrl+Shift+S)', () => {
+  const mod = isMac ? { metaKey: true } : { ctrlKey: true };
   const chord = (init: KeyboardEventInit) => isStreamerChord(new KeyboardEvent('keydown', init));
 
-  it('matches ⌘⇧S and Ctrl+Shift+S, either case', () => {
-    expect(chord({ key: 'S', code: 'KeyS', metaKey: true, shiftKey: true })).toBe(true);
-    expect(chord({ key: 's', code: 'KeyS', ctrlKey: true, shiftKey: true })).toBe(true);
+  it('matches platform default (⌘⇧S on macOS, Ctrl+Shift+S elsewhere, either case)', () => {
+    expect(chord({ key: 'S', code: 'KeyS', ...mod, shiftKey: true })).toBe(true);
+    expect(chord({ key: 's', code: 'KeyS', ...mod, shiftKey: true })).toBe(true);
   });
 
   it('goes by the physical key under a non-Latin layout, but not for another Latin letter', () => {
-    expect(chord({ key: 'Σ', code: 'KeyS', ctrlKey: true, shiftKey: true })).toBe(true);
-    expect(chord({ key: 'Unidentified', code: 'KeyS', ctrlKey: true, shiftKey: true })).toBe(true);
-    expect(chord({ key: 'O', code: 'KeyS', ctrlKey: true, shiftKey: true })).toBe(false); // Dvorak
+    expect(chord({ key: 'Σ', code: 'KeyS', ...mod, shiftKey: true })).toBe(true);
+    expect(chord({ key: 'Unidentified', code: 'KeyS', ...mod, shiftKey: true })).toBe(true);
+    expect(chord({ key: 'O', code: 'KeyS', ...mod, shiftKey: true })).toBe(false); // Dvorak
   });
 
   it('rejects auto-repeat, Alt, IME composing, a missing Shift or modifier, and other keys', () => {
-    expect(chord({ key: 'S', metaKey: true, shiftKey: true, repeat: true })).toBe(false);
-    expect(chord({ key: 'S', metaKey: true, shiftKey: true, altKey: true })).toBe(false);
-    expect(chord({ key: 'S', metaKey: true, shiftKey: true, isComposing: true })).toBe(false);
-    expect(chord({ key: 's', metaKey: true })).toBe(false);
+    expect(chord({ key: 'S', ...mod, shiftKey: true, repeat: true })).toBe(false);
+    expect(chord({ key: 'S', ...mod, shiftKey: true, altKey: true })).toBe(false);
+    expect(chord({ key: 'S', ...mod, shiftKey: true, isComposing: true })).toBe(false);
+    expect(chord({ key: 's', ...mod })).toBe(false);
     expect(chord({ key: 'S', shiftKey: true })).toBe(false);
-    expect(chord({ key: 'K', metaKey: true, shiftKey: true })).toBe(false);
+    expect(chord({ key: 'K', ...mod, shiftKey: true })).toBe(false);
   });
 
   it('fires even while typing in an input', () => {
@@ -187,7 +196,7 @@ describe('streamer chord (⌘⇧S / Ctrl+Shift+S)', () => {
     let matched = false;
     input.addEventListener('keydown', (e) => (matched = isStreamerChord(e)));
     input.dispatchEvent(
-      new KeyboardEvent('keydown', { key: 'S', ctrlKey: true, shiftKey: true, bubbles: true })
+      new KeyboardEvent('keydown', { key: 'S', ...mod, shiftKey: true, bubbles: true })
     );
     input.remove();
     expect(matched).toBe(true);
@@ -249,16 +258,22 @@ describe('group hotkey (g)', () => {
 });
 
 describe('dashboard hotkeys under a modal', () => {
-  it('ignore r and g while any dialog is open', () => {
+  it('ignore r, g and layout keys while any dialog is open', () => {
     const id = Symbol('dialog');
     dialogs.set([id]);
     try {
       expect(isRefreshHotkey(new KeyboardEvent('keydown', { key: 'r' }))).toBe(false);
       expect(isGroupHotkey(new KeyboardEvent('keydown', { key: 'g' }))).toBe(false);
+      expect(dashboardLayoutHotkey(new KeyboardEvent('keydown', { key: '2' }))).toBeNull();
     } finally {
       dialogs.set([]);
     }
     expect(isGroupHotkey(new KeyboardEvent('keydown', { key: 'g' }))).toBe(true);
+    expect(dashboardLayoutHotkey(new KeyboardEvent('keydown', { key: '1' }))).toBe('card');
+    expect(dashboardLayoutHotkey(new KeyboardEvent('keydown', { key: '2' }))).toBe('icon');
+    expect(dashboardLayoutHotkey(new KeyboardEvent('keydown', { key: '3' }))).toBe('list');
+    expect(dashboardLayoutHotkey(new KeyboardEvent('keydown', { key: '2', shiftKey: true }))).toBeNull();
+    expect(dashboardLayoutHotkey(new KeyboardEvent('keydown', { key: '2', ctrlKey: true }))).toBeNull();
   });
 
   it('ignore r and g while the command palette is open', () => {
