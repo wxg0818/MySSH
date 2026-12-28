@@ -246,9 +246,39 @@ describe('dashboard sort and drag order', () => {
     expect(names(sortCards(cards, 'custom', [], keyOf))).toEqual(['a', 'b', 'c', 'd']);
   });
 
-  it('name is case-insensitive and natural', () => {
+  it('name is case-insensitive and natural, supporting asc and desc', () => {
     const cards = [card('web-10'), card('Web-2'), card('db'), card('web-1')];
-    expect(names(sortCards(cards, 'name', [], keyOf))).toEqual(['db', 'web-1', 'Web-2', 'web-10']);
+    expect(names(sortCards(cards, 'name', [], keyOf, 'asc'))).toEqual(['db', 'web-1', 'Web-2', 'web-10']);
+    expect(names(sortCards(cards, 'name', [], keyOf, 'desc'))).toEqual(['web-10', 'Web-2', 'web-1', 'db']);
+  });
+
+  it('latency sorts numerically and keeps offline or unmeasured hosts at the end', () => {
+    const cards = [
+      withStatus('down', FAILED),
+      card('slow'),
+      card('fast'),
+      card('unmeasured')
+    ];
+    const rtt = new Map<string, number | null>([
+      ['down', 5],
+      ['slow', 120],
+      ['fast', 14]
+    ]);
+    expect(names(sortCards(cards, 'latency', [], keyOf, 'asc', rtt))).toEqual(['fast', 'slow', 'down', 'unmeasured']);
+    expect(names(sortCards(cards, 'latency', [], keyOf, 'desc', rtt))).toEqual(['slow', 'fast', 'down', 'unmeasured']);
+  });
+
+  it('os sorts alphabetically and keeps port-check or unknown hosts at the end', () => {
+    const withOs = (name: string, osInfo?: string) =>
+      deriveCard(host(name), CONNECTED, osInfo ? metrics({ osInfo }) : undefined, undefined);
+    const cards = [
+      deriveCard(tcpHost('probe'), CONNECTED, undefined, undefined),
+      withOs('u', 'Ubuntu 24.04'),
+      withOs('none'),
+      withOs('a', 'Alpine 3.20')
+    ];
+    expect(names(sortCards(cards, 'os', [], keyOf, 'asc'))).toEqual(['a', 'u', 'probe', 'none']);
+    expect(names(sortCards(cards, 'os', [], keyOf, 'desc'))).toEqual(['u', 'a', 'probe', 'none']);
   });
 
   // The order WebKitGTK broke under a POSIX locale. Node maps C.UTF-8 to en-US, so

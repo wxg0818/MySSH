@@ -1,8 +1,8 @@
 import { readLocalPreference } from '$lib/stores/localPreferences';
 import { get, writable } from 'svelte/store';
-import { dialogs } from './dialogs';
-import { palette } from './palette';
 import { isMac } from '$lib/platform';
+import { matchesShortcut } from './shortcuts';
+import type { DashboardLayout } from './dashboardView';
 
 // Sticky UI-chrome prefs (tech-gui.md §2, §3.5). Sidebar collapse is manual-only
 // (header button or ⌘B) and must survive restarts: persist canonically via
@@ -110,89 +110,58 @@ export const contentFullscreen = createContentFullscreen();
  *  real size lands). */
 export const workspaceSize = writable<{ width: number; height: number }>({ width: 0, height: 0 });
 
-/** The manual sidebar-collapse chord (tech-gui.md §2): ⌘B / Ctrl+B. Auto-repeat is
- *  ignored so a held chord is a single toggle (not an oscillation + write storm),
- *  Alt-composed variants are left for other bindings, and the global chord never
- *  fires while typing in an editable surface (command palette / host forms arrive
- *  in later stages). */
+/** The manual sidebar-collapse chord (default ⌘B / Ctrl+B). */
 export function isCollapseChord(e: KeyboardEvent): boolean {
-  if (e.repeat || e.altKey || e.isComposing) return false;
-  if (!(e.metaKey || e.ctrlKey) || (e.key !== 'b' && e.key !== 'B')) return false;
-  const t = e.target as HTMLElement | null;
-  return !t?.isContentEditable && !/^(input|textarea|select)$/i.test(t?.tagName ?? '');
+  return matchesShortcut(e, 'sidebar.toggle');
 }
 
-/** The command-palette chord (tech-gui.md §2): ⌘K / Ctrl+K. Unlike collapse it fires
- *  regardless of focus so the palette is reachable from anywhere (including its own
- *  input); auto-repeat and Alt-composed variants are still ignored. */
+/** The command-palette chord (default ⌘K / Ctrl+K). */
 export function isPaletteChord(e: KeyboardEvent): boolean {
-  if (e.repeat || e.altKey || e.isComposing) return false;
-  return (e.metaKey || e.ctrlKey) && (e.key === 'k' || e.key === 'K');
+  return matchesShortcut(e, 'palette.toggle');
 }
 
-/** The macOS close-tab chord: ⌘W. The app menu leaves it free; off macOS Ctrl+W stays
- *  the shell's delete-word. The physical key only when the layout names no ASCII
- *  character there: on AZERTY it is ⌘Z, on Dvorak ⌘, — but on Greek it is ⌘W. */
+/** The close-tab chord (default ⌘W on macOS, unset elsewhere unless customized). */
 export function isCloseTabChord(e: KeyboardEvent): boolean {
-  if (e.repeat || e.altKey || e.ctrlKey || e.shiftKey || e.isComposing || !e.metaKey) return false;
-  return e.key === 'w' || e.key === 'W' || (e.code === 'KeyW' && !/^[\x21-\x7e]$/.test(e.key));
+  return matchesShortcut(e, 'tab.close');
 }
 
-/** The streamer-mode chord: ⌘⇧S / Ctrl+Shift+S. It fires regardless of focus, like the
- *  palette's, so it hides addresses at once from wherever the user is. A non-Latin
- *  layout (or WebKitGTK naming no key) goes by the physical key. */
+/** The streamer-mode chord (default ⌘⇧S / Ctrl+Shift+S). */
 export function isStreamerChord(e: KeyboardEvent): boolean {
-  if (e.repeat || e.altKey || e.isComposing || !e.shiftKey || !(e.metaKey || e.ctrlKey)) return false;
-  return e.key === 's' || e.key === 'S' || (e.code === 'KeyS' && !/^[a-z]$/i.test(e.key));
+  return matchesShortcut(e, 'streamer.toggle');
 }
 
 export const streamerChordLabel = isMac ? '⌘⇧S' : 'Ctrl+Shift+S';
 
-/** Multi-terminal sync input toggle chord: ⌘⇧Y on macOS, Ctrl+Shift+Y elsewhere
- *  (avoids Ctrl+Shift+I DevTools conflict). */
+/** Multi-terminal sync input toggle chord (default ⌘⇧Y / Ctrl+Shift+Y). */
 export function isSyncChord(e: KeyboardEvent): boolean {
-  if (e.repeat || e.altKey || e.isComposing || !e.shiftKey || !(e.metaKey || e.ctrlKey)) return false;
-  return e.key === 'y' || e.key === 'Y' || (e.code === 'KeyY' && !/^[a-z]$/i.test(e.key));
+  return matchesShortcut(e, 'sync.toggle');
 }
 
 export const syncChordLabel = isMac ? '⌘⇧Y' : 'Ctrl+Shift+Y';
 
-/** Moves focus to the previous (-1) or next (1) pane of a split (2026-12-11): ⌘[ / ⌘]
- *  on macOS, where ⌘ never reaches the shell; Ctrl+Alt+← / → elsewhere — not Ctrl+[,
- *  which a terminal reads as Esc. 0 for any other key. Held keys repeat on purpose. */
+/** Moves focus to the previous (-1) or next (1) pane of a split. */
 export function paneCycleStep(e: KeyboardEvent): -1 | 0 | 1 {
-  if (e.isComposing || e.shiftKey) return 0;
-  if (isMac) {
-    if (!e.metaKey || e.ctrlKey || e.altKey) return 0;
-    if (e.key === '[' || e.code === 'BracketLeft') return -1;
-    if (e.key === ']' || e.code === 'BracketRight') return 1;
-    return 0;
-  }
-  if (!e.ctrlKey || !e.altKey || e.metaKey) return 0;
-  return e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
+  if (matchesShortcut(e, 'pane.prev')) return -1;
+  if (matchesShortcut(e, 'pane.next')) return 1;
+  return 0;
 }
 
 export const paneCycleLabel = isMac ? '⌘[ / ⌘]' : 'Ctrl+Alt+← / →';
 
-/** A bare-letter dashboard hotkey (mirrors the TUI): no modifier, ignored while typing in
- *  an editable surface so it never eats a keystroke, and while any modal or the command
- *  palette is open so it never changes the view behind it. Terminal input is never
- *  disrupted because the dashboard — the only mounter of this listener — unmounts
- *  whenever a session is active (tech-gui.md §2). */
-function isDashboardKey(e: KeyboardEvent, letter: string): boolean {
-  if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return false;
-  // Autofill fires keydown events without a key.
-  if (e.key?.toLowerCase() !== letter || get(dialogs).length > 0 || get(palette).open) return false;
-  const t = e.target as HTMLElement | null;
-  return !t?.isContentEditable && !/^(input|textarea|select)$/i.test(t?.tagName ?? '');
-}
-
-/** The metric-refresh hotkey, the TUI's `r`. */
+/** The metric-refresh hotkey (default `r`). */
 export function isRefreshHotkey(e: KeyboardEvent): boolean {
-  return isDashboardKey(e, 'r');
+  return matchesShortcut(e, 'dashboard.refresh');
 }
 
-/** The group-by-tag hotkey, the TUI's `g`. */
+/** The group-by-tag hotkey (default `g`). */
 export function isGroupHotkey(e: KeyboardEvent): boolean {
-  return isDashboardKey(e, 'g');
+  return matchesShortcut(e, 'dashboard.group');
+}
+
+/** Dashboard layout-mode hotkeys (default `1` card, `2` icon, `3` list). */
+export function dashboardLayoutHotkey(e: KeyboardEvent): DashboardLayout | null {
+  if (matchesShortcut(e, 'dashboard.layoutCard')) return 'card';
+  if (matchesShortcut(e, 'dashboard.layoutIcon')) return 'icon';
+  if (matchesShortcut(e, 'dashboard.layoutList')) return 'list';
+  return null;
 }

@@ -25,7 +25,10 @@
   import { lastError } from '$lib/stores/notifications';
   import { dialogs } from '$lib/stores/dialogs';
   import { palette } from '$lib/stores/palette';
-  import { isStreamerChord, isSyncChord, paneCycleStep } from '$lib/stores/ui';
+  import {
+    isKeyboardFree as keyboardFree,
+    shouldTerminalYieldGlobalShortcut
+  } from '$lib/stores/shortcuts';
   import { outputHighlight, terminalScrollback } from '$lib/stores/settings';
   import { compiledHighlightRules } from '$lib/stores/highlightRules';
   import { OutputHighlighter } from './terminalHighlight';
@@ -600,11 +603,8 @@
     });
   }
 
-  /** No dialog or palette holds the keyboard: keystrokes meant for a key passphrase
-   *  must never reach the shell. */
-  function keyboardFree(): boolean {
-    return get(dialogs).length === 0 && !get(palette).open;
-  }
+  // `keyboardFree` is imported from `$lib/stores/shortcuts` (`isKeyboardFree`) so all
+  // shortcut guards share a single dialogs + palette check.
 
   /** Clicking genuinely blank chrome around the terminal (2026-12-02, "点击空白处
    *  后续会输入不上指令"): xterm mounts its own `.xterm` element inside `container`
@@ -1011,15 +1011,15 @@
       // exits before `terminalOpen` settles (fast-fail / ended-with-output) still
       // supports search, copy, and Esc/Enter tab closing.
       term.attachCustomKeyEventHandler((e) => {
-        // The streamer and sync-toggle chords belong to the window (AppShell), never
-        // to the shell.
-        if (isStreamerChord(e) || isSyncChord(e)) return false;
-        // The pane-cycle chord (⌘[ / ⌘], Ctrl+Alt+←/→) also belongs to the window
-        // (AppShell) while the tab is split; outside a split it is the shell's.
-        if (paneCycleStep(e) !== 0 && canCyclePanes()) {
-          e.preventDefault();
-          return false;
-        }
+        // Step 1 (must precede Step 2): active global shortcuts (including allowWhenBlocked
+        // chords such as ⌘K / ⌘⇧S) return `false` WITHOUT calling `stopPropagation()`, so
+        // xterm does not send them to the PTY while native DOM bubbling still delivers them
+        // to window-level listeners in AppShell / CommandPalette.
+        if (shouldTerminalYieldGlobalShortcut(e, canCyclePanes())) return false;
+        // Step 2: when a modal dialog or the command palette owns the keyboard, block xterm
+        // and terminal-local shortcuts without stopping propagation so Esc / ⌘K still bubble.
+        if (!keyboardFree()) return false;
+        // Step 3: terminal-local shortcuts (search preserves stopPropagation; copy/ended do not).
         if (isSearchChord(e, isMac)) {
           e.preventDefault();
           e.stopPropagation();

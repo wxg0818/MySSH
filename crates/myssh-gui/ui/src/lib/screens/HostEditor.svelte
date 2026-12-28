@@ -537,12 +537,15 @@
 
     <footer class="flex justify-end gap-2 border-t border-default px-5 py-3">
       <Button variant="ghost" onclick={onCancel}>Cancel</Button>
+      <!-- Keep width fixed and transition colors only so switching between
+           "Test Connection", "Testing…" and "Success" never shrinks the button
+           or leaves a stale hover-background repaint artifact in WKWebView. -->
       <button
         type="button"
-        class="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-full border px-5 py-2.5 text-sm font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:cursor-not-allowed disabled:opacity-50 {testState ===
+        class="inline-flex min-w-[11.5rem] items-center justify-center gap-2 whitespace-nowrap rounded-full border px-5 py-2.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:cursor-not-allowed disabled:opacity-50 {testState ===
           'success'
-          ? 'border-status-ok text-status-ok hover:bg-surface-inset'
-          : 'border-strong text-fg hover:border-primary-border hover:bg-primary-soft hover:text-primary'}"
+          ? 'border-status-ok text-status-ok enabled:hover:bg-surface-inset'
+          : 'border-strong text-fg enabled:hover:border-primary-border enabled:hover:bg-primary-soft enabled:hover:text-primary'}"
         disabled={testing || saving}
         onclick={() => void testConnection()}
       >

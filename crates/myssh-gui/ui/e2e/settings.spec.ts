@@ -106,17 +106,24 @@ test('the footer gear opens Settings; theme, interval, and update prefs work', a
   await page.getByRole('button', { name: 'Settings' }).click();
   await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
 
-  // Theme mirrors the sidebar toggle (§5.1): the app boots dark; picking Light flips it.
-  // `exact` avoids the sidebar toggle whose label reads "Switch to light theme".
+  // Theme mirrors the sidebar toggle (§5.1): the app boots dark; picking Light flips it
+  // and glides the fluid highlight pill across the segmented tabs.
+  const themePill = page.getByRole('button', { name: 'Light', exact: true }).locator('..').locator('[data-fluid-pill]');
+  await expect(themePill).toBeVisible();
+  const darkPillTransform = await themePill.evaluate((el) => getComputedStyle(el).transform);
   await page.getByRole('button', { name: 'Light', exact: true }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  await expect
+    .poll(() => themePill.evaluate((el) => getComputedStyle(el).transform))
+    .not.toBe(darkPillTransform);
   await page.getByRole('button', { name: 'Dark', exact: true }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 
-  // Auto-refresh interval is a segmented pref.
+  // Auto-refresh interval is a segmented wheel pref with the same fluid droplet highlight.
   const tenSec = page.getByRole('button', { name: '10s', exact: true });
   await tenSec.click();
   await expect(tenSec).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('[data-wheel-fluid-pill]').first()).toBeVisible();
 
   // Check-on-startup persists via save_update_config (seeded true → toggles false).
   const startupSwitch = page.getByRole('switch', { name: 'Check for updates on startup' });
@@ -318,4 +325,55 @@ test('the update banner reads in Chinese under the Chinese interface', async ({ 
   await expect(banner.getByRole('button', { name: '跳过此版本' })).toBeVisible();
   await banner.getByRole('button', { name: '关闭更新提示' }).click();
   await expect(banner).toHaveCount(0);
+});
+
+test('custom keyboard shortcuts support recording, conflict resolution, persistence, and reset', async ({
+  page
+}) => {
+  await boot(page, { fireUpdateOnBoot: false });
+  await page.getByRole('button', { name: 'Settings' }).click();
+  await expect(page.getByRole('heading', { name: 'Keyboard shortcuts' })).toBeVisible();
+
+  // Collapsed by default; expand to configure shortcuts.
+  const expandBtn = page.getByRole('button', { name: 'Configure' });
+  await expect(expandBtn).toHaveAttribute('aria-expanded', 'false');
+  await expandBtn.click();
+  await expect(page.getByRole('button', { name: 'Collapse' })).toHaveAttribute('aria-expanded', 'true');
+
+  const sidebarBtn = page.locator('[data-shortcut-id="sidebar.toggle"]');
+  const paletteBtn = page.locator('[data-shortcut-id="palette.toggle"]');
+  await expect(sidebarBtn).toBeVisible();
+
+  // Record a new custom shortcut (Ctrl+Alt+B) for sidebar.toggle and verify it works.
+  await sidebarBtn.click();
+  await expect(sidebarBtn).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('Control+Alt+KeyB');
+  await expect(sidebarBtn).toHaveAttribute('aria-pressed', 'false');
+  await expect(sidebarBtn).toContainText(/B$/);
+
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('myssh-shortcuts') ?? '{}'));
+  expect(stored['sidebar.toggle']).toBe('Ctrl+Alt+KeyB');
+
+  // Record a conflicting shortcut (same as sidebar.toggle) on palette.toggle -> swap.
+  await paletteBtn.click();
+  await page.keyboard.press('Control+Alt+KeyB');
+  await expect(page.getByRole('alert')).toContainText('Conflicts with');
+  await page.getByRole('button', { name: 'Swap' }).click();
+  await expect(paletteBtn).toContainText(/B$/);
+
+  // Persist across reload.
+  await page.reload();
+  await page.getByRole('button', { name: 'Settings' }).click();
+  await page.getByRole('button', { name: 'Configure' }).click();
+  await expect(page.locator('[data-shortcut-id="palette.toggle"]')).toContainText(/B$/);
+
+  // Reset all via DangerConfirmModal.
+  await page.getByRole('button', { name: 'Reset all' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Reset all shortcuts?' });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('checkbox').check();
+  await dialog.getByRole('button', { name: 'Reset all' }).click();
+  await expect(dialog).toHaveCount(0);
+  const afterReset = await page.evaluate(() => JSON.parse(localStorage.getItem('myssh-shortcuts') ?? '{}'));
+  expect(afterReset).toEqual({});
 });

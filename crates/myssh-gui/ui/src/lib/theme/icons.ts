@@ -76,4 +76,7 @@ export type IconName =
   | 'plug'
   | 'offline'
   | 'code'
-  | 'timer';
+  | 'timer'
+  | 'layoutCards'
+  | 'layoutGrid'
+  | 'layoutList';

@@ -442,15 +442,19 @@ pub fn parse_loadavg_uptime(output: &str) -> Option<String> {
 // Process list parser
 // ---------------------------------------------------------------------------
 
+/// Maximum number of top processes parsed and retained per host metrics sample.
+pub const MAX_TOP_PROCESSES: usize = 6;
+
 /// Parse the top processes by CPU usage from `ps` output.
 ///
 /// Expects lines of `%CPU %MEM COMMAND`, sorted by the remote `ps`. An optional
 /// header line and any malformed line are skipped (their first two columns are
-/// not numeric). Returns at most 3 entries in input order, or `None` if empty.
+/// not numeric). Returns at most [`MAX_TOP_PROCESSES`] entries in input order,
+/// or `None` if empty.
 pub fn parse_top_processes(output: &str) -> Option<Vec<ProcessInfo>> {
     let mut procs: Vec<ProcessInfo> = Vec::new();
     for line in output.lines() {
-        if procs.len() == 3 {
+        if procs.len() == MAX_TOP_PROCESSES {
             break;
         }
         let mut fields = line.split_whitespace();
@@ -800,12 +804,12 @@ mod tests {
     }
 
     #[test]
-    fn test_top_processes_caps_at_three() {
+    fn test_top_processes_caps_at_max() {
         let out = "%CPU %MEM COMMAND\n\
-                   5.0 1.0 a\n4.0 1.0 b\n3.0 1.0 c\n2.0 1.0 d\n1.0 1.0 e";
+                   7.0 1.0 a\n6.0 1.0 b\n5.0 1.0 c\n4.0 1.0 d\n3.0 1.0 e\n2.0 1.0 f\n1.0 1.0 g";
         let procs = parse_top_processes(out).expect("should parse");
-        assert_eq!(procs.len(), 3);
-        assert_eq!(procs[2].name, "c");
+        assert_eq!(procs.len(), MAX_TOP_PROCESSES);
+        assert_eq!(procs[MAX_TOP_PROCESSES - 1].name, "f");
     }
 
     #[test]

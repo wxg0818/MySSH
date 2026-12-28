@@ -10,6 +10,7 @@
   import { baseName } from '$lib/stores/sftp';
   import { highlightPreview, LANGUAGE_LABELS } from './previewHighlight';
   import { applySearchMarksToHtml, findExactMatches } from './fileSearch';
+  import { matchesShortcut, shortcutLabels } from '$lib/stores/shortcuts';
 
   export interface FileEditorCopy {
     title: string;
@@ -132,13 +133,12 @@
   }
 
   function handleKeydown(event: KeyboardEvent): void {
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
+    if (matchesShortcut(event, 'editor.find')) {
       event.preventDefault();
-      event.stopPropagation();
       openSearch();
       return;
     }
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+    if (matchesShortcut(event, 'editor.save')) {
       event.preventDefault();
       if (dirty && !saving && !loading) onSave(draft);
       return;
@@ -186,7 +186,9 @@
           <button
             type="button"
             class="grid h-6 w-6 place-items-center rounded text-muted transition hover:bg-surface-inset hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {searchOpen ? 'bg-primary-soft text-primary' : ''}"
-            title="在文件中查找 (⌘F / Ctrl+F)"
+            title={$shortcutLabels['editor.find']
+              ? `在文件中查找 (${$shortcutLabels['editor.find']})`
+              : '在文件中查找'}
             aria-label="在文件中查找"
             aria-pressed={searchOpen}
             onclick={() => (searchOpen ? closeSearch() : openSearch())}

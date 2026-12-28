@@ -9,20 +9,38 @@ const LOCAL_KEY = 'myssh-dashboard-view';
 const STORE_FILE = 'settings.json';
 const STORE_KEY = 'dashboardView';
 
-/** How the dashboard orders cards: the user's own order, by name, or by status. */
-export type CardSort = 'custom' | 'name' | 'status';
+/** How the dashboard displays hosts: detailed cards, Finder-style icons, or a dense list. */
+export type DashboardLayout = 'card' | 'icon' | 'list';
+
+/** How the dashboard orders cards: custom drag order, name, status, latency, or OS. */
+export type CardSort = 'custom' | 'name' | 'status' | 'latency' | 'os';
+
+export type SortDirection = 'asc' | 'desc';
+
+export const DEFAULT_ICON_SIZE = 45;
 
 interface DashboardView {
+  /** Presentation mode; defaults to `card` for backward compatibility. */
+  layout: DashboardLayout;
+  /** Icon-view zoom slider value (0..100). */
+  iconSize: number;
   /** Split the grid into one section per first tag. */
   groupByTag: boolean;
   /** Folded sections by tag; '' is "Untagged", which no trimmed tag can be. */
   collapsed: string[];
   sort: CardSort;
+  /** Ascending or descending for column/field sorts (`custom` ignores direction). */
+  sortDir: SortDirection;
   /** Hosts in the custom order, as `orderKeys` names them. */
   order: string[];
 }
 
-const SORTS: readonly CardSort[] = ['custom', 'name', 'status'];
+const LAYOUTS: readonly DashboardLayout[] = ['card', 'icon', 'list'];
+const SORTS: readonly CardSort[] = ['custom', 'name', 'status', 'latency', 'os'];
+const DIRS: readonly SortDirection[] = ['asc', 'desc'];
+
+const clampIconSize = (v: unknown): number =>
+  typeof v === 'number' && Number.isFinite(v) ? Math.round(Math.min(100, Math.max(0, v))) : DEFAULT_ICON_SIZE;
 
 const strings = (v: unknown): string[] =>
   Array.isArray(v) ? [...new Set(v.filter((s): s is string => typeof s === 'string'))] : [];
@@ -31,9 +49,12 @@ const strings = (v: unknown): string[] =>
 function parseView(raw: unknown): DashboardView {
   const v = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>;
   return {
+    layout: LAYOUTS.find((l) => l === v.layout) ?? 'card',
+    iconSize: clampIconSize(v.iconSize),
     groupByTag: typeof v.groupByTag === 'boolean' ? v.groupByTag : false,
     collapsed: strings(v.collapsed),
     sort: SORTS.find((s) => s === v.sort) ?? 'custom',
+    sortDir: DIRS.find((d) => d === v.sortDir) ?? 'asc',
     order: strings(v.order)
   };
 }
@@ -86,6 +107,8 @@ function createDashboardView() {
 
   return {
     subscribe,
+    setLayout: (layout: DashboardLayout) => apply({ ...current, layout }, true),
+    setIconSize: (iconSize: number) => apply({ ...current, iconSize: clampIconSize(iconSize) }, true),
     toggleGroupByTag: () => apply({ ...current, groupByTag: !current.groupByTag }, true),
     /** Fold or unfold a section. */
     toggleCollapsed: (key: string) =>
@@ -98,9 +121,19 @@ function createDashboardView() {
         },
         true
       ),
-    setSort: (sort: CardSort) => apply({ ...current, sort }, true),
+    setSort: (sort: CardSort) => apply({ ...current, sort, sortDir: 'asc' }, true),
+    /** Toggle sort on a list column: clicking the active column flips asc/desc. */
+    toggleColumnSort: (sort: Exclude<CardSort, 'custom'>) =>
+      apply(
+        {
+          ...current,
+          sort,
+          sortDir: current.sort === sort && current.sortDir === 'asc' ? 'desc' : 'asc'
+        },
+        true
+      ),
     /** Store a custom order, which is then what the dashboard shows. */
-    setOrder: (order: string[]) => apply({ ...current, sort: 'custom', order }, true),
+    setOrder: (order: string[]) => apply({ ...current, sort: 'custom', sortDir: 'asc', order }, true),
     /** Reconcile with the canonical tauri-plugin-store value (called from the layout's onMount). */
     async hydrate(): Promise<void> {
       try {

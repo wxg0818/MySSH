@@ -10,16 +10,18 @@
   import type { UpdateConfigDto } from '$lib/bindings';
   import { Surface, Icon } from '$lib/theme';
   import DangerConfirmModal from '$lib/components/DangerConfirmModal.svelte';
+  import FluidPillTrack from '$lib/components/FluidPillTrack.svelte';
   import SwitchThumb from '$lib/components/SwitchThumb.svelte';
   import { theme } from '$lib/stores/theme';
   import { language } from '$lib/stores/language';
   import { streamerMode } from '$lib/stores/streamer';
-  import { refreshInterval, REFRESH_OPTIONS, maxSplits, MAX_SPLITS_MIN, MAX_SPLITS_MAX, showHiddenFiles, syncTerminalCwd, defaultDownloadDir, directDownload, terminalScrollback, SCROLLBACK_OPTIONS, SCROLLBACK_MIN, SCROLLBACK_MAX, outputHighlight, hiddenAccess, syncSplitOnly } from '$lib/stores/settings';
+  import { refreshInterval, REFRESH_OPTIONS, maxSplits, MAX_SPLITS_MIN, MAX_SPLITS_MAX, showHiddenFiles, syncTerminalCwd, defaultDownloadDir, directDownload, terminalScrollback, SCROLLBACK_OPTIONS, SCROLLBACK_MIN, SCROLLBACK_MAX, outputHighlight, hiddenAccess, syncSplitOnly, resourceDetailsDefaultOpen, topProcessCount, TOP_PROCESS_MIN, TOP_PROCESS_MAX } from '$lib/stores/settings';
   import { terminalSync } from '$lib/stores/terminalSync';
   import { findGroupContainingSession, listLeaves, paneLayouts } from '$lib/stores/paneLayout';
   import { hiddenHosts } from '$lib/stores/hiddenHosts';
   import WheelPicker from '$lib/components/WheelPicker.svelte';
   import HighlightRules from '$lib/components/HighlightRules.svelte';
+  import ShortcutSettings from '$lib/components/ShortcutSettings.svelte';
   import { traySupport, trayBehavior } from '$lib/stores/tray';
   import { confirmQuit } from '$lib/stores/quit';
   import { isMac } from '$lib/platform';
@@ -157,9 +159,9 @@
   }
 
   const seg =
-    'rounded-lg px-3 py-1.5 text-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
+    'relative z-10 rounded-lg px-3 py-1.5 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus';
   const segState = (active: boolean): string =>
-    active ? 'bg-primary-soft text-primary' : 'text-muted hover:bg-surface-inset hover:text-fg';
+    active ? 'font-medium text-primary' : 'text-muted hover:text-fg';
 
   const COPY = {
     en: {
@@ -207,6 +209,12 @@
       resetDefault: 'Reset',
       directDownload: 'Save directly to default folder',
       directDownloadHint: 'Download immediately without prompting for a folder each time. Turn off to ask every time.',
+      serverResources: 'Server resources',
+      resourceDetailsDefaultOpen: 'Always expand resource details',
+      resourceDetailsDefaultOpenHint: 'Expand OS, 1m/5m/15m load averages, and top processes by default when opening the SFTP panel.',
+      topProcessCount: 'Top processes shown',
+      topProcessCountHint: 'Number of top CPU-consuming processes displayed in resource details (1–6, default 3).',
+      shortcuts: 'Keyboard shortcuts',
       window: 'Window',
       minimizeTray: 'Minimize to tray',
       waylandHint: 'Not on Wayland, which never tells an app its window was minimized.',
@@ -275,6 +283,12 @@
       resetDefault: '恢复默认',
       directDownload: '下载时直接保存到默认目录',
       directDownloadHint: '右键或预览下载时直接保存到默认下载目录，不每次弹出目录选择器；关闭后每次下载都会询问保存位置。默认开启。',
+      serverResources: '服务器资源',
+      resourceDetailsDefaultOpen: '默认展开资源详情',
+      resourceDetailsDefaultOpenHint: '打开 SFTP 面板时默认展开系统信息、1m / 5m / 15m 负载与高占用进程详情。',
+      topProcessCount: '高占用进程展示数量',
+      topProcessCountHint: '资源详情中按 CPU 占用从高到低展示的进程条数（1–6 档位，默认 3）。',
+      shortcuts: '快捷键',
       window: '窗口',
       minimizeTray: '最小化到托盘',
       waylandHint: 'Wayland 无法通知应用窗口已最小化。',
@@ -341,9 +355,14 @@
           <p class="text-sm">{copy.theme}</p>
           <p class="text-xs text-muted">{copy.themeHint}</p>
         </div>
-        <div class="flex gap-1 rounded-xl bg-surface-inset p-1">
+        <FluidPillTrack
+          activeKey={$theme}
+          order={['light', 'dark']}
+          class="flex shrink-0 gap-1 rounded-xl bg-surface-inset p-1"
+        >
           <button
             type="button"
+            data-fluid-key="light"
             class="{seg} {segState($theme === 'light')}"
             aria-pressed={$theme === 'light'}
             onclick={() => theme.set('light')}
@@ -352,13 +371,14 @@
           </button>
           <button
             type="button"
+            data-fluid-key="dark"
             class="{seg} {segState($theme === 'dark')}"
             aria-pressed={$theme === 'dark'}
             onclick={() => theme.set('dark')}
           >
             <span class="flex items-center gap-1.5"><Icon name="moon" size={14} /> {copy.dark}</span>
           </button>
-        </div>
+        </FluidPillTrack>
       </div>
       <!-- Sidebar (2026-12-11): whether 隐藏主机 is offered at all, default on. Off
            takes the sidebar entry, the card's 隐藏 and 已隐藏 N 台 away together;
@@ -384,22 +404,28 @@
           <p class="text-sm">{copy.interfaceLanguage}</p>
           <p class="text-xs text-muted">{copy.languageHint} {copy.current}: {currentLanguage}.</p>
         </div>
-        <div class="flex flex-wrap justify-end gap-1 rounded-xl bg-surface-inset p-1">
+        <FluidPillTrack
+          activeKey={$language}
+          order={['en', 'zh-CN']}
+          class="flex shrink-0 gap-1 rounded-xl bg-surface-inset p-1"
+        >
           <button
             type="button"
+            data-fluid-key="en"
             class="{seg} {segState($language === 'en')}"
             aria-pressed={$language === 'en'}
             onclick={() => language.set('en')}
           >English</button>
           <button
             type="button"
+            data-fluid-key="zh-CN"
             class="{seg} {segState($language === 'zh-CN')}"
             aria-pressed={$language === 'zh-CN'}
             onclick={() => language.set('zh-CN')}
           >
             简体中文
           </button>
-        </div>
+        </FluidPillTrack>
       </div>
     </Surface>
 
@@ -598,6 +624,39 @@
           () => directDownload.toggle()
         )}
       </div>
+    </Surface>
+
+    <!-- Server resources: default expansion & top-process count (1-6, default 3). -->
+    <Surface class="p-5">
+      <h2 class="mb-3 text-sm font-semibold">{copy.serverResources}</h2>
+      <div class="space-y-4">
+        {@render traySwitch(
+          copy.resourceDetailsDefaultOpen,
+          copy.resourceDetailsDefaultOpenHint,
+          $resourceDetailsDefaultOpen,
+          true,
+          () => resourceDetailsDefaultOpen.toggle()
+        )}
+        <div class="flex items-center justify-between gap-4 border-t border-default pt-4">
+          <div>
+            <p class="text-sm">{copy.topProcessCount}</p>
+            <p class="text-xs text-muted">{copy.topProcessCountHint}</p>
+          </div>
+          <WheelPicker
+            value={$topProcessCount}
+            min={TOP_PROCESS_MIN}
+            max={TOP_PROCESS_MAX}
+            onChange={(n) => topProcessCount.set(n)}
+            itemWidth={refreshCellWidth || undefined}
+            label={copy.topProcessCount}
+          />
+        </div>
+      </div>
+    </Surface>
+
+    <!-- Keyboard shortcuts (collapsed summary by default) -->
+    <Surface class="p-5">
+      <ShortcutSettings />
     </Surface>
 
     <!-- Window: the tray keeps sessions and tunnels up with no window on screen. macOS

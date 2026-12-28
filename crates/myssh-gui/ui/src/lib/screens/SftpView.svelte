@@ -12,6 +12,7 @@
   import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
   import { Button, Icon } from '$lib/theme';
   import { dialogs } from '$lib/stores/dialogs';
+  import { matchesShortcut, shortcutLabels } from '$lib/stores/shortcuts';
   import Modal from '$lib/components/Modal.svelte';
   import Select from '$lib/components/Select.svelte';
   import HostResources from './HostResources.svelte';
@@ -1796,9 +1797,8 @@
     <div
       class="flex min-h-0 flex-1 flex-col"
       onkeydown={(e) => {
-        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        if (matchesShortcut(e, 'editor.find')) {
           e.preventDefault();
-          e.stopPropagation();
           openPreviewSearch();
         }
       }}
@@ -1813,7 +1813,9 @@
               <button
                 type="button"
                 class="grid h-6 w-6 place-items-center rounded text-muted transition hover:bg-surface-inset hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {previewSearchOpen ? 'bg-primary-soft text-primary' : ''}"
-                title="在文件中查找 (⌘F / Ctrl+F)"
+                title={$shortcutLabels['editor.find']
+                  ? `在文件中查找 (${$shortcutLabels['editor.find']})`
+                  : '在文件中查找'}
                 aria-label="在文件中查找"
                 aria-pressed={previewSearchOpen}
                 onclick={() => (previewSearchOpen ? closePreviewSearch() : openPreviewSearch())}

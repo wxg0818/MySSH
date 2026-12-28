@@ -5,6 +5,8 @@
 // itself — the copy shortcut, and those WebKitGTK leaves unnamed under a non-Latin
 // layout — are decided here too, before xterm turns the key into input.
 
+import { matchesShortcut } from '$lib/stores/shortcuts';
+
 /** The per-write byte cap. Small enough that one chunk's `number[]` serialization is
  *  imperceptible, so a multi-MB paste streams without a visible stall (§9). */
 export const INPUT_CHUNK = 8192;
@@ -30,16 +32,10 @@ function nonLatinLetter(key: string): boolean {
   return /^\p{L}$/u.test(key) && !/\p{Script=Latin}/u.test(key);
 }
 
-/** Ctrl+Shift+C on Windows and Linux, as in GNOME Terminal and Windows Terminal: a bare
- *  Ctrl+C has to stay ^C. macOS needs none — Cmd+C copies there through the Edit menu.
- *  The webview pastes Ctrl+Shift+V natively, except where `layoutFallback` steps in. */
+/** Ctrl+Shift+C on Windows and Linux (customizable via `terminal.copy`); macOS copies
+ *  through the native Edit menu (⌘C). */
 export function isCopyShortcut(e: KeyPress, mac: boolean): boolean {
-  // keyCode 229 marks the keydown that starts an IME composition.
-  if (mac || e.type !== 'keydown' || e.isComposing || e.keyCode === 229) return false;
-  if (e.altKey || e.metaKey || !e.ctrlKey || !e.shiftKey) return false;
-  // The physical key stands in only where the layout puts a non-Latin letter on it, so
-  // a Cyrillic layout copies with the same keys while Dvorak's J there stays a J.
-  return e.key === 'c' || e.key === 'C' || (e.code === 'KeyC' && nonLatinLetter(e.key));
+  return matchesShortcut(e, 'terminal.copy', { mac });
 }
 
 /** Enter or Esc, unmodified and outside an IME composition: what closes a tab whose

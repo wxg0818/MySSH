@@ -84,6 +84,15 @@
   // `value` changing from this component's point of view.
   // svelte-ignore state_referenced_locally
   let lastSyncedValue = value;
+  let wheelStretch = $state<'none' | 'near' | 'far'>('none');
+  let wheelAnimKey = $state(0);
+
+  function triggerDroplet(fromIndex: number, toIndex: number): void {
+    const dist = Math.abs(toIndex - fromIndex);
+    if (dist === 0) return;
+    wheelStretch = dist >= 2 ? 'far' : 'near';
+    wheelAnimKey += 1;
+  }
 
   function indexForValue(v: number): number {
     const idx = items.findIndex((item) => item.value === v);
@@ -131,7 +140,10 @@
   // own pick echoing back through the prop, since it is already sitting there.
   $effect(() => {
     if (value !== lastSyncedValue) {
+      const prevIdx = indexForValue(lastSyncedValue);
+      const nextIdx = indexForValue(value);
       lastSyncedValue = value;
+      triggerDroplet(prevIdx, nextIdx);
       scrollToValue(value, true);
     }
   });
@@ -148,7 +160,9 @@
         Math.max(0, Math.round(container.scrollLeft / itemWidth))
       );
       const picked = items[index].value;
+      const prevIdx = indexForValue(lastSyncedValue);
       lastSyncedValue = picked;
+      triggerDroplet(prevIdx, index);
       onChange(picked);
       // Snap precisely even if the browser's own scroll-snap landed a px off.
       scrollToValue(picked, true);
@@ -157,7 +171,10 @@
 
   async function pick(v: number): Promise<void> {
     if (v === value) return;
+    const prevIdx = selectedIndex;
+    const nextIdx = indexForValue(v);
     lastSyncedValue = v;
+    triggerDroplet(prevIdx, nextIdx);
     onChange(v);
     await tick();
     scrollToValue(v, true);
@@ -203,9 +220,21 @@
   style:width="{containerWidth}px"
 >
   <div
-    class="pointer-events-none absolute inset-y-1 left-1/2 -translate-x-1/2 rounded-lg bg-surface-raised shadow-sm"
+    class="pointer-events-none absolute inset-y-1 left-1/2 -translate-x-1/2"
     style:width="{itemWidth}px"
-  ></div>
+  >
+    {#key wheelAnimKey}
+      <div
+        data-wheel-fluid-pill
+        class="fluid-pill-body fluid-pill-rounded-lg {wheelStretch === 'far'
+          ? 'fluid-pill-stretch-far'
+          : wheelStretch === 'near'
+            ? 'fluid-pill-stretch-near'
+            : ''}"
+        onanimationend={() => (wheelStretch = 'none')}
+      ></div>
+    {/key}
+  </div>
 
   <!-- `relative` here (not just decorative) is what makes this div, a
        positioned descendant, paint ABOVE the highlight above despite coming
@@ -244,10 +273,10 @@
         type="button"
         tabindex="-1"
         aria-pressed={selected}
-        class="relative flex shrink-0 items-center justify-center whitespace-nowrap snap-center tabular-nums transition {item.label.length > 3
+        class="relative flex shrink-0 items-center justify-center whitespace-nowrap snap-center tabular-nums transition-colors {item.label.length > 3
           ? 'text-xs'
           : 'text-sm'} {selected
-          ? 'font-bold text-connect'
+          ? 'font-semibold text-primary'
           : 'text-muted'}"
         style:width="{itemWidth}px"
         style:opacity={selected ? 1 : Math.max(0.2, 1 - distance * 0.3)}

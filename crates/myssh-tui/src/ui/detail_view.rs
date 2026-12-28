@@ -367,7 +367,7 @@ fn render_top_processes(frame: &mut Frame, area: Rect, metrics: Option<&Metrics>
 
     match metrics.and_then(|m| m.top_processes.as_deref()) {
         Some(procs) if !procs.is_empty() => {
-            for (i, p) in procs.iter().enumerate() {
+            for (i, p) in procs.iter().take(3).enumerate() {
                 lines.push(Line::from(vec![
                     Span::styled(
                         format!(" {}. ", i + 1),

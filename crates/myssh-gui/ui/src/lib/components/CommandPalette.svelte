@@ -14,7 +14,8 @@
   import { activeEntity } from '$lib/stores/activeEntity';
   import { spawnSession } from '$lib/stores/navigation';
   import { streamerMode, displayHostname } from '$lib/stores/streamer';
-  import { isPaletteChord, streamerChordLabel } from '$lib/stores/ui';
+  import { isPaletteChord } from '$lib/stores/ui';
+  import { shortcutLabels } from '$lib/stores/shortcuts';
 
   let inputEl = $state<HTMLInputElement>();
   let listEl = $state<HTMLUListElement>();
@@ -213,9 +214,11 @@
                 {:else if item.kind === 'command'}
                   <Icon name="eye" size={16} />
                   <span class="min-w-0 flex-1 truncate">{item.label}</span>
-                  <span class="shrink-0 font-mono text-xs {selected === i ? '' : 'text-faint'}">
-                    {streamerChordLabel}
-                  </span>
+                  {#if $shortcutLabels['streamer.toggle']}
+                    <span class="shrink-0 font-mono text-xs {selected === i ? '' : 'text-faint'}">
+                      {$shortcutLabels['streamer.toggle']}
+                    </span>
+                  {/if}
                 {:else}
                   <StatusDot status={hostStatusDot($statuses.get(item.host.name))} />
                   <span class="min-w-0 flex-1 truncate font-medium">{item.host.name}</span>

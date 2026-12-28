@@ -770,7 +770,7 @@ fn top_processes_command(ps_args: &str) -> String {
          awk -v s=$$ -v p=$PPID -v g=\"$g\" \
          '$1!=s && $1!=p && $1!=g && $2!=s && $2!=p && !($2==0 && $5==\"idle\") \
          {{$1=\"\";$2=\"\";sub(/^[ \\t]+/,\"\");print}}' | \
-         head -n 3"
+         head -n 6"
     )
 }
 
@@ -923,7 +923,7 @@ mod tests {
         // Filtering is by PID only — never by process name.
         assert!(!cmd.contains("sshd"));
         // Output is capped server-side.
-        assert!(cmd.trim_end().ends_with("head -n 3"));
+        assert!(cmd.trim_end().ends_with("head -n 6"));
     }
 
     #[test]

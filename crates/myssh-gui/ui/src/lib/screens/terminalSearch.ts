@@ -1,6 +1,10 @@
 // Terminal search (v1.0.0, P1): the pure parts — key chords, option mapping and the
 // selection seed — kept apart from TerminalView so they unit-test without an xterm
 // instance, like terminalInput.ts and terminalFade.ts.
+import { get } from 'svelte/store';
+import { matchesShortcut, shortcutLabels } from '$lib/stores/shortcuts';
+import { formatChord, resolveShortcuts } from '$lib/stores/shortcuts.logic';
+import { shortcutOverrides } from '$lib/stores/shortcuts';
 
 export interface SearchDecorationColors {
   matchBackground: string;
@@ -30,26 +34,21 @@ export const SEARCH_QUERY_MAX = 512;
 
 const OPTIONS_KEY = 'myssh-terminal-search-options';
 
-/** ⌘F on macOS, Ctrl+Shift+F elsewhere. Plain Ctrl+F stays the shell's (readline). A
- *  non-Latin layout (or WebKitGTK naming no key) goes by the physical key. */
+/** Terminal search chord (default ⌘F on macOS, Ctrl+Shift+F elsewhere). */
 export function isSearchChord(e: KeyboardEvent, mac: boolean): boolean {
-  if (e.type !== 'keydown' || e.repeat || e.altKey || e.isComposing || e.keyCode === 229) return false;
-  const isF = e.key === 'f' || e.key === 'F' || (e.code === 'KeyF' && !/^[a-z]$/i.test(e.key));
-  if (!isF) return false;
-  return mac ? e.metaKey && !e.ctrlKey && !e.shiftKey : e.ctrlKey && e.shiftKey && !e.metaKey;
+  return matchesShortcut(e, 'terminal.search', { mac });
 }
 
 export function searchChordLabel(mac: boolean): string {
-  return mac ? '⌘F' : 'Ctrl+Shift+F';
+  const resolved = resolveShortcuts(get(shortcutOverrides), mac);
+  return formatChord(resolved['terminal.search'], mac) || get(shortcutLabels)['terminal.search'];
 }
 
-/** Next / previous match while the bar is open: ⌘G / ⌘⇧G on macOS, F3 / Shift+F3
- *  elsewhere. 0 for any other key. */
+/** Next / previous match while the bar is open (default ⌘G / ⌘⇧G on macOS, F3 / Shift+F3
+ *  elsewhere). 0 for any other key. */
 export function searchStep(e: KeyboardEvent, mac: boolean): -1 | 0 | 1 {
-  if (e.type !== 'keydown' || e.altKey || e.isComposing || e.keyCode === 229) return 0;
-  if (e.key === 'F3' && !e.ctrlKey && !e.metaKey) return e.shiftKey ? -1 : 1;
-  const isG = e.key === 'g' || e.key === 'G' || (e.code === 'KeyG' && !/^[a-z]$/i.test(e.key));
-  if (mac && e.metaKey && !e.ctrlKey && isG) return e.shiftKey ? -1 : 1;
+  if (matchesShortcut(e, 'terminal.searchPrev', { mac })) return -1;
+  if (matchesShortcut(e, 'terminal.searchNext', { mac })) return 1;
   return 0;
 }
 

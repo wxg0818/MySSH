@@ -10,8 +10,18 @@
   import { lastError } from '$lib/stores/notifications';
   import HostGroupGlyph from './HostGroupGlyph.svelte';
 
-  let { host, groups, onClose }: { host: HostDto; groups: readonly HostGroupDto[]; onClose: () => void } =
-    $props();
+  let {
+    host,
+    groups,
+    anchor,
+    onClose
+  }: {
+    host: HostDto;
+    groups: readonly HostGroupDto[];
+    /** Optional fixed viewport coordinates when opened from icon/list context menus. */
+    anchor?: { x: number; y: number };
+    onClose: () => void;
+  } = $props();
 
   // Seeded once; the popover is mounted per open.
   // svelte-ignore state_referenced_locally
@@ -20,6 +30,20 @@
   let tags = $state<string[]>([...host.tags]);
   let draft = $state('');
   let inputEl = $state<HTMLInputElement>();
+  let popEl = $state<HTMLDivElement>();
+  let pos = $state<{ left: number; top: number } | null>(null);
+
+  $effect(() => {
+    if (!anchor || !popEl) {
+      pos = null;
+      return;
+    }
+    const pad = 12;
+    const rect = popEl.getBoundingClientRect();
+    const left = Math.max(pad, Math.min(anchor.x, window.innerWidth - rect.width - pad));
+    const top = Math.max(pad, Math.min(anchor.y, window.innerHeight - rect.height - pad));
+    pos = { left, top };
+  });
 
   // svelte-ignore state_referenced_locally
   const before = JSON.stringify([host.groupId ?? null, host.tags]);
@@ -61,10 +85,15 @@
 </script>
 
 <div
+  bind:this={popEl}
   data-meta-pop
   role="dialog"
   aria-label="设置 {host.name} 的分组和标签"
-  class="absolute left-3 right-3 top-24 z-30 max-w-xs rounded-xl border border-default bg-surface-raised p-2 shadow-soft"
+  class="{anchor
+    ? 'fixed z-50 w-72 max-w-[calc(100vw-1.5rem)]'
+    : 'absolute left-3 right-3 top-24 z-30 max-w-xs'} rounded-xl border border-default bg-surface-raised p-2 shadow-soft"
+  style:left={anchor ? `${pos?.left ?? anchor.x}px` : undefined}
+  style:top={anchor ? `${pos?.top ?? anchor.y}px` : undefined}
 >
   <p class="px-2 pb-1 pt-1 text-[11px] text-faint">分组</p>
   <div role="radiogroup" aria-label="分组" class="max-h-44 overflow-y-auto">

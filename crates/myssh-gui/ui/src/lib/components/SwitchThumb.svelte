@@ -34,7 +34,7 @@
   aria-label={label}
   disabled={!enabled}
   onclick={handleClick}
-  class="relative h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {on
+  class="relative h-6 w-[3.25rem] shrink-0 rounded-full transition disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {on
     ? 'bg-primary'
     : 'bg-surface-inset'}"
 >
