@@ -112,44 +112,39 @@ fn is_utf8_locale(value: &str) -> bool {
     }
 }
 
-/// The locale environment to forward to a remote shell: every `LANG`/`LC_*`
-/// variable from `vars`, plus an `LC_CTYPE=C.UTF-8` fallback *only* when the
-/// forwarded set doesn't already resolve the character type to UTF-8. Mirrors an
-/// ssh client's `SendEnv LANG LC_*` while guaranteeing a UTF-8 character type for
-/// a process with no locale env (a GUI launched from Finder) — without clobbering
-/// an already-UTF-8 `LANG` with a `C.UTF-8` the server may not have. Pure, so it
-/// can be unit-tested; [`forward_locale`] just relays the result.
+/// The locale environment to forward to a remote shell, mirroring an ssh
+/// client's `SendEnv LANG LC_*` without clobbering the server's UTF-8 default.
+///
+/// - When the local process has no `LANG`/`LC_*` (e.g. a macOS GUI launched
+///   from Finder), forward nothing so the server keeps its own UTF-8 locale
+///   (`/etc/locale.conf`). Synthesizing `LC_CTYPE=C.UTF-8` would outrank the
+///   server's `LANG` and silently fall back to `C`/`POSIX` on hosts lacking a
+///   `C.UTF-8` locale, causing CJK `wcwidth` cursor drift in readline.
+/// - When `LC_ALL` is set explicitly, forward the local locale set verbatim.
+/// - Otherwise drop non-UTF-8 `LANG`/`LC_CTYPE` entries so a local `C`/`POSIX`
+///   cannot drag a UTF-8 server into single-byte mode.
 fn locale_env<I>(vars: I) -> Vec<(String, String)>
 where
     I: IntoIterator<Item = (String, String)>,
 {
     let mut out = Vec::new();
-    let (mut lc_all, mut lc_ctype, mut lang) = (None, None, None);
+    let mut has_lc_all = false;
     for (name, value) in vars {
         if name == "LANG" || name.starts_with("LC_") {
-            match name.as_str() {
-                "LC_ALL" => lc_all = Some(value.clone()),
-                "LC_CTYPE" => lc_ctype = Some(value.clone()),
-                "LANG" => lang = Some(value.clone()),
-                _ => {}
+            if name == "LC_ALL" {
+                has_lc_all = true;
             }
             out.push((name, value));
         }
     }
-    // `LC_ALL` overrides every category, so respect the user's explicit choice
-    // verbatim. Otherwise the character type resolves from `LC_CTYPE` then `LANG`;
-    // force UTF-8 only when neither already provides it, replacing a non-UTF-8
-    // `LC_CTYPE` rather than sending a duplicate.
-    let force_utf8 = match lc_all {
-        Some(_) => false,
-        None => !lc_ctype
-            .as_deref()
-            .or(lang.as_deref())
-            .is_some_and(is_utf8_locale),
-    };
-    if force_utf8 {
-        out.retain(|(name, _)| name != "LC_CTYPE");
-        out.push(("LC_CTYPE".to_string(), "C.UTF-8".to_string()));
+    if !has_lc_all {
+        out.retain(|(name, value)| {
+            if name == "LANG" || name == "LC_CTYPE" {
+                is_utf8_locale(value)
+            } else {
+                true
+            }
+        });
     }
     out
 }
@@ -1160,18 +1155,22 @@ mod tests {
     }
 
     #[test]
-    fn locale_env_defaults_ctype_to_utf8_when_no_locale_env() {
-        // A process with no locale env (e.g. a GUI launched from Finder) still
-        // gets a UTF-8 character type forwarded.
+    fn locale_env_forwards_nothing_when_no_locale_env() {
+        // A GUI launched from Finder has no locale env; do not synthesize
+        // `LC_CTYPE=C.UTF-8`, which would override a server's working UTF-8
+        // `LANG` and fall back to `C`/`POSIX` if the host lacks `C.UTF-8`.
         let got = locale_env(env(&[("PATH", "/bin"), ("HOME", "/root")]));
-        assert_eq!(got, env(&[("LC_CTYPE", "C.UTF-8")]));
+        assert!(got.is_empty());
     }
 
     #[test]
-    fn locale_env_forces_utf8_when_lang_is_not_utf8() {
-        let got = locale_env(env(&[("LANG", "C")]));
-        assert!(got.contains(&("LANG".into(), "C".into())));
-        assert!(got.contains(&("LC_CTYPE".into(), "C.UTF-8".into())));
+    fn locale_env_drops_non_utf8_lang_and_ctype_without_injecting_c_utf8() {
+        let got = locale_env(env(&[
+            ("LANG", "C"),
+            ("LC_CTYPE", "POSIX"),
+            ("LC_TIME", "en_US.UTF-8"),
+        ]));
+        assert_eq!(got, env(&[("LC_TIME", "en_US.UTF-8")]));
     }
 
     #[test]
@@ -1184,12 +1183,6 @@ mod tests {
         ]));
         assert!(got.contains(&("LANG".into(), "ru_RU.UTF-8".into())));
         assert!(got.iter().all(|(k, _)| k != "LC_CTYPE"));
-    }
-
-    #[test]
-    fn locale_env_replaces_a_non_utf8_ctype_without_duplicating() {
-        let got = locale_env(env(&[("LC_CTYPE", "C")]));
-        assert_eq!(got, env(&[("LC_CTYPE", "C.UTF-8")]));
     }
 
     #[test]
