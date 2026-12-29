@@ -26,6 +26,7 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 - **修复 SFTP 停靠壳层阴影样式不一致**：将 `SftpView` 停靠容器阴影统一替换为语义 token `var(--shadow-soft)`，保持明暗主题视觉一致。
 - **修复弹层与终端快捷键拦截边界隐患**：统一收拢弹窗/命令面板的键盘占用守卫（`isKeyboardFree`），确保自定义全局快捷键在终端聚焦时不被 xterm 吞掉，同时移除文件编辑/预览弹层内多余的 `stopPropagation`，避免阻断全局快捷键正常冒泡。
+- **修复终端含中文字符时编辑/退格光标错位**：调整 SSH PTY locale 转发策略（`pty.rs`），当本地无 `LANG`/`LC_*`（如 macOS 桌面启动）时不再强行注入远端可能缺失的 `LC_CTYPE=C.UTF-8` 覆盖远端默认 UTF-8，解决中文命令左移或退格后光标错位与残留字符问题。
 
 ---
 
